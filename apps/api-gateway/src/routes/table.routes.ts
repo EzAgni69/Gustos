@@ -19,6 +19,7 @@ import {
 import * as cloudSchema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
 import { requireMinRole, getOrganizationId } from "../middleware/auth.js";
+import { inBranch } from "../utils/branch-scope.js";
 import { success, error } from "../utils/response.js";
 import { publishSyncUpdate } from "../utils/sync-publisher.js";
 
@@ -33,7 +34,7 @@ export async function tableRoutes(fastify: FastifyInstance) {
     const outlet = await db.query.outlets.findFirst({
       where: and(
         eq(cloudSchema.outlets.id, query.outletId),
-        eq(cloudSchema.outlets.organizationId, orgId)
+        eq(cloudSchema.outlets.organizationId, orgId), inBranch(request, cloudSchema.outlets.id)
       ),
     });
 
@@ -83,7 +84,7 @@ export async function tableRoutes(fastify: FastifyInstance) {
       const outlet = await db.query.outlets.findFirst({
         where: and(
           eq(cloudSchema.outlets.id, body.outletId),
-          eq(cloudSchema.outlets.organizationId, orgId)
+          eq(cloudSchema.outlets.organizationId, orgId), inBranch(request, cloudSchema.outlets.id)
         ),
       });
 
@@ -129,7 +130,7 @@ export async function tableRoutes(fastify: FastifyInstance) {
       const outlet = await db.query.outlets.findFirst({
         where: and(
           eq(cloudSchema.outlets.id, table.outletId),
-          eq(cloudSchema.outlets.organizationId, orgId)
+          eq(cloudSchema.outlets.organizationId, orgId), inBranch(request, cloudSchema.outlets.id)
         ),
       });
 
@@ -169,7 +170,7 @@ export async function tableRoutes(fastify: FastifyInstance) {
       const outlet = await db.query.outlets.findFirst({
         where: and(
           eq(cloudSchema.outlets.id, table.outletId),
-          eq(cloudSchema.outlets.organizationId, orgId)
+          eq(cloudSchema.outlets.organizationId, orgId), inBranch(request, cloudSchema.outlets.id)
         ),
       });
 
@@ -204,7 +205,7 @@ export async function tableRoutes(fastify: FastifyInstance) {
     const outlet = await db.query.outlets.findFirst({
       where: and(
         eq(cloudSchema.outlets.id, table.outletId),
-        eq(cloudSchema.outlets.organizationId, orgId)
+        eq(cloudSchema.outlets.organizationId, orgId), inBranch(request, cloudSchema.outlets.id)
       ),
     });
 

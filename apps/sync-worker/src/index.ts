@@ -16,6 +16,13 @@ import { db, closeDb } from "./db.js";
 import * as schema from "@gusto/db-schema/cloud";
 import { reconcileInventoryForOrder } from "./handlers/inventory.handler.js";
 import { processOrderSnapshot } from "./handlers/order-snapshot.handler.js";
+import {
+  asPaidSnapshot,
+  checkItemVoid,
+  checkOrderRemoval,
+  storeDeletionRequest,
+  storeDeletionResult,
+} from "./handlers/deletion-guard.handler.js";
 import { isUuid, resolveDiningTable, resolveMenuItemId, DEFAULT_OUTLET_ID, DEFAULT_ORG_ID } from "./handlers/resolve.js";
 import dotenv from "dotenv";
 import * as Sentry from "@sentry/node";
@@ -216,6 +223,21 @@ async function setOnlineOrderStatus(payload: any, status: OnlineOrderStatus): Pr
 }
 
 // ─── Sync Worker ───
+
+/** Tell the ERP (live) that a deletion request needs attention or changed. */
+function publishDeletionAlert(payload: any, status: string): void {
+  pubClient
+    .publish(
+      "sync-events",
+      JSON.stringify({
+        eventType: "DELETION_REQUEST_UPDATED",
+        organizationId: payload?.organizationId,
+        outletId: payload?.outletId,
+        payload: { orderId: payload?.orderId, orderNumber: payload?.orderNumber, action: payload?.action, status },
+      })
+    )
+    .catch((err) => console.error("[Sync] Pub/Sub Error:", err));
+}
 
 const syncWorker = new Worker(
   "pos-sync",
@@ -459,7 +481,17 @@ const syncWorker = new Worker(
       }
     } else if (eventType === "ORDER_SNAPSHOT") {
       try {
-        const result = await processOrderSnapshot(payload, localTimestamp);
+        // Locked branch: an unapproved cancellation / bill void is not applied
+        const verdict = await checkOrderRemoval(payload);
+        if (verdict.kind !== "allow" && verdict.flagged) publishDeletionAlert(payload, "UNAUTHORIZED");
+        if (verdict.kind === "skip") {
+          console.warn(`[Sync] 🔒 ORDER_SNAPSHOT ${payload?.orderNumber}: removal without main-branch approval — cloud copy kept`);
+          return { synced: true, timestamp: new Date().toISOString() };
+        }
+        const result = await processOrderSnapshot(
+          verdict.kind === "apply-as-paid" ? asPaidSnapshot(payload) : payload,
+          localTimestamp
+        );
         if (!result.applied) {
           console.log(`[Sync] ⏭️ Skipped ORDER_SNAPSHOT ${result.orderNumber}: ${result.reason}`);
         } else {
@@ -603,6 +635,12 @@ const syncWorker = new Worker(
       const finalOutletId = outletId || "00000000-0000-0000-0000-000000000003";
       const finalOrgId = organizationId || "00000000-0000-0000-0000-000000000001";
       try {
+        const verdict = await checkOrderRemoval({ orderId, organizationId: finalOrgId, outletId: finalOutletId, orderNumber, status: "CANCELLED" });
+        if (verdict.kind !== "allow" && verdict.flagged) publishDeletionAlert({ orderId, orderNumber, organizationId: finalOrgId, outletId: finalOutletId }, "UNAUTHORIZED");
+        if (verdict.kind === "skip") {
+          console.warn(`[Sync] 🔒 ORDER_CANCELLED ${orderNumber}: no main-branch approval — cloud copy kept`);
+          return { synced: true, timestamp: new Date().toISOString() };
+        }
         const cloudOrder = await db.query.orders.findFirst({
           where: ownOrder(orderId, finalOrgId),
         });
@@ -674,6 +712,10 @@ const syncWorker = new Worker(
         if (!owned) {
           console.warn(`[Sync] ITEM_VOIDED skipped — order ${orderId} not found in this organization`);
           return { synced: true, timestamp: new Date().toISOString() };
+        }
+        if (await checkItemVoid({ ...payload, organizationId: finalOrgId, outletId: finalOutletId })) {
+          console.warn(`[Sync] 🔒 ITEM_VOIDED on ${payload.orderNumber ?? orderId}: no main-branch approval — flagged for the owner`);
+          publishDeletionAlert({ ...payload, organizationId: finalOrgId, outletId: finalOutletId }, "UNAUTHORIZED");
         }
         if (voidQuantity !== undefined && remainingQuantity !== undefined && remainingQuantity > 0) {
           await db
@@ -758,6 +800,16 @@ const syncWorker = new Worker(
       } catch (err) {
         console.error(`[Sync] ❌ Failed to sync ORDER_MODE_CHANGED:`, err);
       }
+    } else if (eventType === "DELETION_REQUESTED") {
+      const created = await storeDeletionRequest(payload);
+      if (created) {
+        console.log(`[Sync] 🔐 Deletion approval requested: ${payload.action} on ${payload.orderNumber}`);
+        publishDeletionAlert(payload, "PENDING");
+      }
+    } else if (eventType === "DELETION_RESOLVED") {
+      await storeDeletionResult(payload);
+      console.log(`[Sync] 🔐 Deletion request ${payload.requestId} ${payload.status} on the POS`);
+      publishDeletionAlert(payload, payload.status);
     } else if (eventType === "ORDER_COMPLIMENTARY") {
       const { orderId, orderNumber, reason, approvedBy, organizationId, outletId } = payload;
       const finalOutletId = outletId || "00000000-0000-0000-0000-000000000003";

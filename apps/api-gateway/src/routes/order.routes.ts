@@ -19,9 +19,11 @@ import {
 import * as cloudSchema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
 import { getOrganizationId, requireMinRole } from "../middleware/auth.js";
+import { inBranch } from "../utils/branch-scope.js";
 import { success, paginated, error } from "../utils/response.js";
 import { generateInvoicePdf, type InvoicePdfData } from "../services/pdf-generator.js";
 import { isPosOrder, queueOrderCommand } from "../utils/order-commands.js";
+import { isOutletLocked, isOwner, recordOwnerRemoval } from "../utils/deletion-lock.js";
 import { getOrgTimeZone, localDayRange, startOfLocalDay } from "../utils/business-time.js";
 
 
@@ -191,7 +193,7 @@ export async function orderRoutes(fastify: FastifyInstance) {
     const query = listOrdersQuerySchema.parse(request.query);
 
     const conditions = [
-      eq(cloudSchema.orders.organizationId, orgId),
+      eq(cloudSchema.orders.organizationId, orgId), inBranch(request, cloudSchema.orders.outletId),
     ];
     if (query.outletId && query.outletId !== "all") {
       conditions.push(eq(cloudSchema.orders.outletId, query.outletId));
@@ -292,7 +294,7 @@ export async function orderRoutes(fastify: FastifyInstance) {
     const order = await db.query.orders.findFirst({
       where: and(
         eq(cloudSchema.orders.id, id),
-        eq(cloudSchema.orders.organizationId, orgId)
+        eq(cloudSchema.orders.organizationId, orgId), inBranch(request, cloudSchema.orders.outletId)
       ),
       with: { items: true }
     });
@@ -311,7 +313,7 @@ export async function orderRoutes(fastify: FastifyInstance) {
     const body = updateOrderSchema.parse(request.body);
 
     const existing = await db.query.orders.findFirst({
-      where: and(eq(cloudSchema.orders.id, id), eq(cloudSchema.orders.organizationId, orgId)),
+      where: and(eq(cloudSchema.orders.id, id), eq(cloudSchema.orders.organizationId, orgId), inBranch(request, cloudSchema.orders.outletId)),
     });
     if (!existing) {
       return reply.status(404).send(error("Order not found"));
@@ -333,6 +335,15 @@ export async function orderRoutes(fastify: FastifyInstance) {
       if ((existing.status === "COMPLETED" || existing.status === "CANCELLED") && body.status !== undefined && body.status !== existing.status) {
         return reply.status(400).send(error(`This order is already ${existing.status.toLowerCase()} on the POS.`));
       }
+    }
+
+    // A locked branch's orders are only cancelled with the owner's say-so
+    const cancelling = body.status === "CANCELLED" && existing.status !== "CANCELLED";
+    const lockedOutlet = cancelling && (await isOutletLocked(existing.outletId));
+    if (lockedOutlet && !isOwner(request)) {
+      return reply
+        .status(403)
+        .send(error("This branch needs the owner's approval to cancel orders. Ask the owner, or request it from the branch POS."));
     }
 
     if (!fromPos) {
@@ -374,7 +385,7 @@ export async function orderRoutes(fastify: FastifyInstance) {
             .where(
               and(
                 eq(cloudSchema.orders.id, id),
-                eq(cloudSchema.orders.organizationId, orgId)
+                eq(cloudSchema.orders.organizationId, orgId), inBranch(request, cloudSchema.orders.outletId)
               )
             )
             .returning();
@@ -390,6 +401,10 @@ export async function orderRoutes(fastify: FastifyInstance) {
 
     if (!updated) {
       return reply.status(404).send(error("Order not found"));
+    }
+
+    if (lockedOutlet) {
+      await recordOwnerRemoval(request, existing, "Cancelled from the ERP");
     }
 
     if (fromPos && (body.status !== undefined || body.notes !== undefined)) {
@@ -426,12 +441,29 @@ export async function orderRoutes(fastify: FastifyInstance) {
     const { id } = request.params as { id: string };
     const orgId = getOrganizationId(request);
 
+    const target = await db.query.orders.findFirst({
+      where: and(eq(cloudSchema.orders.id, id), eq(cloudSchema.orders.organizationId, orgId), inBranch(request, cloudSchema.orders.outletId)),
+    });
+    if (!target) {
+      return reply.status(404).send(error("Order not found"));
+    }
+    const lockedOutlet = await isOutletLocked(target.outletId);
+    if (lockedOutlet && !isOwner(request)) {
+      return reply
+        .status(403)
+        .send(error("This branch needs the owner's approval to delete orders."));
+    }
+    if (lockedOutlet) {
+      // Kept even though the order row goes: the audit trail of who removed it
+      await recordOwnerRemoval(request, target, "Deleted from the ERP");
+    }
+
     const results = await db
       .delete(cloudSchema.orders)
       .where(
         and(
           eq(cloudSchema.orders.id, id),
-          eq(cloudSchema.orders.organizationId, orgId)
+          eq(cloudSchema.orders.organizationId, orgId), inBranch(request, cloudSchema.orders.outletId)
         )
       )
       .returning();
@@ -459,7 +491,7 @@ export async function orderRoutes(fastify: FastifyInstance) {
     const query = orderHistoryQuerySchema.parse(request.query);
 
     const conditions: any[] = [
-      eq(cloudSchema.orders.organizationId, orgId),
+      eq(cloudSchema.orders.organizationId, orgId), inBranch(request, cloudSchema.orders.outletId),
     ];
     if (query.outletId && query.outletId !== "all") {
       conditions.push(eq(cloudSchema.orders.outletId, query.outletId));
@@ -578,7 +610,7 @@ export async function orderRoutes(fastify: FastifyInstance) {
     const order = await db.query.orders.findFirst({
       where: and(
         eq(cloudSchema.orders.id, id),
-        eq(cloudSchema.orders.organizationId, orgId)
+        eq(cloudSchema.orders.organizationId, orgId), inBranch(request, cloudSchema.orders.outletId)
       ),
       with: {
         items: true,
@@ -653,7 +685,7 @@ export async function orderRoutes(fastify: FastifyInstance) {
     const order = await db.query.orders.findFirst({
       where: and(
         eq(cloudSchema.orders.id, id),
-        eq(cloudSchema.orders.organizationId, orgId)
+        eq(cloudSchema.orders.organizationId, orgId), inBranch(request, cloudSchema.orders.outletId)
       ),
       with: {
         items: true,
@@ -743,7 +775,7 @@ export async function orderRoutes(fastify: FastifyInstance) {
     const query = orderHistoryQuerySchema.parse(request.query);
 
     const conditions: any[] = [
-      eq(cloudSchema.orders.organizationId, orgId),
+      eq(cloudSchema.orders.organizationId, orgId), inBranch(request, cloudSchema.orders.outletId),
     ];
     if (query.outletId && query.outletId !== "all") {
       conditions.push(eq(cloudSchema.orders.outletId, query.outletId));

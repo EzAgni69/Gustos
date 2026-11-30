@@ -18,6 +18,17 @@ const REQUEST_TIMEOUT_MS = 10_000;
 
 // ─── Configuration ───
 
+/**
+ * The branch needs the main branch's approval for this deletion: the POS
+ * filed the request instead of doing it. Show it as information, not failure.
+ */
+export class ApprovalRequestedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ApprovalRequestedError";
+  }
+}
+
 export function setBaseUrl(serverIp: string): void {
   // Ensure no trailing slash
   baseUrl = serverIp.startsWith("http")
@@ -120,6 +131,9 @@ async function request<T = unknown>(
     if (response.status === 401 && authToken) {
       onUnauthorized?.();
       throw new Error("Your session has expired. Please sign in again.");
+    }
+    if (json?.code === "APPROVAL_REQUESTED") {
+      throw new ApprovalRequestedError(json.message || "Sent to the main branch for approval.");
     }
     throw new Error(json?.message || `Request failed: ${response.status}`);
   }

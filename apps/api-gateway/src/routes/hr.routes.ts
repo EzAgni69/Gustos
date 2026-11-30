@@ -42,6 +42,7 @@ import {
 import * as schema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
 import { getOrganizationId, requireMinRole } from "../middleware/auth.js";
+import { inBranch } from "../utils/branch-scope.js";
 import { success, paginated, error } from "../utils/response.js";
 import { getOrgTimeZone, localToday } from "../utils/business-time.js";
 
@@ -62,7 +63,7 @@ export async function hrRoutes(fastify: FastifyInstance) {
 
       const shifts = await db.query.shifts.findMany({
         where: and(
-          eq(schema.shifts.organizationId, orgId),
+          eq(schema.shifts.organizationId, orgId), inBranch(request, schema.shifts.outletId),
           eq(schema.shifts.outletId, query.outletId)
         ),
         orderBy: (s, { asc }) => [asc(s.startTime)],
@@ -108,7 +109,7 @@ export async function hrRoutes(fastify: FastifyInstance) {
         .where(
           and(
             eq(schema.shifts.id, id),
-            eq(schema.shifts.organizationId, orgId)
+            eq(schema.shifts.organizationId, orgId), inBranch(request, schema.shifts.outletId)
           )
         )
         .returning();
@@ -134,7 +135,7 @@ export async function hrRoutes(fastify: FastifyInstance) {
         .where(
           and(
             eq(schema.shifts.id, id),
-            eq(schema.shifts.organizationId, orgId)
+            eq(schema.shifts.organizationId, orgId), inBranch(request, schema.shifts.outletId)
           )
         )
         .returning();
@@ -160,7 +161,7 @@ export async function hrRoutes(fastify: FastifyInstance) {
       const query = listAttendanceQuerySchema.parse(request.query);
 
       const conditions = [
-        eq(schema.attendances.organizationId, orgId),
+        eq(schema.attendances.organizationId, orgId), inBranch(request, schema.attendances.outletId),
         eq(schema.attendances.outletId, query.outletId),
       ];
 
@@ -215,7 +216,7 @@ export async function hrRoutes(fastify: FastifyInstance) {
       // Check for duplicate date + user
       const existing = await db.query.attendances.findFirst({
         where: and(
-          eq(schema.attendances.organizationId, orgId),
+          eq(schema.attendances.organizationId, orgId), inBranch(request, schema.attendances.outletId),
           eq(schema.attendances.userId, body.userId),
           eq(schema.attendances.date, body.date)
         ),
@@ -274,7 +275,7 @@ export async function hrRoutes(fastify: FastifyInstance) {
         .where(
           and(
             eq(schema.attendances.id, id),
-            eq(schema.attendances.organizationId, orgId)
+            eq(schema.attendances.organizationId, orgId), inBranch(request, schema.attendances.outletId)
           )
         )
         .returning();
@@ -300,7 +301,7 @@ export async function hrRoutes(fastify: FastifyInstance) {
       // Check if already clocked in today
       const existing = await db.query.attendances.findFirst({
         where: and(
-          eq(schema.attendances.organizationId, orgId),
+          eq(schema.attendances.organizationId, orgId), inBranch(request, schema.attendances.outletId),
           eq(schema.attendances.userId, body.userId),
           eq(schema.attendances.date, today)
         ),
@@ -342,7 +343,7 @@ export async function hrRoutes(fastify: FastifyInstance) {
       const attendance = await db.query.attendances.findFirst({
         where: and(
           eq(schema.attendances.id, body.attendanceId),
-          eq(schema.attendances.organizationId, orgId)
+          eq(schema.attendances.organizationId, orgId), inBranch(request, schema.attendances.outletId)
         ),
       });
 
@@ -393,7 +394,7 @@ export async function hrRoutes(fastify: FastifyInstance) {
       const orgId = getOrganizationId(request);
       const query = listPayrollsQuerySchema.parse(request.query);
 
-      const conditions = [eq(schema.payrolls.organizationId, orgId)];
+      const conditions = [eq(schema.payrolls.organizationId, orgId), inBranch(request, schema.payrolls.outletId)];
 
       if (query.outletId) {
         conditions.push(eq(schema.payrolls.outletId, query.outletId));
@@ -446,7 +447,7 @@ export async function hrRoutes(fastify: FastifyInstance) {
 
       // Get employees for the outlet
       const userConditions = [
-        eq(schema.users.organizationId, orgId),
+        eq(schema.users.organizationId, orgId), inBranch(request, schema.users.outletId),
         eq(schema.users.outletId, body.outletId),
         eq(schema.users.isActive, true),
       ];
@@ -477,7 +478,7 @@ export async function hrRoutes(fastify: FastifyInstance) {
         // Check if payroll already exists
         const existing = await db.query.payrolls.findFirst({
           where: and(
-            eq(schema.payrolls.organizationId, orgId),
+            eq(schema.payrolls.organizationId, orgId), inBranch(request, schema.payrolls.outletId),
             eq(schema.payrolls.userId, employee.id),
             eq(schema.payrolls.month, body.month)
           ),
@@ -556,7 +557,7 @@ export async function hrRoutes(fastify: FastifyInstance) {
       const payroll = await db.query.payrolls.findFirst({
         where: and(
           eq(schema.payrolls.id, id),
-          eq(schema.payrolls.organizationId, orgId)
+          eq(schema.payrolls.organizationId, orgId), inBranch(request, schema.payrolls.outletId)
         ),
         with: { user: true },
       });
@@ -591,7 +592,7 @@ export async function hrRoutes(fastify: FastifyInstance) {
       const existing = await db.query.payrolls.findFirst({
         where: and(
           eq(schema.payrolls.id, id),
-          eq(schema.payrolls.organizationId, orgId)
+          eq(schema.payrolls.organizationId, orgId), inBranch(request, schema.payrolls.outletId)
         ),
       });
 

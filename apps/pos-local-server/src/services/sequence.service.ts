@@ -11,6 +11,24 @@ import * as schema from "@gusto/db-schema/local";
 import { db } from "../db/index.js";
 import { generateOrderNumber, generateKOTNumber } from "@gusto/core-logic";
 
+const OUTLET_ID = process.env.OUTLET_ID || "local-outlet";
+
+/**
+ * This branch's bill prefix, set by the owner in the ERP (Outlets) and pulled
+ * with the outlet config. Every branch has its own, so bill and order numbers
+ * never repeat across branches. Null until the first sync.
+ */
+export function getBranchBillPrefix(): string | null {
+  // Only this branch's own row: never borrow another branch's prefix
+  const row = db
+    .select({ billPrefix: schema.outletConfig.billPrefix })
+    .from(schema.outletConfig)
+    .where(eq(schema.outletConfig.outletId, OUTLET_ID))
+    .get();
+  const prefix = row?.billPrefix?.trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8);
+  return prefix || null;
+}
+
 function getTodayKey(): string {
   const d = new Date();
   return (
@@ -50,9 +68,9 @@ function getNextSequence(prefix: string): number {
  * Get the next order number for today.
  * Format: OUT-YYYYMMDD-XXXX
  */
-export function getNextOrderNumber(outletPrefix: string = "OUT"): string {
+export function getNextOrderNumber(outletPrefix?: string): string {
   const seq = getNextSequence("order");
-  return generateOrderNumber(outletPrefix, seq);
+  return generateOrderNumber(outletPrefix ?? getBranchBillPrefix() ?? "OUT", seq);
 }
 
 /**
@@ -66,10 +84,12 @@ export function getNextKOTNumber(): string {
 
 /**
  * Get the next invoice number for today.
- * Format: INV-YYYYMMDD-XXXX
+ * Format: INV-<branch prefix>-YYYYMMDD-XXXX (INV-YYYYMMDD-XXXX before the first sync)
  */
 export function getNextInvoiceNumber(): string {
   const seq = getNextSequence("invoice");
   const dateKey = getTodayKey();
-  return `INV-${dateKey}-${seq.toString().padStart(4, "0")}`;
+  const prefix = getBranchBillPrefix();
+  const num = seq.toString().padStart(4, "0");
+  return prefix ? `INV-${prefix}-${dateKey}-${num}` : `INV-${dateKey}-${num}`;
 }

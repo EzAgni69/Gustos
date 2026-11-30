@@ -82,6 +82,8 @@ interface LowStockItem {
   currentStock: number;
   minimumStock: number;
   unit: string;
+  /** Per-branch stock when all branches are shown */
+  byOutlet?: { outletName: string; currentStock: number; minimumStock: number }[];
 }
 
 interface KpiMetrics {
@@ -259,8 +261,11 @@ export default function DashboardOverviewPage() {
       const items: LowStockItem[] = Array.isArray(invRes.data)
         ? invRes.data
         : (invRes.data as { items?: LowStockItem[] }).items || [];
-      const lows = items.filter(
-        (i) => Number(i.currentStock) <= Number(i.minimumStock)
+      // Each branch has its own stock: low anywhere counts as low
+      const lows = items.filter((i) =>
+        i.byOutlet && i.byOutlet.length > 0
+          ? i.byOutlet.some((b) => b.currentStock <= b.minimumStock)
+          : Number(i.currentStock) <= Number(i.minimumStock)
       );
       setLowStockItems(lows);
     }

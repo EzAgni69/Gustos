@@ -55,7 +55,7 @@ export function useKeyboardShortcuts() {
           showNotification("ℹ️ All items already fired to kitchen. Add new items to fire another KOT.");
           return;
         }
-        await currentCart.fireKOT();
+        if (!(await currentCart.fireKOT())) return;
         showNotification("🖨️ KOT Fired! Sent to Kitchen Display & Thermal Printer.");
         return;
       }

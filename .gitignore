@@ -44,3 +44,5 @@ coverage/
 
 # Docker
 docker-data/
+branches*.csv
+.watchman-cookie-*

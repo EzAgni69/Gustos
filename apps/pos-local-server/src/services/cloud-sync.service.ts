@@ -495,6 +495,11 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
               gstNumber: cfg.gstNumber,
               ...(cfg.fssaiLicenseNo !== undefined ? { fssaiLicenseNo: cfg.fssaiLicenseNo } : {}),
               ...(cfg.greetingMessage ? { greetingMessage: cfg.greetingMessage } : {}),
+              // Older gateways don't send the flag: keep what we have
+              ...(typeof cfg.requireDeletionApproval === "boolean"
+                ? { requireDeletionApproval: cfg.requireDeletionApproval }
+                : {}),
+              ...(cfg.billPrefix !== undefined ? { billPrefix: cfg.billPrefix || null } : {}),
               updatedAt: new Date().toISOString(),
             })
             .where(eq(schema.outletConfig.outletId, cfg.outletId))
@@ -508,9 +513,14 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
               address: cfg.address ?? "",
               phone: cfg.phone,
               gstNumber: cfg.gstNumber,
+              requireDeletionApproval: cfg.requireDeletionApproval === true,
+              billPrefix: cfg.billPrefix || null,
               updatedAt: new Date().toISOString(),
             })
             .run();
+        }
+        if (existing && typeof cfg.requireDeletionApproval === "boolean" && !!existing.requireDeletionApproval !== cfg.requireDeletionApproval) {
+          console.log(`[CloudSync] Main-branch approval for deletions is now ${cfg.requireDeletionApproval ? "ON" : "OFF"}`);
         }
         summary.outletConfigUpdated = true;
       }
@@ -583,6 +593,12 @@ export function startCloudSyncPoller(
   console.log(
     `[CloudSync] Starting cloud sync poller (interval: ${SYNC_INTERVAL_MS / 1000}s, outlet: ${OUTLET_ID})`
   );
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(OUTLET_ID)) {
+    console.error(
+      `[CloudSync] ⚠️ OUTLET_ID "${OUTLET_ID}" is not a branch id. Set OUTLET_ID in .env to this branch's id ` +
+        "(ERP → Outlets → copy ID) or the cloud will refuse this POS."
+    );
+  }
 
   // Initial sync after a short delay (let server boot first)
   setTimeout(() => {

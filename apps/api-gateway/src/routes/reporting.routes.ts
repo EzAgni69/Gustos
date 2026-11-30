@@ -173,37 +173,70 @@ export async function reportingRoutes(fastify: FastifyInstance) {
       const orgId = getOrganizationId(request);
       const query = inventoryReportQuerySchema.parse(request.query);
 
-      const conditions = [eq(schema.inventoryItems.organizationId, orgId)];
+      const outletId = query.outletId && query.outletId !== "all" ? query.outletId : null;
 
-      if (query.lowStockOnly) {
-        // Items where currentStock <= minimumStock
-        conditions.push(
-          sql`${schema.inventoryItems.currentStock} <= ${schema.inventoryItems.minimumStock}`
-        );
-      }
+      // Each branch holds its own stock; "all branches" adds them up and an
+      // item counts as low when it is low at any branch.
+      const [items, stockRows] = await Promise.all([
+        db.query.inventoryItems.findMany({
+          where: eq(schema.inventoryItems.organizationId, orgId),
+          orderBy: (i, { asc }) => [asc(i.name)],
+        }),
+        db
+          .select({
+            inventoryItemId: schema.outletStock.inventoryItemId,
+            outletId: schema.outletStock.outletId,
+            outletName: schema.outlets.name,
+            currentStock: schema.outletStock.currentStock,
+            minimumStock: schema.outletStock.minimumStock,
+          })
+          .from(schema.outletStock)
+          .innerJoin(schema.outlets, eq(schema.outlets.id, schema.outletStock.outletId))
+          .where(
+            and(
+              eq(schema.outletStock.organizationId, orgId),
+              outletId ? eq(schema.outletStock.outletId, outletId) : undefined
+            )
+          ),
+      ]);
 
-      const items = await db.query.inventoryItems.findMany({
-        where: and(...conditions),
-        orderBy: (i, { asc }) => [asc(i.name)],
-      });
-
-      const formatted = items.map((item) => {
-        const current = Number(item.currentStock);
-        const minimum = Number(item.minimumStock);
-        const isLowStock = current <= minimum;
-        const stockPercentage =
-          minimum > 0 ? Math.round((current / minimum) * 100) : 100;
-
+      const all = items.map((item) => {
+        const rows = stockRows.filter((r) => r.inventoryItemId === item.id);
+        const current = rows.reduce((sum, r) => sum + Number(r.currentStock), 0);
+        const minimum = outletId
+          ? Number(rows[0]?.minimumStock ?? item.minimumStock)
+          : rows.reduce((sum, r) => sum + Number(r.minimumStock), 0);
+        const lowAt = rows
+          .filter((r) => Number(r.currentStock) <= Number(r.minimumStock))
+          .map((r) => r.outletName);
+        const isLowStock = outletId ? current <= minimum : lowAt.length > 0;
+        const stockPercentage = minimum > 0 ? Math.round((current / minimum) * 100) : 100;
         return {
-          ...item,
+          id: item.id,
+          organizationId: item.organizationId,
+          name: item.name,
+          unit: item.unit,
+          expiryDate: item.expiryDate,
+          createdAt: item.createdAt,
+          updatedAt: item.updatedAt,
           currentStock: current,
           minimumStock: minimum,
           costPerUnit: Number(item.costPerUnit),
           totalValue: Math.round(current * Number(item.costPerUnit) * 100) / 100,
           isLowStock,
+          lowAt,
           stockPercentage,
+          byOutlet: outletId
+            ? undefined
+            : rows.map((r) => ({
+                outletId: r.outletId,
+                outletName: r.outletName,
+                currentStock: Number(r.currentStock),
+                minimumStock: Number(r.minimumStock),
+              })),
         };
       });
+      const formatted = query.lowStockOnly ? all.filter((i) => i.isLowStock) : all;
 
       const summary = {
         totalItems: formatted.length,
@@ -413,12 +446,17 @@ export async function reportingRoutes(fastify: FastifyInstance) {
       ).length;
 
       // Low stock count
-      const lowStockItems = await db.query.inventoryItems.findMany({
-        where: and(
-          eq(schema.inventoryItems.organizationId, orgId),
-          sql`${schema.inventoryItems.currentStock} <= ${schema.inventoryItems.minimumStock}`
-        ),
-      });
+      // Items running low (at the chosen branch, or at any branch)
+      const lowStockItems = await db
+        .selectDistinct({ id: schema.outletStock.inventoryItemId })
+        .from(schema.outletStock)
+        .where(
+          and(
+            eq(schema.outletStock.organizationId, orgId),
+            outletId && outletId !== "all" ? eq(schema.outletStock.outletId, outletId) : undefined,
+            sql`${schema.outletStock.currentStock} <= ${schema.outletStock.minimumStock}`
+          )
+        );
 
       // Today's attendance
       const todayDate = localToday(tz);

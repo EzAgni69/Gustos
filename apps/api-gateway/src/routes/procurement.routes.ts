@@ -24,7 +24,7 @@
 
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
-import { and, count, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, count, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import {
   createPurchaseOrderSchema,
   updatePurchaseOrderSchema,
@@ -36,6 +36,8 @@ import * as schema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
 import { getOrganizationId, requireMinRole } from "../middleware/auth.js";
 import { success, paginated, error } from "../utils/response.js";
+import { inBranch } from "../utils/branch-scope.js";
+import { moveStock } from "../utils/stock.js";
 
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 const round3 = (n: number) => Math.round((n + Number.EPSILON) * 1000) / 1000;
@@ -90,9 +92,9 @@ async function receivedByItem(purchaseOrderId: string, executor: Pick<typeof db,
   return new Map(rows.map((r) => [r.inventoryItemId, Number(r.received)]));
 }
 
-async function loadPurchaseOrder(orgId: string, id: string) {
+async function loadPurchaseOrder(orgId: string, id: string, branch?: SQL) {
   const po = await db.query.purchaseOrders.findFirst({
-    where: and(eq(schema.purchaseOrders.id, id), eq(schema.purchaseOrders.organizationId, orgId)),
+    where: and(eq(schema.purchaseOrders.id, id), eq(schema.purchaseOrders.organizationId, orgId), branch),
   });
   if (!po) return null;
 
@@ -141,7 +143,7 @@ export async function procurementRoutes(fastify: FastifyInstance) {
     const orgId = getOrganizationId(request);
     const query = listProcurementQuerySchema.parse(request.query);
 
-    const conditions = [eq(schema.purchaseOrders.organizationId, orgId)];
+    const conditions = [eq(schema.purchaseOrders.organizationId, orgId), inBranch(request, schema.purchaseOrders.outletId)];
     if (query.outletId && query.outletId !== "all") conditions.push(eq(schema.purchaseOrders.outletId, query.outletId));
     if (query.status) conditions.push(eq(schema.purchaseOrders.status, query.status));
     if (query.vendorId) conditions.push(eq(schema.purchaseOrders.vendorId, query.vendorId));
@@ -240,7 +242,7 @@ export async function procurementRoutes(fastify: FastifyInstance) {
 
   fastify.get("/api/v1/purchase-orders/:id", manager, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const po = await loadPurchaseOrder(getOrganizationId(request), id);
+    const po = await loadPurchaseOrder(getOrganizationId(request), id, inBranch(request, schema.purchaseOrders.outletId));
     if (!po) return reply.status(404).send(error("Purchase order not found"));
     return reply.send(success(po));
   });
@@ -251,7 +253,7 @@ export async function procurementRoutes(fastify: FastifyInstance) {
     const body = updatePurchaseOrderSchema.parse(request.body);
 
     const existing = await db.query.purchaseOrders.findFirst({
-      where: and(eq(schema.purchaseOrders.id, id), eq(schema.purchaseOrders.organizationId, orgId)),
+      where: and(eq(schema.purchaseOrders.id, id), eq(schema.purchaseOrders.organizationId, orgId), inBranch(request, schema.purchaseOrders.outletId)),
     });
     if (!existing) return reply.status(404).send(error("Purchase order not found"));
     // Once sent, the vendor is working from that document
@@ -319,7 +321,7 @@ export async function procurementRoutes(fastify: FastifyInstance) {
     const { status } = updatePurchaseOrderStatusSchema.parse(request.body);
 
     const existing = await db.query.purchaseOrders.findFirst({
-      where: and(eq(schema.purchaseOrders.id, id), eq(schema.purchaseOrders.organizationId, orgId)),
+      where: and(eq(schema.purchaseOrders.id, id), eq(schema.purchaseOrders.organizationId, orgId), inBranch(request, schema.purchaseOrders.outletId)),
     });
     if (!existing) return reply.status(404).send(error("Purchase order not found"));
     if (existing.status === status) return reply.send(success(await loadPurchaseOrder(orgId, id)));
@@ -349,7 +351,7 @@ export async function procurementRoutes(fastify: FastifyInstance) {
     const orgId = getOrganizationId(request);
 
     const existing = await db.query.purchaseOrders.findFirst({
-      where: and(eq(schema.purchaseOrders.id, id), eq(schema.purchaseOrders.organizationId, orgId)),
+      where: and(eq(schema.purchaseOrders.id, id), eq(schema.purchaseOrders.organizationId, orgId), inBranch(request, schema.purchaseOrders.outletId)),
       columns: { status: true },
     });
     if (!existing) return reply.status(404).send(error("Purchase order not found"));
@@ -369,7 +371,7 @@ export async function procurementRoutes(fastify: FastifyInstance) {
     const orgId = getOrganizationId(request);
     const query = listProcurementQuerySchema.parse(request.query);
 
-    const conditions = [eq(schema.goodsReceivedNotes.organizationId, orgId)];
+    const conditions = [eq(schema.goodsReceivedNotes.organizationId, orgId), inBranch(request, schema.goodsReceivedNotes.outletId)];
     if (query.outletId && query.outletId !== "all") conditions.push(eq(schema.goodsReceivedNotes.outletId, query.outletId));
     const where = and(...conditions);
 
@@ -416,7 +418,7 @@ export async function procurementRoutes(fastify: FastifyInstance) {
     const orgId = getOrganizationId(request);
 
     const grn = await db.query.goodsReceivedNotes.findFirst({
-      where: and(eq(schema.goodsReceivedNotes.id, id), eq(schema.goodsReceivedNotes.organizationId, orgId)),
+      where: and(eq(schema.goodsReceivedNotes.id, id), eq(schema.goodsReceivedNotes.organizationId, orgId), inBranch(request, schema.goodsReceivedNotes.outletId)),
     });
     if (!grn) return reply.status(404).send(error("Goods received note not found"));
 
@@ -554,22 +556,13 @@ export async function procurementRoutes(fastify: FastifyInstance) {
             totalPrice: String(round2(quantity * unitPrice)),
           });
 
-          // Atomic increment — concurrent sales deductions cannot be lost
-          const [stock] = await tx
-            .update(schema.inventoryItems)
-            .set({
-              currentStock: sql`${schema.inventoryItems.currentStock} + ${String(quantity)}`,
-              updatedAt: new Date(),
-            })
-            .where(and(eq(schema.inventoryItems.id, item.inventoryItemId), eq(schema.inventoryItems.organizationId, orgId)))
-            .returning({ currentStock: schema.inventoryItems.currentStock });
-
-          await tx.insert(schema.stockTransactions).values({
+          // Goods go into the receiving branch's stock (atomic increment)
+          await moveStock(tx, {
             organizationId: orgId,
+            outletId: body.outletId,
             inventoryItemId: item.inventoryItemId,
+            delta: quantity,
             type: "PURCHASE_ORDER",
-            quantityChange: String(quantity),
-            balanceAfter: String(stock!.currentStock),
             notes: poNumber ? `Received via ${grnNumber} against ${poNumber}` : `Received via ${grnNumber}`,
           });
         }

@@ -30,6 +30,7 @@ import {
 } from "../socket/events.js";
 import { cancelKOT, generateModificationKOT } from "./kot.service.js";
 import { captureUndoSnapshot, clearUndoStack } from "./undo.service.js";
+import { assertDeletionAllowed, orderHasReachedKitchen, withDeletionApproval } from "./deletion-approval.service.js";
 import { platformMarkerLabel } from "./order-channel.js";
 
 // ─── Types ───
@@ -273,7 +274,7 @@ export const createOrder = atomicFn(function createOrder(input: CreateOrderInput
   }
 
   const id = uuid();
-  const orderNumber = getNextOrderNumber("OUT");
+  const orderNumber = getNextOrderNumber();
   const now = new Date().toISOString();
 
   db.insert(schema.orders)
@@ -765,6 +766,19 @@ export const updateItemQuantity = atomicFn(function updateItemQuantity(
   }
 
   const oldQty = item.quantity;
+  if (item.kotId && quantity < oldQty) {
+    assertDeletionAllowed({
+      action: "VOID_ITEM",
+      orderId,
+      orderNumber: order.orderNumber,
+      organizationId: order.organizationId,
+      outletId: order.outletId,
+      targetId: itemId,
+      targetLabel: `${oldQty - quantity}x ${item.menuItemName}`,
+      quantity: oldQty - quantity,
+      amount: item.unitPrice * (oldQty - quantity),
+    });
+  }
   if (oldQty !== quantity && !item.kotId) {
     captureUndoSnapshot(orderId, `Quantity changed: ${item.menuItemName} ${oldQty} → ${quantity}`);
   }
@@ -986,6 +1000,17 @@ export const cancelOrder = atomicFn(function cancelOrder(
   if (!options.force && !isOrderEditable(new Date(order.createdAt))) {
     throw new Error("Order is past the 48-hour edit window");
   }
+  // ERP-initiated cancels (force) are checked by the cloud before they are sent
+  if (!options.force && orderHasReachedKitchen(orderId)) {
+    assertDeletionAllowed({
+      action: "CANCEL_ORDER",
+      orderId,
+      orderNumber: order.orderNumber,
+      organizationId: order.organizationId,
+      outletId: order.outletId,
+      amount: order.totalAmount,
+    });
+  }
 
   const reason = options.reason?.trim() || "Order cancelled";
   const now = new Date().toISOString();
@@ -997,9 +1022,12 @@ export const cancelOrder = atomicFn(function cancelOrder(
     .where(eq(schema.kitchenOrderTickets.orderId, orderId))
     .all()
     .filter((k) => k.kotType !== "MODIFICATION" && ["PENDING", "IN_PROGRESS", "READY"].includes(k.status));
-  for (const kot of liveKots) {
-    cancelKOT(kot.id, reason, userId || "Staff", userId);
-  }
+  // Already approved (or not needed) as part of cancelling the order
+  withDeletionApproval(() => {
+    for (const kot of liveKots) {
+      cancelKOT(kot.id, reason, userId || "Staff", userId);
+    }
+  });
 
   db.update(schema.orders)
     .set({ status: "CANCELLED", updatedAt: now })
@@ -1057,6 +1085,20 @@ export const voidItem = atomicFn(function voidItem(
   const isPartial = voidQuantity !== undefined && voidQuantity !== null && voidQuantity < item.quantity;
   const qtyToVoid = isPartial ? (voidQuantity as number) : item.quantity;
   const remainingQty = item.quantity - qtyToVoid;
+
+  if (item.kotId) {
+    assertDeletionAllowed({
+      action: "VOID_ITEM",
+      orderId,
+      orderNumber: order.orderNumber,
+      organizationId: order.organizationId,
+      outletId: order.outletId,
+      targetId: itemId,
+      targetLabel: `${qtyToVoid}x ${item.menuItemName}`,
+      quantity: qtyToVoid,
+      amount: item.unitPrice * qtyToVoid,
+    });
+  }
 
   if (isPartial) {
     // 1. Update existing item with remaining quantity
@@ -1145,7 +1187,8 @@ export const voidItem = atomicFn(function voidItem(
       if (activeInSameKOT.length === 0) {
         // Entire KOT is now voided, cancel the KOT ticket
         try {
-          cancelKOT(item.kotId, reason, approvedBy, userId);
+          // Part of this (already allowed) void
+          withDeletionApproval(() => cancelKOT(item.kotId!, reason, approvedBy, userId));
         } catch (e) {
           console.warn("[KOT] KOT cancellation notice:", e);
         }
@@ -1185,7 +1228,11 @@ export const voidItem = atomicFn(function voidItem(
 
   queueSyncEvent("ITEM_VOIDED", {
     orderId,
+    orderNumber: order.orderNumber,
     itemId,
+    menuItemName: item.menuItemName,
+    unitPrice: item.unitPrice,
+    kotId: item.kotId,
     reason,
     approvedBy,
     voidQuantity: qtyToVoid,

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { X, Loader2, Siren, Printer, Ban, RefreshCw } from "lucide-react";
-import { apiClient } from "../../api/client";
+import { apiClient, isApprovalRequested } from "../../api/client";
 import { useCartStore } from "../../store/useCartStore";
 import { useUIStore } from "../../store/useUIStore";
 import { useAuthStore } from "../../store/useAuthStore";
@@ -134,6 +134,11 @@ export const KOTHistoryModal: React.FC<KOTHistoryModalProps> = ({ orderId, order
       // Items on the KOT were voided server-side — refresh the cart
       await retrieveHeldBill(orderId);
     } catch (err) {
+      if (isApprovalRequested(err)) {
+        showNotification(`🔐 ${err.message}`);
+        setCancelling(null);
+        return;
+      }
       setError(err instanceof Error ? err.message : "Failed to cancel KOT");
     } finally {
       setBusy(null);

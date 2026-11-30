@@ -1,0 +1,1 @@
+ALTER TABLE `outlet_config` ADD `bill_prefix` text;

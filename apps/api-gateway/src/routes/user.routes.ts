@@ -23,6 +23,7 @@ import { hashPassword } from "../utils/password.js";
 import { invalidateUserCache } from "../plugins/auth.js";
 import { success, paginated, error } from "../utils/response.js";
 import { publishSyncUpdate } from "../utils/sync-publisher.js";
+import { branchScope, inBranch, OTHER_BRANCH_MESSAGE } from "../utils/branch-scope.js";
 
 /** Strip sensitive fields from user objects before sending to client */
 function sanitizeUser(user: typeof cloudSchema.users.$inferSelect) {
@@ -66,7 +67,7 @@ export async function userRoutes(fastify: FastifyInstance) {
       const orgId = getOrganizationId(request);
       const query = listUsersQuerySchema.parse(request.query);
 
-      const conditions = [eq(cloudSchema.users.organizationId, orgId)];
+      const conditions = [eq(cloudSchema.users.organizationId, orgId), inBranch(request, cloudSchema.users.outletId)];
 
       if (query.outletId) {
         conditions.push(eq(cloudSchema.users.outletId, query.outletId));
@@ -104,7 +105,13 @@ export async function userRoutes(fastify: FastifyInstance) {
     async (request, reply) => {
       const orgId = getOrganizationId(request);
       const parsedBody = createUserSchema.parse(request.body);
-      const body = { ...parsedBody, email: parsedBody.email?.trim().toLowerCase() || undefined };
+      // A branch manager's new staff always belong to that branch
+      const scope = branchScope(request);
+      const body = {
+        ...parsedBody,
+        outletId: scope ?? parsedBody.outletId,
+        email: parsedBody.email?.trim().toLowerCase() || undefined,
+      };
 
       // If email provided, check uniqueness
       if (body.email) {
@@ -170,7 +177,8 @@ export async function userRoutes(fastify: FastifyInstance) {
     const user = await db.query.users.findFirst({
       where: and(
         eq(cloudSchema.users.id, id),
-        eq(cloudSchema.users.organizationId, orgId)
+        eq(cloudSchema.users.organizationId, orgId),
+        inBranch(request, cloudSchema.users.outletId)
       ),
     });
 
@@ -191,10 +199,16 @@ export async function userRoutes(fastify: FastifyInstance) {
       const body = updateUserSchema.parse(request.body);
 
       const target = await db.query.users.findFirst({
-        where: and(eq(cloudSchema.users.id, id), eq(cloudSchema.users.organizationId, orgId)),
+        where: and(eq(cloudSchema.users.id, id), eq(cloudSchema.users.organizationId, orgId), inBranch(request, cloudSchema.users.outletId)),
       });
       if (!target) {
         return reply.status(404).send(error("User not found"));
+      }
+
+      // A branch manager cannot move staff out of their branch
+      const scope = branchScope(request);
+      if (scope && body.outletId !== undefined && body.outletId !== scope) {
+        return reply.status(403).send(error(OTHER_BRANCH_MESSAGE));
       }
 
       // ── Who may change whom ──
@@ -322,7 +336,8 @@ export async function userRoutes(fastify: FastifyInstance) {
       const targetUser = await db.query.users.findFirst({
         where: and(
           eq(cloudSchema.users.id, id),
-          eq(cloudSchema.users.organizationId, orgId)
+          eq(cloudSchema.users.organizationId, orgId),
+          inBranch(request, cloudSchema.users.outletId)
         ),
       });
       if (!targetUser) {

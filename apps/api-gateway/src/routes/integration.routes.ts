@@ -28,6 +28,7 @@ import {
 import * as schema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
 import { getOrganizationId, requireMinRole } from "../middleware/auth.js";
+import { inBranch } from "../utils/branch-scope.js";
 import { success, paginated, error } from "../utils/response.js";
 import { webhookQueue } from "../config/queue.js";
 import { createRateLimiter } from "../utils/rate-limit.js";
@@ -166,7 +167,7 @@ export async function integrationRoutes(fastify: FastifyInstance) {
       const orgId = getOrganizationId(request);
       const query = listIntegrationConfigsQuerySchema.parse(request.query);
 
-      const conditions = [eq(schema.integrationConfigs.organizationId, orgId)];
+      const conditions = [eq(schema.integrationConfigs.organizationId, orgId), inBranch(request, schema.integrationConfigs.outletId)];
       if (query.outletId) {
         conditions.push(eq(schema.integrationConfigs.outletId, query.outletId));
       }
@@ -203,7 +204,7 @@ export async function integrationRoutes(fastify: FastifyInstance) {
       // Check for duplicate
       const existing = await db.query.integrationConfigs.findFirst({
         where: and(
-          eq(schema.integrationConfigs.organizationId, orgId),
+          eq(schema.integrationConfigs.organizationId, orgId), inBranch(request, schema.integrationConfigs.outletId),
           eq(schema.integrationConfigs.outletId, body.outletId),
           eq(schema.integrationConfigs.provider, body.provider)
         ),
@@ -252,7 +253,7 @@ export async function integrationRoutes(fastify: FastifyInstance) {
         .where(
           and(
             eq(schema.integrationConfigs.id, id),
-            eq(schema.integrationConfigs.organizationId, orgId)
+            eq(schema.integrationConfigs.organizationId, orgId), inBranch(request, schema.integrationConfigs.outletId)
           )
         )
         .returning();
@@ -278,7 +279,7 @@ export async function integrationRoutes(fastify: FastifyInstance) {
         .where(
           and(
             eq(schema.integrationConfigs.id, id),
-            eq(schema.integrationConfigs.organizationId, orgId)
+            eq(schema.integrationConfigs.organizationId, orgId), inBranch(request, schema.integrationConfigs.outletId)
           )
         )
         .returning();
@@ -302,7 +303,7 @@ export async function integrationRoutes(fastify: FastifyInstance) {
       const query = listOnlineOrdersQuerySchema.parse(request.query);
 
       const conditions = [
-        eq(schema.onlineOrders.organizationId, orgId),
+        eq(schema.onlineOrders.organizationId, orgId), inBranch(request, schema.onlineOrders.outletId),
         eq(schema.onlineOrders.outletId, query.outletId),
       ];
 
@@ -349,7 +350,7 @@ export async function integrationRoutes(fastify: FastifyInstance) {
       const onlineOrder = await db.query.onlineOrders.findFirst({
         where: and(
           eq(schema.onlineOrders.id, id),
-          eq(schema.onlineOrders.organizationId, orgId)
+          eq(schema.onlineOrders.organizationId, orgId), inBranch(request, schema.onlineOrders.outletId)
         ),
       });
 
@@ -398,7 +399,7 @@ export async function integrationRoutes(fastify: FastifyInstance) {
         .where(
           and(
             eq(schema.onlineOrders.id, id),
-            eq(schema.onlineOrders.organizationId, orgId)
+            eq(schema.onlineOrders.organizationId, orgId), inBranch(request, schema.onlineOrders.outletId)
           )
         )
         .returning();

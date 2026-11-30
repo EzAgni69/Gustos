@@ -48,11 +48,13 @@ export async function apiClient<T>(
 
   if (!response.ok) {
     let errorMessage = `HTTP Error: ${response.status} ${response.statusText}`;
+    let errorCode: string | undefined;
     try {
       const errorData = await response.json();
       if (errorData.message) {
         errorMessage = errorData.message;
       }
+      if (typeof errorData.code === "string") errorCode = errorData.code;
     } catch {
       // ignore JSON parse error
     }
@@ -67,7 +69,7 @@ export async function apiClient<T>(
       }
     }
 
-    throw new ApiError(errorMessage, response.status);
+    throw new ApiError(errorMessage, response.status, errorCode);
   }
 
   // Handle empty responses
@@ -81,9 +83,19 @@ export async function apiClient<T>(
 /** Error carrying the HTTP status, so callers can tell 4xx (user error) from 5xx / offline. */
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.code = code;
   }
+}
+
+/**
+ * The branch is locked by the main branch: instead of doing the deletion the
+ * server filed an approval request. Not a failure — tell the user and move on.
+ */
+export function isApprovalRequested(err: unknown): err is ApiError {
+  return err instanceof ApiError && err.code === "APPROVAL_REQUESTED";
 }

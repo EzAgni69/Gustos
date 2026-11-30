@@ -12,6 +12,7 @@ import { createRecipeSchema } from "@gusto/api-contracts";
 import * as cloudSchema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
 import { getOrganizationId, requireMinRole } from "../middleware/auth.js";
+import { inBranch } from "../utils/branch-scope.js";
 import { success, error } from "../utils/response.js";
 
 export async function recipeRoutes(fastify: FastifyInstance) {
@@ -23,7 +24,7 @@ export async function recipeRoutes(fastify: FastifyInstance) {
 
     // Get all outlets for org
     const outlets = await db.query.outlets.findMany({
-      where: eq(cloudSchema.outlets.organizationId, orgId),
+      where: and(eq(cloudSchema.outlets.organizationId, orgId), inBranch(request, cloudSchema.outlets.id)),
       columns: { id: true }
     });
     const outletIds = outlets.map(o => o.id);
@@ -97,7 +98,8 @@ export async function recipeRoutes(fastify: FastifyInstance) {
     const outlet = await db.query.outlets.findFirst({
       where: and(
         eq(cloudSchema.outlets.id, menuItem.outletId),
-        eq(cloudSchema.outlets.organizationId, orgId)
+        eq(cloudSchema.outlets.organizationId, orgId),
+        inBranch(request, cloudSchema.outlets.id)
       )
     });
 
@@ -163,7 +165,8 @@ export async function recipeRoutes(fastify: FastifyInstance) {
     const outlet = await db.query.outlets.findFirst({
       where: and(
         eq(cloudSchema.outlets.id, menuItem.outletId),
-        eq(cloudSchema.outlets.organizationId, orgId)
+        eq(cloudSchema.outlets.organizationId, orgId),
+        inBranch(request, cloudSchema.outlets.id)
       )
     });
 

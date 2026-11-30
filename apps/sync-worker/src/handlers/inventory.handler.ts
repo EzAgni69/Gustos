@@ -15,6 +15,9 @@
  *   - self-healing — a bill voided after payment gets its stock back,
  *                    and a corrected order is adjusted to the right amount
  *
+ * Stock is per branch: the order's branch is the one whose `outlet_stock`
+ * row moves (created on first use).
+ *
  * Stock is changed with an atomic `current_stock = current_stock + Δ`, and all
  * work for one order is serialized with an advisory lock, so concurrent jobs
  * can never lose an update.
@@ -66,6 +69,7 @@ export async function reconcileInventoryForOrder(
     if (!order) {
       return { applied: false, reason: "order not found", movements: [] as StockMovement[], outletId: null as string | null };
     }
+    const outletId = order.outletId;
 
     // ── What the order should have consumed ──
     const desired = new Map<string, number>();
@@ -118,32 +122,40 @@ export async function reconcileInventoryForOrder(
       const delta = round3(target - (bookedNet.get(inventoryItemId) ?? 0));
       if (Math.abs(delta) < EPSILON) continue;
 
-      // Atomic, tenant-scoped update. Stock may go negative: better to record
-      // the truth and alert than to block a sale that already happened.
-      const [updated] = await tx
-        .update(schema.inventoryItems)
-        .set({
-          currentStock: sql`${schema.inventoryItems.currentStock} + ${String(delta)}`,
-          updatedAt: new Date(),
-        })
-        .where(
-          and(eq(schema.inventoryItems.id, inventoryItemId), eq(schema.inventoryItems.organizationId, organizationId))
-        )
-        .returning({
-          name: schema.inventoryItems.name,
-          unit: schema.inventoryItems.unit,
-          currentStock: schema.inventoryItems.currentStock,
-          minimumStock: schema.inventoryItems.minimumStock,
-        });
-
-      if (!updated) {
+      // Atomic update of this branch's stock. Stock may go negative: better
+      // to record the truth and alert than to block a sale that already happened.
+      const item = await tx.query.inventoryItems.findFirst({
+        where: and(eq(schema.inventoryItems.id, inventoryItemId), eq(schema.inventoryItems.organizationId, organizationId)),
+        columns: { name: true, unit: true, minimumStock: true },
+      });
+      if (!item) {
         warnings.push(`Inventory item ${inventoryItemId} not found for order ${order.orderNumber} — skipped`);
         continue;
       }
 
+      const [stock] = await tx
+        .insert(schema.outletStock)
+        .values({
+          organizationId,
+          outletId,
+          inventoryItemId,
+          currentStock: String(delta),
+          minimumStock: item.minimumStock,
+        })
+        .onConflictDoUpdate({
+          target: [schema.outletStock.outletId, schema.outletStock.inventoryItemId],
+          set: {
+            currentStock: sql`${schema.outletStock.currentStock} + excluded.current_stock`,
+            updatedAt: new Date(),
+          },
+        })
+        .returning({ currentStock: schema.outletStock.currentStock, minimumStock: schema.outletStock.minimumStock });
+      const updated = { name: item.name, unit: item.unit, currentStock: stock!.currentStock, minimumStock: stock!.minimumStock };
+
       const balanceAfter = Number(updated.currentStock);
       await tx.insert(schema.stockTransactions).values({
         organizationId,
+        outletId,
         inventoryItemId,
         orderId,
         type: delta < 0 ? "ORDER_DEDUCTION" : "ADJUSTMENT",

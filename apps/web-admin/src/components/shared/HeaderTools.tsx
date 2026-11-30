@@ -6,7 +6,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { AlertTriangle, Bell, Search, UtensilsCrossed, type LucideIcon } from "lucide-react";
+import { AlertTriangle, Bell, Search, ShieldAlert, UtensilsCrossed, type LucideIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useRealtimeEvent, type SyncUpdateData } from "@/lib/socket-context";
@@ -130,7 +130,7 @@ export function QuickNav({ items }: { items: QuickNavItem[] }) {
 
 interface Alert {
   id: number;
-  kind: "stock" | "online";
+  kind: "stock" | "online" | "approval";
   title: string;
   detail?: string;
   href: string;
@@ -162,6 +162,20 @@ function toAlert(data: SyncUpdateData): Alert | null {
       at: new Date(),
     };
   }
+  if (data.eventType === "DELETION_REQUEST_UPDATED" && (p.status === "PENDING" || p.status === "UNAUTHORIZED")) {
+    const order = p.orderNumber ? ` #${String(p.orderNumber)}` : "";
+    return {
+      id: ++alertSeq,
+      kind: "approval",
+      title: p.status === "PENDING" ? `Approval needed: order${order}` : `Removed without approval: order${order}`,
+      detail:
+        p.status === "PENDING"
+          ? "A branch wants to delete or void part of an order."
+          : "A branch removed an order without asking. The sale is kept until you decide.",
+      href: "/approvals",
+      at: new Date(),
+    };
+  }
   if (data.eventType === "ONLINE_ORDER_AUTO_REJECTED") {
     return {
       id: ++alertSeq,
@@ -183,7 +197,7 @@ export function AlertsBell() {
   const [open, setOpen] = useState(false);
   const boxRef = useRef<HTMLDivElement>(null);
 
-  useRealtimeEvent(["LOW_STOCK_ALERT", "ONLINE_ORDER_RECEIVED", "ONLINE_ORDER_AUTO_REJECTED"], (data) => {
+  useRealtimeEvent(["LOW_STOCK_ALERT", "ONLINE_ORDER_RECEIVED", "ONLINE_ORDER_AUTO_REJECTED", "DELETION_REQUEST_UPDATED"], (data) => {
     const alert = toAlert(data);
     if (!alert) return;
     setAlerts((prev) => [alert, ...prev].slice(0, MAX_ALERTS));
@@ -247,6 +261,8 @@ export function AlertsBell() {
                   >
                     {a.kind === "stock" ? (
                       <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                    ) : a.kind === "approval" ? (
+                      <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
                     ) : (
                       <UtensilsCrossed className="mt-0.5 h-4 w-4 shrink-0 text-blue-600" />
                     )}

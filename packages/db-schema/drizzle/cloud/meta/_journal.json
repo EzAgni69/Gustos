@@ -36,6 +36,20 @@
       "when": 1794307097479,
       "tag": "0004_futuristic_natasha_romanoff",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1795676700305,
+      "tag": "0005_majestic_madame_masque",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1796019428795,
+      "tag": "0006_branch_isolation",
+      "breakpoints": true
     }
   ]
 }

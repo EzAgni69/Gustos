@@ -13,6 +13,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { eq, and, gte, or, isNull, asc, sql } from "drizzle-orm";
 import type { OutletSyncStatus } from "@gusto/api-contracts";
 import { getOrganizationId, requireMinRole } from "../middleware/auth.js";
+import { inBranch } from "../utils/branch-scope.js";
 import { success, error } from "../utils/response.js";
 import { posSyncQueue } from "../config/queue.js";
 import { db } from "../db/index.js";
@@ -53,7 +54,7 @@ async function authenticatePos(
   reply: FastifyReply,
   claimedOutletId: string | undefined
 ): Promise<PosOutletContext | null> {
-  const check = checkPosApiKey(header(request, "x-pos-api-key"), claimedOutletId);
+  const check = await checkPosApiKey(header(request, "x-pos-api-key"), claimedOutletId);
   if (!check.ok) {
     reply.status(check.status).send(error(check.message));
     return null;
@@ -268,7 +269,7 @@ export async function syncRoutes(fastify: FastifyInstance) {
 
       const [outlets, heartbeats, commandCounts] = await Promise.all([
         db.query.outlets.findMany({
-          where: eq(schema.outlets.organizationId, orgId),
+          where: and(eq(schema.outlets.organizationId, orgId), inBranch(request, schema.outlets.id)),
           columns: { id: true, name: true },
           orderBy: (o, { asc: a }) => [a(o.name)],
         }),
@@ -394,6 +395,8 @@ export async function syncRoutes(fastify: FastifyInstance) {
       phone: outlet.phone,
       gstNumber: outlet.gstNumber,
       isActive: outlet.isActive,
+      requireDeletionApproval: outlet.requireDeletionApproval,
+      billPrefix: outlet.billPrefix ?? null,
     };
 
     const now = new Date().toISOString();

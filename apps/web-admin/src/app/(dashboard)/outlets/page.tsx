@@ -54,6 +54,8 @@ import {
   Activity,
   Wifi,
   Building2,
+  Copy,
+  KeyRound,
 } from "lucide-react";
 import { apiFetch } from "@/lib/api-client";
 import { FranchiseFormDialog, FranchiseDeleteDialog } from "@/components/outlets/FranchiseDialogs";
@@ -81,6 +83,72 @@ export default function OutletsPage() {
   const [deletingFranchise, setDeletingFranchise] = useState<Franchise | null>(null);
   const [activeTab, setActiveTab] = useState("outlets");
 
+  // Only the owner may lock a branch's deletions or issue POS keys. Staff
+  // assigned to a branch only ever see that branch.
+  const [isOwner, setIsOwner] = useState(false);
+  const [seesAllBranches, setSeesAllBranches] = useState(false);
+  const [lockSaving, setLockSaving] = useState<string | null>(null);
+  useEffect(() => {
+    apiFetch<{ role: string; outletId: string | null }>("/auth/me").then((res) => {
+      const owner = !!res.success && (res.data?.role === "OWNER" || res.data?.role === "SUPER_ADMIN");
+      setIsOwner(owner);
+      setSeesAllBranches(owner || (!!res.success && !res.data?.outletId));
+    });
+  }, []);
+
+  // ─── Branch POS key (shown once) ───
+  const [issuedKey, setIssuedKey] = useState<{ outletId: string; outletName: string; posApiKey: string } | null>(null);
+  const [keySaving, setKeySaving] = useState<string | null>(null);
+
+  const copyText = async (text: string, what: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast({ title: `${what} copied`, variant: "success" });
+    } catch {
+      toast({ title: `Could not copy — select the ${what.toLowerCase()} and copy it by hand`, variant: "error" });
+    }
+  };
+
+  const issuePosKey = async (outlet: Outlet) => {
+    const replacing = outlet.hasPosKey
+      ? `\n\n${outlet.name} already has a key. The old key stops working at once, so the branch POS will stop syncing until its .env has the new one.`
+      : `\n\nAfter this, ${outlet.name} only accepts its own key (the shared key stops working for this branch).`;
+    if (!confirm(`Issue a new POS key for ${outlet.name}?${replacing}`)) return;
+    setKeySaving(outlet.id);
+    const res = await apiFetch<{ outletId: string; outletName: string; posApiKey: string }>(`/outlets/${outlet.id}/pos-key`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    setKeySaving(null);
+    if (res.success && res.data) {
+      setIssuedKey(res.data);
+      setOutlets((prev) => prev.map((o) => (o.id === outlet.id ? { ...o, hasPosKey: true } : o)));
+    } else {
+      toast({ title: "Could not issue a key", description: res.message, variant: "error" });
+    }
+  };
+
+  const toggleDeletionLock = async (outlet: Outlet, on: boolean) => {
+    setLockSaving(outlet.id);
+    const res = await apiFetch<Outlet>(`/outlets/${outlet.id}`, {
+      method: "PUT",
+      body: JSON.stringify({ requireDeletionApproval: on }),
+    });
+    setLockSaving(null);
+    if (res.success && res.data) {
+      setOutlets((prev) => prev.map((o) => (o.id === outlet.id ? res.data! : o)));
+      toast({
+        title: on ? `${outlet.name}: deletions need your approval` : `${outlet.name}: approval switched off`,
+        description: on
+          ? "Once the kitchen has an order, the branch must ask you before cancelling it, voiding items or voiding a paid bill. The POS picks this up within a minute."
+          : "The branch can cancel and void orders on its own again.",
+        variant: "success",
+      });
+    } else {
+      toast({ title: "Could not change the setting", description: res.message, variant: "error" });
+    }
+  };
+
   const outletForm = useForm<CreateOutlet & { isActive?: boolean }>({
     resolver: zodResolver(createOutletSchema) as any,
     defaultValues: {
@@ -89,6 +157,7 @@ export default function OutletsPage() {
       address: "",
       phone: "",
       gstNumber: "",
+      billPrefix: "",
       isActive: true,
     },
   });
@@ -104,7 +173,14 @@ export default function OutletsPage() {
     ]);
 
     if (franchisesRes.success && franchisesRes.data) {
-      setFranchises(franchisesRes.data);
+      // A branch user only gets their own outlet back: hide the other franchises
+      const visibleFranchiseIds = new Set((outletsRes.data ?? []).map((o) => o.franchiseId));
+      const branchOnly = outletsRes.success && (outletsRes.data?.length ?? 0) <= 1;
+      setFranchises(
+        branchOnly && outletsRes.data?.length
+          ? franchisesRes.data.filter((f) => visibleFranchiseIds.has(f.id))
+          : franchisesRes.data
+      );
     } else {
       setError(franchisesRes.message || "Failed to load franchises");
     }
@@ -153,6 +229,7 @@ export default function OutletsPage() {
       address: "",
       phone: "",
       gstNumber: "",
+      billPrefix: "",
       isActive: true,
     });
     setIsOutletModalOpen(true);
@@ -167,6 +244,7 @@ export default function OutletsPage() {
       address: outlet.address,
       phone: outlet.phone || "",
       gstNumber: outlet.gstNumber || "",
+      billPrefix: outlet.billPrefix || "",
       isActive: outlet.isActive,
     });
     setIsOutletModalOpen(true);
@@ -184,6 +262,9 @@ export default function OutletsPage() {
           phone: data.phone || null,
           gstNumber: data.gstNumber || null,
           isActive: data.isActive,
+          ...(seesAllBranches && data.billPrefix && data.billPrefix !== (editingOutlet.billPrefix ?? "")
+            ? { billPrefix: data.billPrefix }
+            : {}),
         }),
       });
 
@@ -208,6 +289,7 @@ export default function OutletsPage() {
           address: data.address,
           phone: data.phone || undefined,
           gstNumber: data.gstNumber || undefined,
+          billPrefix: data.billPrefix || undefined,
         }),
       });
 
@@ -269,6 +351,9 @@ export default function OutletsPage() {
           <TableHead className="w-[220px]">Name</TableHead>
           <TableHead>Address</TableHead>
           <TableHead className="w-[100px]">Status</TableHead>
+          <TableHead className="w-[170px]" title="When on, this branch must ask the owner before deleting orders that reached the kitchen or voiding paid bills">
+            Deletion approval
+          </TableHead>
           <TableHead className="w-[180px]">Last Sync</TableHead>
           <TableHead className="text-right w-[80px]">Actions</TableHead>
         </TableRow>
@@ -276,8 +361,27 @@ export default function OutletsPage() {
       <TableBody>
         {outletList.map((outlet) => (
           <TableRow key={outlet.id}>
-            <TableCell className="font-medium text-gray-900">
-              {outlet.name}
+            <TableCell>
+              <div className="font-medium text-gray-900 flex items-center gap-2">
+                {outlet.name}
+                {outlet.billPrefix && (
+                  <span
+                    className="rounded bg-blue-50 px-1.5 py-0.5 text-[11px] font-semibold text-blue-700"
+                    title={`Bills from this branch are numbered INV-${outlet.billPrefix}-…`}
+                  >
+                    {outlet.billPrefix}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                className="mt-0.5 flex items-center gap-1 font-mono text-[11px] text-gray-400 hover:text-gray-700"
+                title="Copy this branch's ID — it goes in the branch POS .env as OUTLET_ID"
+                onClick={() => copyText(outlet.id, "Branch ID")}
+              >
+                {outlet.id}
+                <Copy className="h-3 w-3" />
+              </button>
             </TableCell>
             <TableCell className="text-gray-500 text-sm">
               {outlet.address}
@@ -292,6 +396,19 @@ export default function OutletsPage() {
               >
                 {outlet.isActive ? "Active" : "Inactive"}
               </span>
+            </TableCell>
+            <TableCell>
+              <div className="flex items-center gap-2">
+                <Switch
+                  aria-label={`Require owner approval to delete orders at ${outlet.name}`}
+                  checked={!!outlet.requireDeletionApproval}
+                  disabled={!isOwner || lockSaving === outlet.id}
+                  onCheckedChange={(checked: boolean) => toggleDeletionLock(outlet, checked)}
+                />
+                <span className="text-xs text-gray-500" title={isOwner ? undefined : "Only the owner can change this"}>
+                  {outlet.requireDeletionApproval ? "Owner approves" : "Off"}
+                </span>
+              </div>
             </TableCell>
             <TableCell className="text-gray-400 text-sm">
               {/* Most recent sync timestamp — shown when available */}
@@ -313,13 +430,21 @@ export default function OutletsPage() {
                     <Edit className="w-4 h-4 mr-2" />
                     Edit
                   </DropdownMenuItem>
-                  <DropdownMenuItem
-                    className="text-red-600"
-                    onClick={() => handleDeleteOutlet(outlet.id)}
-                  >
-                    <Trash2 className="w-4 h-4 mr-2" />
-                    Delete
-                  </DropdownMenuItem>
+                  {isOwner && (
+                    <DropdownMenuItem disabled={keySaving === outlet.id} onClick={() => issuePosKey(outlet)}>
+                      <KeyRound className="w-4 h-4 mr-2" />
+                      {outlet.hasPosKey ? "Replace POS key" : "Issue POS key"}
+                    </DropdownMenuItem>
+                  )}
+                  {isOwner && (
+                    <DropdownMenuItem
+                      className="text-red-600"
+                      onClick={() => handleDeleteOutlet(outlet.id)}
+                    >
+                      <Trash2 className="w-4 h-4 mr-2" />
+                      Delete
+                    </DropdownMenuItem>
+                  )}
                 </DropdownMenuContent>
               </DropdownMenu>
             </TableCell>
@@ -342,8 +467,8 @@ export default function OutletsPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          <Button variant="outline" onClick={openCreateFranchiseModal}>
+        <div className={`flex items-center gap-2 ${seesAllBranches ? "" : "hidden"}`}>
+          <Button variant="outline" onClick={openCreateFranchiseModal} disabled={!isOwner}>
             <Plus className="w-4 h-4 mr-2" />
             New Franchise
           </Button>
@@ -613,6 +738,28 @@ export default function OutletsPage() {
                 </div>
               </div>
 
+              {seesAllBranches && (
+                <div className="space-y-2">
+                  <Label htmlFor="billPrefix">Bill prefix</Label>
+                  <Input
+                    id="billPrefix"
+                    placeholder={editingOutlet ? "" : "Leave empty to use B1, B2, …"}
+                    maxLength={8}
+                    className="uppercase"
+                    {...outletForm.register("billPrefix")}
+                  />
+                  <p className="text-xs text-gray-500">
+                    Bills are numbered INV-{(outletForm.watch("billPrefix") || "B1").toUpperCase()}-20261130-0001, so numbers never
+                    repeat across branches. Letters and digits, up to 8.
+                  </p>
+                  {outletForm.formState.errors.billPrefix && (
+                    <p className="text-red-500 text-xs font-medium">
+                      {String(outletForm.formState.errors.billPrefix.message)}
+                    </p>
+                  )}
+                </div>
+              )}
+
               {editingOutlet && (
                 <div className="flex items-center space-x-2 pt-2">
                   <Switch
@@ -649,6 +796,44 @@ export default function OutletsPage() {
               </Button>
             </DialogFooter>
           </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* ─── Newly issued POS key (shown once) ─── */}
+      <Dialog open={!!issuedKey} onOpenChange={(open) => !open && setIssuedKey(null)}>
+        <DialogContent className="sm:max-w-[560px]">
+          <DialogHeader>
+            <DialogTitle>POS key for {issuedKey?.outletName}</DialogTitle>
+            <DialogDescription>
+              Copy it now — it is not shown again. Put these two lines in the .env file of this branch&apos;s POS
+              (or in the branches file used to build the POS zips), then restart the POS.
+            </DialogDescription>
+          </DialogHeader>
+          {issuedKey && (
+            <div className="space-y-3">
+              <pre className="whitespace-pre-wrap break-all rounded-md bg-gray-900 p-3 font-mono text-xs text-gray-100">
+                {`OUTLET_ID=${issuedKey.outletId}\nPOS_API_KEY=${issuedKey.posApiKey}`}
+              </pre>
+              <p className="text-xs text-amber-700">
+                Only this branch&apos;s POS can use this key. Any other key — including the shared one — is now refused for
+                this branch.
+              </p>
+            </div>
+          )}
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() =>
+                issuedKey && copyText(`OUTLET_ID=${issuedKey.outletId}\nPOS_API_KEY=${issuedKey.posApiKey}`, "Key")
+              }
+            >
+              <Copy className="w-4 h-4 mr-2" />
+              Copy
+            </Button>
+            <Button onClick={() => setIssuedKey(null)} className="bg-blue-600 hover:bg-blue-700">
+              Done
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 

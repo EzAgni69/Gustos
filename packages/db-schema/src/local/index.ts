@@ -268,7 +268,34 @@ export const outletConfig = sqliteTable("outlet_config", {
   logoImagePath: text("logo_image_path"),
   defaultGstRate: text("default_gst_rate").default("5").notNull(),
   currencySymbol: text("currency_symbol").default("₹").notNull(),
+  // Set by the organization owner in the ERP: fired orders, KOTs and paid
+  // bills can only be removed after the main branch approves.
+  requireDeletionApproval: integer("require_deletion_approval", { mode: "boolean" }).default(false).notNull(),
+  // Set per branch in the ERP; printed in bill / order numbers (INV-<prefix>-…)
+  billPrefix: text("bill_prefix"),
   updatedAt: text("updated_at").notNull(),
+});
+
+// ─── Deletion requests (waiting for main-branch approval) ───
+
+export const deletionRequests = sqliteTable("deletion_requests", {
+  id: text("id").primaryKey(),
+  orderId: text("order_id").notNull(),
+  orderNumber: text("order_number").notNull(),
+  action: text("action").notNull(), // CANCEL_ORDER | VOID_ITEM | CANCEL_KOT | VOID_SETTLED_BILL
+  targetId: text("target_id"), // item / KOT id
+  targetLabel: text("target_label"),
+  quantity: integer("quantity"),
+  amount: real("amount").default(0).notNull(),
+  reason: text("reason").notNull(),
+  approvedByLocal: text("approved_by_local"), // the "approved by" name typed on the POS
+  requestedBy: text("requested_by"),
+  requestedByName: text("requested_by_name"),
+  status: text("status").default("PENDING").notNull(), // PENDING | APPLIED | REJECTED | FAILED
+  decisionNote: text("decision_note"),
+  decidedByName: text("decided_by_name"),
+  createdAt: text("created_at").notNull(),
+  decidedAt: text("decided_at"),
 });
 
 // ─── Local Users (PIN-based auth, synced from cloud) ───

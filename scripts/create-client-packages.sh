@@ -10,7 +10,61 @@ set -e
 # ==============================================================================
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DIST_DIR="$ROOT_DIR/dist-packages"
+DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist-packages}"
+
+# ─── Which branches to package ───
+# Every branch needs its own POS package: the branch id decides which menu,
+# tables and staff it downloads and where its sales show up in the ERP.
+#
+#   BRANCHES_FILE=branches.csv ./scripts/create-client-packages.sh
+#       one line per branch:  Branch name,<outlet id>,<POS key>
+#       (ERP → Outlets: copy the ID; "POS key" issues the key)
+#
+#   OUTLET_ID=<id> POS_API_KEY=<key> BRANCH_NAME="Andheri" ./scripts/create-client-packages.sh
+#       a single branch
+#
+# Keep the branches file out of git — it holds POS keys.
+UUID_RE='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+BRANCH_NAMES=()
+BRANCH_IDS=()
+BRANCH_KEYS=()
+if [ -n "${BRANCHES_FILE:-}" ]; then
+  if [ ! -f "$BRANCHES_FILE" ]; then
+    echo "❌ BRANCHES_FILE not found: $BRANCHES_FILE" >&2
+    exit 1
+  fi
+  while IFS=, read -r b_name b_id b_key || [ -n "$b_name" ]; do
+    b_name="$(echo "$b_name" | xargs)"; b_id="$(echo "${b_id:-}" | xargs)"; b_key="$(echo "${b_key:-}" | xargs)"
+    [ -z "$b_name" ] && continue
+    case "$b_name" in \#*) continue ;; esac
+    BRANCH_NAMES+=("$b_name"); BRANCH_IDS+=("$b_id"); BRANCH_KEYS+=("$b_key")
+  done < "$BRANCHES_FILE"
+elif [ -n "${OUTLET_ID:-}" ]; then
+  BRANCH_NAMES+=("${BRANCH_NAME:-branch}"); BRANCH_IDS+=("$OUTLET_ID"); BRANCH_KEYS+=("${POS_API_KEY:-}")
+fi
+if [ "${#BRANCH_IDS[@]}" -eq 0 ]; then
+  echo "❌ No branch given. Each branch needs its own POS package." >&2
+  echo "   BRANCHES_FILE=branches.csv ./scripts/create-client-packages.sh   (lines: Name,<outlet id>,<POS key>)" >&2
+  echo "   or OUTLET_ID=<id> POS_API_KEY=<key> BRANCH_NAME=<name> ./scripts/create-client-packages.sh" >&2
+  exit 1
+fi
+SEEN_IDS=" "
+for i in "${!BRANCH_IDS[@]}"; do
+  if ! [[ "${BRANCH_IDS[$i]}" =~ $UUID_RE ]]; then
+    echo "❌ Branch \"${BRANCH_NAMES[$i]}\": \"${BRANCH_IDS[$i]}\" is not an outlet id (copy it from ERP → Outlets)" >&2
+    exit 1
+  fi
+  lower_id="$(echo "${BRANCH_IDS[$i]}" | tr '[:upper:]' '[:lower:]')"
+  case "$SEEN_IDS" in *" $lower_id "*)
+    echo "❌ Two branches share the outlet id ${BRANCH_IDS[$i]} — every branch needs its own" >&2
+    exit 1 ;;
+  esac
+  SEEN_IDS="$SEEN_IDS$lower_id "
+  if [ -z "${BRANCH_KEYS[$i]}" ]; then
+    echo "⚠️  Branch \"${BRANCH_NAMES[$i]}\" has no POS key: it will work offline but the cloud will refuse its sync."
+  fi
+done
+echo "Branches to package: ${BRANCH_NAMES[*]}"
 
 echo "=========================================="
 echo "📦 Generating Client Distribution Packages"
@@ -77,20 +131,26 @@ DELETE FROM print_queue;
 DELETE FROM sync_outbox;
 DELETE FROM event_log;
 DELETE FROM sequences;
-DELETE FROM sync_meta WHERE id = 'session-secret';
-UPDATE dining_tables SET status = 'AVAILABLE', current_order_id = NULL;
+DELETE FROM sync_meta;
+-- Menu, tables, staff and outlet settings belong to one branch: each branch's
+-- POS downloads its own from the cloud on first start (needs internet once).
+DELETE FROM menu_items;
+DELETE FROM menu_categories;
+DELETE FROM dining_tables;
+DELETE FROM local_users;
+DELETE FROM outlet_config;
 PRAGMA foreign_keys = ON;
 VACUUM;
 SQL
-  echo "   Cleaned demo orders/bills/shifts from packaged database"
+  # Tables added by newer migrations may not exist in an older source database
+  for optional_table in deletion_requests; do
+    if [ -n "$(sqlite3 "$PKG_DB" "SELECT name FROM sqlite_master WHERE type='table' AND name='$optional_table';")" ]; then
+      sqlite3 "$PKG_DB" "DELETE FROM $optional_table;"
+    fi
+  done
+  echo "   Cleaned demo data from packaged database (each branch downloads its own menu, tables and staff)"
 fi
 
-# The cloud refuses POS sync without the shared key. Take it from the
-# environment of whoever builds the package (same value as POS_API_KEY on Railway).
-if [ -z "${POS_API_KEY:-}" ]; then
-  echo "⚠️  POS_API_KEY is not set: the packaged POS will work offline but cloud sync will be rejected."
-  echo "    Re-run as: POS_API_KEY=<value from Railway> ./scripts/create-client-packages.sh"
-fi
 
 # 5. Create Standalone POS Package runner
 echo "📄 Step 4: Writing launcher scripts & packaging all dependencies for POS Desktop..."
@@ -201,8 +261,7 @@ export POS_LOCAL_PORT=8080
 export POS_LOCAL_DB_PATH="./data/local.sqlite"
 export API_GATEWAY_URL="${API_GATEWAY_URL:-https://api-service-production-a0cd.up.railway.app}"
 export CLOUD_API_URL="${CLOUD_API_URL:-https://api-service-production-a0cd.up.railway.app}"
-export OUTLET_ID="${OUTLET_ID:-00000000-0000-0000-0000-000000000003}"
-export ORGANIZATION_ID="${ORGANIZATION_ID:-00000000-0000-0000-0000-000000000001}"
+# OUTLET_ID and POS_API_KEY come from .env (this branch's own values)
 export CLOUD_SYNC_ENABLED="true"
 node server/dist/index.js
 EOF
@@ -249,8 +308,7 @@ set POS_LOCAL_PORT=8080
 set POS_LOCAL_DB_PATH=./data/local.sqlite
 if "%API_GATEWAY_URL%"=="" set API_GATEWAY_URL=https://api-service-production-a0cd.up.railway.app
 if "%CLOUD_API_URL%"=="" set CLOUD_API_URL=https://api-service-production-a0cd.up.railway.app
-if "%OUTLET_ID%"=="" set OUTLET_ID=00000000-0000-0000-0000-000000000003
-if "%ORGANIZATION_ID%"=="" set ORGANIZATION_ID=00000000-0000-0000-0000-000000000001
+REM OUTLET_ID and POS_API_KEY come from .env (this branch's own values)
 set CLOUD_SYNC_ENABLED=true
 node server/dist/index.js
 if errorlevel 1 (
@@ -260,18 +318,21 @@ if errorlevel 1 (
 )
 EOF
 
-# Pre-configure .env for local server
-cat << EOF > "$DIST_DIR/gusto-pos-desktop/.env"
+# .env is written per branch when the zips are made (write_branch_env)
+write_branch_env() {
+  cat << ENVFILE > "$1/.env"
+# Gusto POS — ${2}
 POS_LOCAL_PORT=8080
 POS_LOCAL_DB_PATH=./data/local.sqlite
 API_GATEWAY_URL=https://api-service-production-a0cd.up.railway.app
 CLOUD_API_URL=https://api-service-production-a0cd.up.railway.app
-ORGANIZATION_ID=00000000-0000-0000-0000-000000000001
-OUTLET_ID=00000000-0000-0000-0000-000000000003
+# This branch's outlet id (ERP → Outlets). Never copy this file to another branch.
+OUTLET_ID=${3}
 CLOUD_SYNC_ENABLED=true
-# Must equal POS_API_KEY on the Railway api-gateway service
-POS_API_KEY=${POS_API_KEY:-}
-EOF
+# This branch's own POS key (ERP → Outlets → POS key)
+POS_API_KEY=${4}
+ENVFILE
+}
 
 # Copy comprehensive client handover guide if available
 if [ -f "$ROOT_DIR/docs/CLIENT_HANDOVER_AND_RUN_GUIDE.md" ]; then
@@ -585,11 +646,23 @@ EOF
 # 9. Create Zip Archives
 echo "🗜️ Step 5: Creating distributable zip archives..."
 cd "$DIST_DIR"
-zip -r "gusto-pos-desktop.zip" "gusto-pos-desktop" -q
+POS_ZIPS=()
+for i in "${!BRANCH_IDS[@]}"; do
+  slug="$(echo "${BRANCH_NAMES[$i]}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g')"
+  [ -z "$slug" ] && slug="branch-$((i + 1))"
+  dir="gusto-pos-$slug"
+  rm -rf "$dir" "$dir.zip"
+  cp -R "gusto-pos-desktop" "$dir"
+  write_branch_env "$dir" "${BRANCH_NAMES[$i]}" "${BRANCH_IDS[$i]}" "${BRANCH_KEYS[$i]}"
+  zip -r "$dir.zip" "$dir" -q
+  POS_ZIPS+=("$dir.zip")
+  echo "   📦 ${BRANCH_NAMES[$i]} → $DIST_DIR/$dir.zip"
+done
+rm -rf "gusto-pos-desktop"
 zip -r "gusto-kds.zip" "gusto-kds" -q
 zip -r "gusto-captain.zip" "gusto-captain" -q
 if [ -f "CLIENT_HANDOVER_AND_RUN_GUIDE.md" ]; then
-  zip -r "gusto-client-release.zip" "gusto-pos-desktop.zip" "gusto-kds.zip" "gusto-captain.zip" "CLIENT_HANDOVER_AND_RUN_GUIDE.md" -q
+  zip -r "gusto-client-release.zip" "${POS_ZIPS[@]}" "gusto-kds.zip" "gusto-captain.zip" "CLIENT_HANDOVER_AND_RUN_GUIDE.md" -q
 fi
 
 echo ""
@@ -597,7 +670,7 @@ echo "=========================================="
 echo "✅ All Client Packages Created Successfully!"
 echo "=========================================="
 echo "Outputs:"
-echo "1. POS Desktop:     $DIST_DIR/gusto-pos-desktop.zip"
+for z in "${POS_ZIPS[@]}"; do echo "1. POS (one per branch): $DIST_DIR/$z"; done
 echo "2. KDS TV:          $DIST_DIR/gusto-kds.zip"
 echo "3. Captain App:     $DIST_DIR/gusto-captain.zip"
 echo "4. All-in-one Pack: $DIST_DIR/gusto-client-release.zip"

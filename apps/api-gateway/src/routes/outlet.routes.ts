@@ -6,10 +6,15 @@
  * GET    /api/v1/outlets/:id — Get outlet
  * PUT    /api/v1/outlets/:id — Update outlet
  * DELETE /api/v1/outlets/:id — Delete outlet
+ * POST   /api/v1/outlets/:id/pos-key — Issue this branch's own POS key (owner; shown once)
+ * DELETE /api/v1/outlets/:id/pos-key — Withdraw it (owner)
+ *
+ * A branch user only ever sees their own branch.
  */
 
 import type { FastifyInstance } from "fastify";
-import { eq, and, count } from "drizzle-orm";
+import { createHash, randomBytes } from "node:crypto";
+import { eq, and, count, like } from "drizzle-orm";
 import {
   createOutletSchema,
   updateOutletSchema,
@@ -20,6 +25,32 @@ import { db } from "../db/index.js";
 import { requireMinRole, getOrganizationId } from "../middleware/auth.js";
 import { success, paginated, error } from "../utils/response.js";
 import { publishSyncUpdate } from "../utils/sync-publisher.js";
+import { inBranch, requireAllBranches } from "../utils/branch-scope.js";
+import { forgetOutletPosKey } from "../utils/pos-auth.js";
+
+type OutletRow = typeof cloudSchema.outlets.$inferSelect;
+
+/** Never send the POS key hash to the browser. */
+function formatOutlet<T extends OutletRow>(outlet: T) {
+  const { posKeyHash, ...rest } = outlet;
+  return { ...rest, hasPosKey: !!posKeyHash };
+}
+
+const isUniqueViolation = (err: unknown) => (err as { code?: string } | null)?.code === "23505";
+
+/** Next free "B<n>" prefix for a new branch. */
+async function nextBillPrefix(orgId: string): Promise<string> {
+  const rows = await db
+    .select({ prefix: cloudSchema.outlets.billPrefix })
+    .from(cloudSchema.outlets)
+    .where(and(eq(cloudSchema.outlets.organizationId, orgId), like(cloudSchema.outlets.billPrefix, "B%")));
+  const used = new Set(rows.map((r) => r.prefix));
+  let n = 1;
+  while (used.has(`B${n}`)) n++;
+  return `B${n}`;
+}
+
+const isOwnerRole = (role: string) => role === "OWNER" || role === "SUPER_ADMIN";
 
 export async function outletRoutes(fastify: FastifyInstance) {
   fastify.addHook("preHandler", fastify.authenticate);
@@ -29,7 +60,7 @@ export async function outletRoutes(fastify: FastifyInstance) {
     const orgId = getOrganizationId(request);
     const query = listOutletsQuerySchema.parse(request.query);
 
-    const conditions = [eq(cloudSchema.outlets.organizationId, orgId)];
+    const conditions = [eq(cloudSchema.outlets.organizationId, orgId), inBranch(request, cloudSchema.outlets.id)];
 
     if (query.franchiseId) {
       conditions.push(eq(cloudSchema.outlets.franchiseId, query.franchiseId));
@@ -51,7 +82,7 @@ export async function outletRoutes(fastify: FastifyInstance) {
     ]);
 
     const total = totalResult[0]?.count ?? 0;
-    return reply.send(paginated(outlets, total, query.page, query.limit));
+    return reply.send(paginated(outlets.map(formatOutlet), total, query.page, query.limit));
   });
 
   // ─── Create Outlet ───
@@ -59,6 +90,7 @@ export async function outletRoutes(fastify: FastifyInstance) {
     "/api/v1/outlets",
     { preHandler: [requireMinRole("MANAGER")] },
     async (request, reply) => {
+      if (requireAllBranches(request, reply)) return;
       const orgId = getOrganizationId(request);
       const body = createOutletSchema.parse(request.body);
 
@@ -74,20 +106,27 @@ export async function outletRoutes(fastify: FastifyInstance) {
         return reply.status(400).send(error("Franchise not found in your organization"));
       }
 
-      const results = await db
-        .insert(cloudSchema.outlets)
-        .values({
-          franchiseId: body.franchiseId,
-          organizationId: orgId,
-          name: body.name,
-          address: body.address,
-          phone: body.phone,
-          gstNumber: body.gstNumber,
-        })
-        .returning();
-      const outlet = results[0]!;
+      let outlet: OutletRow;
+      try {
+        const results = await db
+          .insert(cloudSchema.outlets)
+          .values({
+            franchiseId: body.franchiseId,
+            organizationId: orgId,
+            name: body.name,
+            address: body.address,
+            phone: body.phone,
+            gstNumber: body.gstNumber,
+            billPrefix: body.billPrefix ?? (await nextBillPrefix(orgId)),
+          })
+          .returning();
+        outlet = results[0]!;
+      } catch (err) {
+        if (isUniqueViolation(err)) return reply.status(409).send(error("Another branch already uses this bill prefix"));
+        throw err;
+      }
 
-      return reply.status(201).send(success(outlet, "Outlet created"));
+      return reply.status(201).send(success(formatOutlet(outlet), "Outlet created"));
     }
   );
 
@@ -99,7 +138,8 @@ export async function outletRoutes(fastify: FastifyInstance) {
     const outlet = await db.query.outlets.findFirst({
       where: and(
         eq(cloudSchema.outlets.id, id),
-        eq(cloudSchema.outlets.organizationId, orgId)
+        eq(cloudSchema.outlets.organizationId, orgId),
+        inBranch(request, cloudSchema.outlets.id)
       ),
       with: {
         franchise: true,
@@ -112,7 +152,7 @@ export async function outletRoutes(fastify: FastifyInstance) {
       return reply.status(404).send(error("Outlet not found"));
     }
 
-    return reply.send(success(outlet));
+    return reply.send(success(formatOutlet(outlet)));
   });
 
   // ─── Update Outlet ───
@@ -124,16 +164,31 @@ export async function outletRoutes(fastify: FastifyInstance) {
       const orgId = getOrganizationId(request);
       const body = updateOutletSchema.parse(request.body);
 
-      const results = await db
-        .update(cloudSchema.outlets)
-        .set({ ...body, updatedAt: new Date() })
-        .where(
-          and(
-            eq(cloudSchema.outlets.id, id),
-            eq(cloudSchema.outlets.organizationId, orgId)
+      // Only the owner may lock or unlock a branch's deletions — a branch
+      // manager must not be able to switch off the check on their own branch.
+      if (body.requireDeletionApproval !== undefined && request.user.role !== "OWNER" && request.user.role !== "SUPER_ADMIN") {
+        return reply.status(403).send(error("Only the owner can change deletion approval for a branch"));
+      }
+      // Bill numbers must stay unique across branches; a branch can't rename its own series
+      if (body.billPrefix !== undefined && requireAllBranches(request, reply)) return;
+
+      let results: OutletRow[];
+      try {
+        results = await db
+          .update(cloudSchema.outlets)
+          .set({ ...body, updatedAt: new Date() })
+          .where(
+            and(
+              eq(cloudSchema.outlets.id, id),
+              eq(cloudSchema.outlets.organizationId, orgId),
+              inBranch(request, cloudSchema.outlets.id)
+            )
           )
-        )
-        .returning();
+          .returning();
+      } catch (err) {
+        if (isUniqueViolation(err)) return reply.status(409).send(error("Another branch already uses this bill prefix"));
+        throw err;
+      }
 
       const updated = results[0];
       if (!updated) {
@@ -142,7 +197,7 @@ export async function outletRoutes(fastify: FastifyInstance) {
 
       await publishSyncUpdate(orgId, id, "CONFIG_UPDATED");
 
-      return reply.send(success(updated, "Outlet updated"));
+      return reply.send(success(formatOutlet(updated), "Outlet updated"));
     }
   );
 
@@ -170,6 +225,59 @@ export async function outletRoutes(fastify: FastifyInstance) {
       }
 
       return reply.send(success(null, "Outlet deleted"));
+    }
+  );
+
+  // ─── Branch POS key ───
+  // The key is shown once; only its SHA-256 is stored. Once a branch has its
+  // own key, the shared POS_API_KEY no longer works for that branch.
+  fastify.post(
+    "/api/v1/outlets/:id/pos-key",
+    { preHandler: [requireMinRole("OWNER")] },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const orgId = getOrganizationId(request);
+      if (!isOwnerRole(request.user.role)) return reply.status(403).send(error("Only the owner can issue POS keys"));
+
+      const key = `gpk_${randomBytes(32).toString("hex")}`;
+      const [updated] = await db
+        .update(cloudSchema.outlets)
+        .set({
+          posKeyHash: createHash("sha256").update(key).digest("hex"),
+          posKeyCreatedAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .where(and(eq(cloudSchema.outlets.id, id), eq(cloudSchema.outlets.organizationId, orgId)))
+        .returning({ id: cloudSchema.outlets.id, name: cloudSchema.outlets.name });
+      if (!updated) return reply.status(404).send(error("Outlet not found"));
+      forgetOutletPosKey(updated.id);
+
+      return reply.send(
+        success(
+          { outletId: updated.id, outletName: updated.name, posApiKey: key },
+          "New POS key issued. Put it in this branch's POS .env as POS_API_KEY — the old key stops working now."
+        )
+      );
+    }
+  );
+
+  fastify.delete(
+    "/api/v1/outlets/:id/pos-key",
+    { preHandler: [requireMinRole("OWNER")] },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const orgId = getOrganizationId(request);
+      if (!isOwnerRole(request.user.role)) return reply.status(403).send(error("Only the owner can withdraw POS keys"));
+
+      const [updated] = await db
+        .update(cloudSchema.outlets)
+        .set({ posKeyHash: null, posKeyCreatedAt: null, updatedAt: new Date() })
+        .where(and(eq(cloudSchema.outlets.id, id), eq(cloudSchema.outlets.organizationId, orgId)))
+        .returning({ id: cloudSchema.outlets.id });
+      if (!updated) return reply.status(404).send(error("Outlet not found"));
+      forgetOutletPosKey(updated.id);
+
+      return reply.send(success(null, "Branch POS key withdrawn"));
     }
   );
 }

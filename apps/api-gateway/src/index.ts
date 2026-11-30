@@ -50,6 +50,7 @@ import { recipeRoutes } from "./routes/recipe.routes.js";
 import { stockRoutes } from "./routes/stock.routes.js";
 import { vendorRoutes } from "./routes/vendor.routes.js";
 import { procurementRoutes } from "./routes/procurement.routes.js";
+import { deletionRequestRoutes } from "./routes/deletion-request.routes.js";
 import { pgClient } from "./db/index.js";
 
 
@@ -180,6 +181,7 @@ await fastify.register(recipeRoutes);
 await fastify.register(stockRoutes);
 await fastify.register(vendorRoutes);
 await fastify.register(procurementRoutes);
+await fastify.register(deletionRequestRoutes);
 
 // ─── Health Check ───
 // Reports the dependencies too, so a load balancer stops routing to an

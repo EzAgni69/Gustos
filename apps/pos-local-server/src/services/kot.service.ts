@@ -29,6 +29,7 @@ import { queueSyncEvent } from "./sync.service.js";
 import { queuePrint, isKotPrintingEnabled } from "./print.service.js";
 import { getOrderChannel } from "./order-channel.js";
 import { recalculateOrderTotals } from "./order.service.js";
+import { assertDeletionAllowed } from "./deletion-approval.service.js";
 
 /**
  * Generate a KOT for items in an order that haven't been sent to kitchen yet.
@@ -586,9 +587,29 @@ export const cancelKOT = atomicFn(function cancelKOT(
   if (!kot) throw new Error("KOT not found");
   if (kot.status === "CANCELLED") throw new Error("KOT is already cancelled");
   if (kot.kotType === "MODIFICATION") throw new Error("Modification slips cannot be cancelled");
-  const kotOrder = db.select({ status: schema.orders.status }).from(schema.orders).where(eq(schema.orders.id, kot.orderId)).get();
+  const kotOrder = db.select().from(schema.orders).where(eq(schema.orders.id, kot.orderId)).get();
   if (kotOrder?.status === "COMPLETED") {
     throw new Error("Order is already paid — void the settled bill instead");
+  }
+  if (kotOrder) {
+    const value = db
+      .select({ quantity: schema.kotItems.quantity, unitPrice: schema.orderItems.unitPrice, status: schema.orderItems.status })
+      .from(schema.kotItems)
+      .innerJoin(schema.orderItems, eq(schema.orderItems.id, schema.kotItems.orderItemId))
+      .where(eq(schema.kotItems.kotId, kotId))
+      .all()
+      .filter((r) => r.status !== "VOIDED")
+      .reduce((sum, r) => sum + r.quantity * r.unitPrice, 0);
+    assertDeletionAllowed({
+      action: "CANCEL_KOT",
+      orderId: kot.orderId,
+      orderNumber: kotOrder.orderNumber,
+      organizationId: kotOrder.organizationId,
+      outletId: kotOrder.outletId,
+      targetId: kotId,
+      targetLabel: `KOT ${kot.kotNumber}`,
+      amount: value,
+    });
   }
 
   const now = new Date().toISOString();

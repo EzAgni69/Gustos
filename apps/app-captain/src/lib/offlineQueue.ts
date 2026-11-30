@@ -250,6 +250,13 @@ export async function drainOfflineQueue(
         const body = await response.json().catch(() => null);
         const message = body?.message || `HTTP ${response.status}`;
 
+        // A locked branch: the POS filed an approval request instead — that
+        // is the expected outcome, so the action is done, not failed
+        if (body?.code === "APPROVAL_REQUESTED") {
+          synced++;
+          continue;
+        }
+
         if (response.status === 401) {
           stopped = true; // session expired — resume after sign-in
           updatedQueue.push(action);

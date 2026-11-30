@@ -336,6 +336,8 @@ export const processCheckout = atomicFn(function processCheckout(
       logoImagePath: null,
       defaultGstRate: "5",
       currencySymbol: "₹",
+      requireDeletionApproval: false,
+      billPrefix: null,
       updatedAt: now,
     };
   }

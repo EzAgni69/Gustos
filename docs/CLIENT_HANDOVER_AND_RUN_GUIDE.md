@@ -86,12 +86,17 @@ Clients receive **four self-contained packages**:
 
 ## 3. Step-by-Step Setup & How to Run All Services
 
-### Package 1: Gusto POS Desktop & Local Server (`gusto-pos-desktop.zip`)
+### Package 1: Gusto POS Desktop & Local Server (`gusto-pos-<branch>.zip`, one per branch)
 
 This package is the central nerve center for local restaurant operations. It runs the local server and hosts both the Cashier Billing UI and the Kitchen KDS UI.
 
+> [!IMPORTANT]
+> **Every branch gets its own POS zip.** The zip's `.env` holds that branch's `OUTLET_ID` and `POS_API_KEY`; they decide which menu, tables and staff the POS downloads and where its sales appear in the ERP. Never copy one branch's POS folder or `.env` to another branch — see *Walkthrough 7*.
+>
+> The POS needs internet the first time it starts, to download its branch's menu, tables and staff.
+
 #### Installation & Launch:
-1. Extract `gusto-pos-desktop.zip` to your desired folder (e.g. `C:\GustoPOS` on Windows or `~/GustoPOS` on macOS).
+1. Extract this branch's `gusto-pos-<branch>.zip` to your desired folder (e.g. `C:\GustoPOS` on Windows or `~/GustoPOS` on macOS).
 2. Ensure Node.js is installed by opening a terminal/command prompt and typing `node -v`.
 3. **Launch the POS Server:**
    - **On Windows:** Double-click `start-pos.bat`.
@@ -102,7 +107,7 @@ This package is the central nerve center for local restaurant operations. It run
      ```
 4. **What happens automatically:**
    - The local Express server starts on port `8080`.
-   - The pre-seeded SQLite database (`data/local.sqlite`) initializes.
+   - The SQLite database (`data/local.sqlite`) initializes and downloads this branch's menu, tables and staff from the cloud.
    - Your default browser automatically opens to **`http://localhost:8080`** (POS Cashier Billing Counter).
    - The KDS Kitchen Display is simultaneously available at **`http://localhost:8080/kds`**.
 5. **Staff Login:**
@@ -415,6 +420,44 @@ Walk your client through these exact test scenarios during a live demonstration:
 5. Reconnect internet:
    - The background poller detects connection and flushes all events to the cloud.
    - Check the **Web Admin Cloud Dashboard** (`http://localhost:3000`): Today's revenue and inventory stock deductions reflect the offline orders automatically.
+
+---
+
+### Walkthrough 6: Branch Deletion Approval (main branch controls deletions)
+The owner can stop a branch from removing orders on its own — for example, deleting cash bills so they never reach the main branch.
+
+1. In the **Web Admin**, sign in as the **owner** and open **Outlets**. Switch **Deletion approval** on for the branch. (Managers see the switch but cannot change it.) The branch POS picks it up within a minute, usually within seconds.
+2. On that branch's POS, once an order's KOT has gone to the kitchen, these now need the owner's approval:
+   - cancelling the order,
+   - voiding an item or reducing its quantity,
+   - cancelling a KOT,
+   - voiding a paid bill.
+
+   Staff fill in the usual reason screen; the POS replies **"Sent to the main branch for approval"** and leaves the order exactly as it was. Orders that have not been sent to the kitchen can still be changed freely.
+3. The request appears in the Web Admin under **Approvals → Waiting for you** (and in the alerts bell), with the branch, order, amount, payment mode, reason and who asked.
+4. The owner clicks **Approve** or **Reject** (with an optional note). An approval is carried out on the branch POS automatically; staff see the outcome as a notification. The ERP shows whether it was done.
+5. If a branch removes an order **without** asking (for instance with an outdated POS build), the cloud does **not** drop the sale. It appears under **Approvals → Removed without approval**, where the owner can **Accept removal** or **Keep sale**.
+6. While the switch is on, only the owner can cancel or delete that branch's orders from the Web Admin.
+
+### Walkthrough 7: Setting Up Several Branches
+1. **Create the branch.** Web Admin → **Outlets** → **Add Outlet** (owner or head office). Each branch gets a **bill prefix** (B1, B2, … or your own, e.g. `AND`). Bills are numbered `INV-<prefix>-YYYYMMDD-0001` and orders `<prefix>-YYYYMMDD-0001`, so numbers never repeat across branches. Only the owner / head office can change a prefix.
+2. **Give it a menu, tables and staff.** Menus, tables and staff belong to one branch. Staff added *without* a branch are head office: they can sign in at every branch POS.
+3. **Issue the branch's POS key.** On the branch's row, open the **⋯** menu → **Issue POS key** (owner only). Copy the two lines it shows (`OUTLET_ID=…`, `POS_API_KEY=…`); the key is shown once. From then on only that key works for that branch — the shared key is refused for it, and its key is refused for every other branch. **Replace POS key** stops the old one at once.
+4. **Build the branch zips.** Put one line per branch in a file kept out of git, then run the packager:
+   ```bash
+   # branches.csv — Branch name,<outlet id>,<POS key>
+   Andheri,8f1c…,gpk_…
+   Bandra,d7d6…,gpk_…
+
+   BRANCHES_FILE=branches.csv ./scripts/create-client-packages.sh
+   ```
+   This makes `gusto-pos-andheri.zip`, `gusto-pos-bandra.zip`, … each with its own `.env`.
+5. **Who sees what in the Web Admin:**
+   - **Owner** — every branch, plus approvals, POS keys and bill prefixes.
+   - **Staff with no branch (head office)** — every branch.
+   - **Staff assigned to a branch** (e.g. a branch manager) — only their branch: its orders, reports, menu, tables, staff, stock, approvals and live alerts. Asking for another branch is refused. Staff they add always belong to their branch.
+6. **Stock is per branch.** Inventory items (name, unit, cost, recipes) are shared, but each branch has its own stock. A sale at a branch deducts from that branch, and goods received (GRN) go into the branch that received them. Pick a branch on **Inventory** to see or count its stock; **All branches** shows the total and the split. Use **Transfer** to move stock between branches. A branch manager can send stock to another branch but not take it from one.
+   > When this version is first installed, the stock the ERP already held moves to your oldest branch; other branches start at zero. Correct them with a stock count or a transfer.
 
 ---
 

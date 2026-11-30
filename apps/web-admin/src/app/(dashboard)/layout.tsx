@@ -23,6 +23,7 @@ import {
   ChevronRight,
   CalendarDays,
   MessageSquare,
+  ShieldCheck,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -58,6 +59,11 @@ const sidebarNavItems = [
     title: "Orders",
     href: "/orders",
     icon: ClipboardList,
+  },
+  {
+    title: "Approvals",
+    href: "/approvals",
+    icon: ShieldCheck,
   },
   {
     title: "Tables",

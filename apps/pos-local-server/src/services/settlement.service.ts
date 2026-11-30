@@ -18,6 +18,7 @@ import { db } from "../db/index.js";
 import { atomicFn } from "../db/tx.js";
 import { syncOrderToCloud } from "./order-sync.service.js";
 import { emitOrderUpdated } from "../socket/events.js";
+import { assertDeletionAllowed } from "./deletion-approval.service.js";
 
 export const CORRECTABLE_PAYMENT_MODES = ["CASH", "CARD", "UPI", "ONLINE", "SPLIT"] as const;
 export type CorrectablePaymentMode = (typeof CORRECTABLE_PAYMENT_MODES)[number];
@@ -191,6 +192,17 @@ export const voidSettledOrder = atomicFn(function voidSettledOrder(orderId: stri
   const reason = requireText(input.reason, "reason");
   const approvedBy = requireText(input.approvedBy, "approvedBy");
   const { order, invoice } = loadSettled(orderId);
+  assertDeletionAllowed({
+    action: "VOID_SETTLED_BILL",
+    orderId,
+    orderNumber: order.orderNumber,
+    organizationId: order.organizationId,
+    outletId: order.outletId,
+    targetId: invoice.id,
+    targetLabel: `Bill ${invoice.invoiceNumber}`,
+    amount: invoice.totalAmount + (invoice.tipAmount ?? 0),
+    paymentMode: invoice.paymentMode,
+  });
 
   const now = new Date().toISOString();
   const refundAmount = roundCurrency(invoice.totalAmount + (invoice.tipAmount ?? 0));

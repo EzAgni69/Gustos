@@ -10,6 +10,8 @@
  * Supported:
  *   ORDER_COMMAND { action: "UPDATE", orderId, status?, notes? }
  *   ORDER_COMMAND { action: "DELETE", orderId }
+ *   DELETION_DECISION { requestId, orderId, decision: "APPROVED" | "REJECTED", note?, decidedByName? }
+ *     — the main branch's answer to a deletion request (deletion-approval.service.ts)
  */
 
 import { eq } from "drizzle-orm";
@@ -20,6 +22,7 @@ import { atomicFn } from "../db/tx.js";
 import { cancelOrder } from "./order.service.js";
 import { queueOrderSnapshot, suppressOrderSnapshot } from "./order-sync.service.js";
 import { emitOrderUpdated } from "../socket/events.js";
+import { applyDeletionDecision, type DeletionDecision } from "./deletion-approval.service.js";
 
 const OUTLET_ID = process.env.OUTLET_ID || "";
 const API_GATEWAY_URL = process.env.API_GATEWAY_URL || "http://localhost:3001";
@@ -153,8 +156,11 @@ export async function pullCloudCommands(): Promise<number> {
 
     const results = commands.map((cmd) => {
       try {
-        const outcome = applyCloudCommand(cmd);
-        console.log(`[CloudCommands] ${cmd.payload?.action ?? cmd.eventType} ${cmd.payload?.orderNumber ?? ""}: ${outcome}`);
+        const outcome =
+          cmd.eventType === "DELETION_DECISION"
+            ? applyDeletionDecision((cmd.payload ?? {}) as DeletionDecision)
+            : applyCloudCommand(cmd);
+        console.log(`[CloudCommands] ${cmd.payload?.action ?? cmd.eventType} ${cmd.payload?.orderNumber ?? cmd.payload?.orderId ?? ""}: ${outcome}`);
         return { id: cmd.id, ok: true, message: outcome };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);

@@ -31,6 +31,7 @@ import {
 import * as cloudSchema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
 import { requireMinRole, getOrganizationId } from "../middleware/auth.js";
+import { inBranch } from "../utils/branch-scope.js";
 import { success, paginated, error } from "../utils/response.js";
 import { publishSyncUpdate } from "../utils/sync-publisher.js";
 import { STANDARD_MENU_CATEGORIES, STANDARD_MENU_ITEMS } from "../data/standard-menu.js";
@@ -49,7 +50,7 @@ export async function menuRoutes(fastify: FastifyInstance) {
     const outlet = await db.query.outlets.findFirst({
       where: and(
         eq(cloudSchema.outlets.id, query.outletId),
-        eq(cloudSchema.outlets.organizationId, orgId)
+        eq(cloudSchema.outlets.organizationId, orgId), inBranch(request, cloudSchema.outlets.id)
       ),
     });
 
@@ -77,7 +78,7 @@ export async function menuRoutes(fastify: FastifyInstance) {
       const outlet = await db.query.outlets.findFirst({
         where: and(
           eq(cloudSchema.outlets.id, body.outletId),
-          eq(cloudSchema.outlets.organizationId, orgId)
+          eq(cloudSchema.outlets.organizationId, orgId), inBranch(request, cloudSchema.outlets.id)
         ),
       });
 
@@ -122,7 +123,7 @@ export async function menuRoutes(fastify: FastifyInstance) {
       const outlet = await db.query.outlets.findFirst({
         where: and(
           eq(cloudSchema.outlets.id, category.outletId),
-          eq(cloudSchema.outlets.organizationId, orgId)
+          eq(cloudSchema.outlets.organizationId, orgId), inBranch(request, cloudSchema.outlets.id)
         ),
       });
 
@@ -162,7 +163,7 @@ export async function menuRoutes(fastify: FastifyInstance) {
       const outlet = await db.query.outlets.findFirst({
         where: and(
           eq(cloudSchema.outlets.id, category.outletId),
-          eq(cloudSchema.outlets.organizationId, orgId)
+          eq(cloudSchema.outlets.organizationId, orgId), inBranch(request, cloudSchema.outlets.id)
         ),
       });
 
@@ -191,7 +192,7 @@ export async function menuRoutes(fastify: FastifyInstance) {
     const outlet = await db.query.outlets.findFirst({
       where: and(
         eq(cloudSchema.outlets.id, query.outletId),
-        eq(cloudSchema.outlets.organizationId, orgId)
+        eq(cloudSchema.outlets.organizationId, orgId), inBranch(request, cloudSchema.outlets.id)
       ),
     });
 
@@ -242,7 +243,7 @@ export async function menuRoutes(fastify: FastifyInstance) {
       const outlet = await db.query.outlets.findFirst({
         where: and(
           eq(cloudSchema.outlets.id, body.outletId),
-          eq(cloudSchema.outlets.organizationId, orgId)
+          eq(cloudSchema.outlets.organizationId, orgId), inBranch(request, cloudSchema.outlets.id)
         ),
       });
 
@@ -302,7 +303,7 @@ export async function menuRoutes(fastify: FastifyInstance) {
     const outlet = await db.query.outlets.findFirst({
       where: and(
         eq(cloudSchema.outlets.id, item.outletId),
-        eq(cloudSchema.outlets.organizationId, orgId)
+        eq(cloudSchema.outlets.organizationId, orgId), inBranch(request, cloudSchema.outlets.id)
       ),
     });
 
@@ -333,7 +334,7 @@ export async function menuRoutes(fastify: FastifyInstance) {
       const outlet = await db.query.outlets.findFirst({
         where: and(
           eq(cloudSchema.outlets.id, item.outletId),
-          eq(cloudSchema.outlets.organizationId, orgId)
+          eq(cloudSchema.outlets.organizationId, orgId), inBranch(request, cloudSchema.outlets.id)
         ),
       });
 
@@ -385,7 +386,7 @@ export async function menuRoutes(fastify: FastifyInstance) {
       const outlet = await db.query.outlets.findFirst({
         where: and(
           eq(cloudSchema.outlets.id, item.outletId),
-          eq(cloudSchema.outlets.organizationId, orgId)
+          eq(cloudSchema.outlets.organizationId, orgId), inBranch(request, cloudSchema.outlets.id)
         ),
       });
 
@@ -422,7 +423,7 @@ export async function menuRoutes(fastify: FastifyInstance) {
       }
 
       const outlet = await db.query.outlets.findFirst({
-        where: and(eq(cloudSchema.outlets.id, outletId), eq(cloudSchema.outlets.organizationId, orgId)),
+        where: and(eq(cloudSchema.outlets.id, outletId), eq(cloudSchema.outlets.organizationId, orgId), inBranch(request, cloudSchema.outlets.id)),
       });
       if (!outlet) {
         return reply.status(404).send(error("Outlet not found"));

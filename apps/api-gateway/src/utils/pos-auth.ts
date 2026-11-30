@@ -12,12 +12,18 @@
  *   POS_API_KEY           a single shared key
  *       Accepted for any outlet. Fine for a single-restaurant deployment.
  *
- * With neither configured the gateway fails closed in production. Outside
+ *   Branch keys issued in the ERP (Outlets → POS key)
+ *       Stored as a SHA-256 in `outlets.pos_key_hash`. A branch key only
+ *       works for its own branch, and once a branch has one the shared
+ *       POS_API_KEY is refused for that branch. This is the recommended way
+ *       to run several branches: no Railway variable has to change.
+ *
+ * With none configured the gateway fails closed in production. Outside
  * production (or with ALLOW_INSECURE_POS_SYNC=true) requests are accepted
  * with a warning so local development works without setup.
  */
 
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { eq } from "drizzle-orm";
 import * as schema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
@@ -46,6 +52,38 @@ function parseOutletKeys(): Map<string, string> {
 
 let warnedInsecure = false;
 
+// ─── Branch keys stored in the database ───
+
+const KEY_CACHE_MS = 30_000;
+/** sha256(key) → outlet id (null = no branch has this key) */
+const keyCache = new Map<string, { outletId: string | null; expires: number }>();
+
+const sha256 = (v: string) => createHash("sha256").update(v).digest("hex");
+
+async function outletForBranchKey(key: string): Promise<string | null> {
+  const hash = sha256(key);
+  const cached = keyCache.get(hash);
+  if (cached && cached.expires > Date.now()) return cached.outletId;
+  const row = await db.query.outlets.findFirst({
+    where: eq(schema.outlets.posKeyHash, hash),
+    columns: { id: true },
+  });
+  const outletId = row?.id ?? null;
+  keyCache.set(hash, { outletId, expires: Date.now() + KEY_CACHE_MS });
+  if (keyCache.size > 2_000) {
+    for (const [k, v] of keyCache) if (v.expires < Date.now()) keyCache.delete(k);
+  }
+  return outletId;
+}
+
+/** Call after issuing or withdrawing a branch key so it applies at once. */
+export function forgetOutletPosKey(outletId: string): void {
+  for (const [hash, v] of keyCache) if (v.outletId === outletId) keyCache.delete(hash);
+  outletCache.delete(outletId.toLowerCase());
+  // A newly issued key may be cached as "unknown"
+  for (const [hash, v] of keyCache) if (v.outletId === null) keyCache.delete(hash);
+}
+
 export type PosKeyCheck =
   | { ok: true; /** Set when the key is bound to one outlet */ boundOutletId: string | null }
   | { ok: false; status: 401 | 403 | 503; message: string };
@@ -53,10 +91,21 @@ export type PosKeyCheck =
 /**
  * Check a POS API key, optionally for a specific outlet.
  */
-export function checkPosApiKey(apiKey: string | undefined | null, outletId?: string | null): PosKeyCheck {
+export async function checkPosApiKey(apiKey: string | undefined | null, outletId?: string | null): Promise<PosKeyCheck> {
   const outletKeys = parseOutletKeys();
   const sharedKey = process.env.POS_API_KEY?.trim() || "";
   const key = typeof apiKey === "string" ? apiKey.trim() : "";
+
+  // Branch keys issued in the ERP come first
+  if (key) {
+    const boundOutletId = await outletForBranchKey(key);
+    if (boundOutletId) {
+      if (outletId && outletId.toLowerCase() !== boundOutletId.toLowerCase()) {
+        return { ok: false, status: 403, message: "This POS API key is not valid for the requested outlet" };
+      }
+      return { ok: true, boundOutletId };
+    }
+  }
 
   if (outletKeys.size === 0 && !sharedKey) {
     const insecureAllowed = process.env.ALLOW_INSECURE_POS_SYNC === "true" || !isProduction();
@@ -86,7 +135,14 @@ export function checkPosApiKey(apiKey: string | undefined | null, outletId?: str
     }
   }
 
-  if (sharedKey && safeEqual(key, sharedKey)) return { ok: true, boundOutletId: null };
+  if (sharedKey && safeEqual(key, sharedKey)) {
+    // A branch that has its own key no longer accepts the shared one
+    const ctx = isUuid(outletId) ? await resolveOutletContext(outletId) : null;
+    if (ctx?.hasOwnKey) {
+      return { ok: false, status: 401, message: "This branch has its own POS key — the shared key is no longer accepted" };
+    }
+    return { ok: true, boundOutletId: null };
+  }
 
   return { ok: false, status: 401, message: "Invalid POS API key" };
 }
@@ -94,6 +150,8 @@ export function checkPosApiKey(apiKey: string | undefined | null, outletId?: str
 export interface PosOutletContext {
   outletId: string;
   organizationId: string;
+  /** The branch has its own POS key (the shared key is refused) */
+  hasOwnKey: boolean;
 }
 
 const outletCache = new Map<string, { ctx: PosOutletContext | null; expires: number }>();
@@ -108,9 +166,9 @@ export async function resolveOutletContext(outletId: string | undefined | null):
 
   const outlet = await db.query.outlets.findFirst({
     where: eq(schema.outlets.id, id),
-    columns: { id: true, organizationId: true },
+    columns: { id: true, organizationId: true, posKeyHash: true },
   });
-  const ctx = outlet ? { outletId: outlet.id, organizationId: outlet.organizationId } : null;
+  const ctx = outlet ? { outletId: outlet.id, organizationId: outlet.organizationId, hasOwnKey: !!outlet.posKeyHash } : null;
   outletCache.set(id, { ctx, expires: Date.now() + OUTLET_CACHE_MS });
   if (outletCache.size > 2_000) {
     for (const [k, v] of outletCache) if (v.expires < Date.now()) outletCache.delete(k);

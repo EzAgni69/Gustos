@@ -29,7 +29,7 @@ export const OrderCart: React.FC = () => {
     retrieveHeldBill,
   } = useCartStore();
 
-  const { openModal, showNotification } = useUIStore();
+  const { openModal, showNotification, setActiveView } = useUIStore();
   const totals = getTotals();
   const [showKOTs, setShowKOTs] = React.useState(false);
   const firedKOTCount = new Set(items.map((i) => i.kotId).filter(Boolean)).size;
@@ -51,7 +51,17 @@ export const OrderCart: React.FC = () => {
             </span>
             <div>
               <div className="text-sm font-extrabold text-text-main flex items-center gap-1.5">
-                <span>{orderMode === "DINE_IN" ? tableNumber || "Table Not Selected" : orderMode}</span>
+                {orderMode === "DINE_IN" && !tableNumber ? (
+                  <button
+                    onClick={() => setActiveView("TABLES")}
+                    className="text-rose-400 hover:underline"
+                    title="Pick a table to start this Dine-In order"
+                  >
+                    Select Table
+                  </button>
+                ) : (
+                  <span>{orderMode === "DINE_IN" ? tableNumber : orderMode}</span>
+                )}
                 {activeOrderId && (
                   <span className="text-[9px] bg-emerald-500/20 text-emerald-400 px-1.5 py-0.5 rounded border border-emerald-500/30 font-mono">
                     ACTIVE
@@ -363,7 +373,7 @@ export const OrderCart: React.FC = () => {
             if (items.length === 0) {
               showNotification("⚠️ Cart is empty. Cannot fire KOT.");
             } else if (unfiredItems.length > 0) {
-              await fireKOT();
+              if (!(await fireKOT())) return;
               showNotification("🔥 KOT Fired to Kitchen!");
             } else {
               showNotification("✅ All items already sent to kitchen. Add new items to fire another KOT.");

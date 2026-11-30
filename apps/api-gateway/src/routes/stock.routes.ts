@@ -1,7 +1,7 @@
 /**
  * Gusto API Gateway — Stock Transaction Routes
  *
- * GET    /api/v1/stock/transactions  — List stock transactions
+ * GET    /api/v1/stock/transactions  — List stock transactions (?outletId=, ?inventoryItemId=, ?type=)
  */
 
 import type { FastifyInstance } from "fastify";
@@ -26,6 +26,10 @@ export async function stockRoutes(fastify: FastifyInstance) {
       conditions.push(eq(cloudSchema.stockTransactions.inventoryItemId, query.inventoryItemId));
     }
     
+    if (query.outletId && query.outletId !== "all") {
+      conditions.push(eq(cloudSchema.stockTransactions.outletId, query.outletId));
+    }
+
     if (query.type) {
       conditions.push(eq(cloudSchema.stockTransactions.type, query.type));
     }
@@ -48,6 +52,16 @@ export async function stockRoutes(fastify: FastifyInstance) {
       quantityChange: Number(t.quantityChange),
       balanceAfter: Number(t.balanceAfter),
     }));
+
+    // Branch names
+    const outletRows = await db.query.outlets.findMany({
+      where: eq(cloudSchema.outlets.organizationId, orgId),
+      columns: { id: true, name: true },
+    });
+    const outletNames = new Map(outletRows.map((o) => [o.id, o.name]));
+    for (const t of formattedTransactions) {
+      (t as any).outletName = t.outletId ? outletNames.get(t.outletId) ?? null : null;
+    }
 
     // Enrich inventory items
     const inventoryItemIds = Array.from(new Set(transactions.map(t => t.inventoryItemId)));

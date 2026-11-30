@@ -39,6 +39,7 @@ import {
 import * as schema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
 import { getOrganizationId, requireMinRole } from "../middleware/auth.js";
+import { inBranch, requireAllBranches } from "../utils/branch-scope.js";
 import { success, paginated, error } from "../utils/response.js";
 
 // ─── Loyalty Config ───
@@ -60,7 +61,7 @@ export async function crmRoutes(fastify: FastifyInstance) {
       const orgId = getOrganizationId(request);
       const query = listFeedbacksQuerySchema.parse(request.query);
 
-      const conditions = [eq(schema.feedbacks.organizationId, orgId)];
+      const conditions = [eq(schema.feedbacks.organizationId, orgId), inBranch(request, schema.feedbacks.outletId)];
 
       if (query.outletId) {
         conditions.push(eq(schema.feedbacks.outletId, query.outletId));
@@ -164,6 +165,8 @@ export async function crmRoutes(fastify: FastifyInstance) {
     "/api/v1/crm/coupons",
     { preHandler: [requireMinRole("MANAGER")] },
     async (request, reply) => {
+      // Coupons apply to every branch: owner / head office only
+      if (requireAllBranches(request, reply)) return;
       const orgId = getOrganizationId(request);
       const body = createCouponSchema.parse(request.body);
 
@@ -213,6 +216,8 @@ export async function crmRoutes(fastify: FastifyInstance) {
     "/api/v1/crm/coupons/:id",
     { preHandler: [requireMinRole("MANAGER")] },
     async (request, reply) => {
+      // Coupons apply to every branch: owner / head office only
+      if (requireAllBranches(request, reply)) return;
       const { id } = request.params as { id: string };
       const orgId = getOrganizationId(request);
       const body = updateCouponSchema.parse(request.body);
@@ -256,6 +261,8 @@ export async function crmRoutes(fastify: FastifyInstance) {
     "/api/v1/crm/coupons/:id",
     { preHandler: [requireMinRole("MANAGER")] },
     async (request, reply) => {
+      // Coupons apply to every branch: owner / head office only
+      if (requireAllBranches(request, reply)) return;
       const { id } = request.params as { id: string };
       const orgId = getOrganizationId(request);
 

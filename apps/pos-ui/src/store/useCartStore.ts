@@ -3,7 +3,7 @@ import { calculateCartTotals, type CartItem, type CartItemAddOn, type CartTotals
 import { useMenuStore, type POSMenuItem } from "./useMenuStore";
 import { apiClient } from "../api/client";
 import { db } from "../lib/db";
-import { useUIStore } from "./useUIStore";
+import { useUIStore, setModalGuard, type POSModal } from "./useUIStore";
 
 export type OrderMode = "DINE_IN" | "TAKEAWAY" | "DELIVERY" | "QUICK_BILL";
 
@@ -89,7 +89,8 @@ export interface CartStoreState {
   fetchHeldBills: () => Promise<void>;
   retrieveHeldBill: (heldBillId: string) => Promise<void>;
   loadTableOrder: (tableId: string, tableNumber?: string, orderId?: string) => Promise<boolean>;
-  fireKOT: () => Promise<void>;
+  /** Resolves false when nothing was sent (already firing, or Dine-In without a table). */
+  fireKOT: () => Promise<boolean>;
   checkoutOrder: (payload: {
     paymentMode: string;
     paymentSubMethod?: string;
@@ -152,6 +153,21 @@ function isSoldOut(menuItem: POSMenuItem): boolean {
     return true;
   }
   return false;
+}
+
+/**
+ * Dine-In needs a table before anything can go on the bill. Without one the
+ * cart would fill up but KOT / hold / settle can't proceed, so block it up front
+ * and send the cashier to the floor map. Returns true when blocked.
+ * An order that already exists (e.g. a recalled bill) is left alone.
+ */
+export function blockIfTableMissing(): boolean {
+  const { orderMode, tableId, activeOrderId } = useCartStore.getState();
+  if (orderMode !== "DINE_IN" || tableId || activeOrderId) return false;
+  const ui = useUIStore.getState();
+  ui.showNotification("🍽️ Select a table first to start a Dine-In order.");
+  ui.setActiveView("TABLES");
+  return true;
 }
 
 export const useCartStore = create<CartStoreState>((set, get) => ({
@@ -226,6 +242,7 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
   },
 
   addItem: (menuItem, modifiers = [], notes = "") => {
+    if (blockIfTableMissing()) return;
     if (isSoldOut(menuItem)) return;
     const { items } = get();
     // For unsaved items, check if identical modifiers exist — merge quantity
@@ -262,6 +279,7 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
   },
 
   addItemWithCustomization: ({ menuItem, variantName, variantPrice, quantity, modifiers, addOns, notes }) => {
+    if (blockIfTableMissing()) return;
     if (isSoldOut(menuItem)) return;
     const { items } = get();
     const newItem: POSCartItem = {
@@ -432,6 +450,7 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
   },
 
   syncOrderToBackend: async (reason = "Customer parked") => {
+    if (blockIfTableMissing()) return null;
     if (get().isSyncingOrder) {
       return get().activeOrderId;
     }
@@ -569,6 +588,7 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
   holdCurrentBill: async (reason = "Customer parked") => {
     const { items } = get();
     if (items.length === 0) return;
+    if (blockIfTableMissing()) return;
 
     const orderId = await get().syncOrderToBackend(reason);
     if (orderId) {
@@ -791,33 +811,34 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
   },
 
   fireKOT: async () => {
-    if (get().isFiringKOT) return;
+    if (get().isFiringKOT) return false;
+    if (blockIfTableMissing()) return false;
     set({ isFiringKOT: true });
 
     try {
       const orderId = await get().syncOrderToBackend("Fire KOT");
-      if (orderId) {
-        try {
-          await apiClient(`/orders/${orderId}/kot`, { method: "POST", body: JSON.stringify({}) });
+      if (!orderId) return false;
+      try {
+        await apiClient(`/orders/${orderId}/kot`, { method: "POST", body: JSON.stringify({}) });
+        await get().retrieveHeldBill(orderId);
+      } catch (e) {
+        const errMsg = e instanceof Error ? e.message : String(e);
+        // Only queue offline if it is a network failure, not a 400 validation error like "No items to send to kitchen"
+        if (!errMsg.includes("No items to send") && !errMsg.includes("HTTP Error:")) {
+          console.error("Failed to fire KOT, queuing offline", e);
+          await db.syncQueue.add({
+            action: "FIRE_KOT",
+            orderId: orderId,
+            payload: {},
+            status: "PENDING",
+            createdAt: new Date().toISOString(),
+            retryCount: 0,
+          });
+        } else {
           await get().retrieveHeldBill(orderId);
-        } catch (e) {
-          const errMsg = e instanceof Error ? e.message : String(e);
-          // Only queue offline if it is a network failure, not a 400 validation error like "No items to send to kitchen"
-          if (!errMsg.includes("No items to send") && !errMsg.includes("HTTP Error:")) {
-            console.error("Failed to fire KOT, queuing offline", e);
-            await db.syncQueue.add({
-              action: "FIRE_KOT",
-              orderId: orderId,
-              payload: {},
-              status: "PENDING",
-              createdAt: new Date().toISOString(),
-              retryCount: 0,
-            });
-          } else {
-            await get().retrieveHeldBill(orderId);
-          }
         }
       }
+      return true;
     } finally {
       set({ isFiringKOT: false });
     }
@@ -982,3 +1003,7 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
     return calculateCartTotals(coreItems, discount);
   },
 }));
+
+// Steps that need a table on a Dine-In bill: adding items and taking payment.
+const TABLE_REQUIRED_MODALS: ReadonlySet<POSModal> = new Set<POSModal>(["PAYMENT", "SPLIT_BILL", "OPEN_ITEM", "ITEM_CUSTOMIZER"]);
+setModalGuard((modal) => TABLE_REQUIRED_MODALS.has(modal) && blockIfTableMissing());

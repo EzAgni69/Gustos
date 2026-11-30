@@ -2,7 +2,7 @@ import React, { useState, useEffect } from "react";
 import { useCartStore } from "../../store/useCartStore";
 import { useUIStore } from "../../store/useUIStore";
 import { useAuthStore } from "../../store/useAuthStore";
-import { apiClient } from "../../api/client";
+import { apiClient, isApprovalRequested } from "../../api/client";
 
 const DEFAULT_REASON = "Accidental punch / Mistake";
 
@@ -81,6 +81,11 @@ export const VoidItemModal: React.FC = () => {
       showNotification(`✅ Voided ${voidQuantity}x ${voidItemTarget.menuItemName}. Kitchen alerted.`);
       closeModal();
     } catch (err) {
+      if (isApprovalRequested(err)) {
+        showNotification(`🔐 ${err.message}`);
+        closeModal();
+        return;
+      }
       console.error("Void error:", err);
       setError(err instanceof Error ? err.message : "Failed to void item");
     } finally {

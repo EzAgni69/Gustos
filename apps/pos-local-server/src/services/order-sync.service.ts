@@ -99,6 +99,7 @@ export function buildOrderSnapshot(orderId: string): Record<string, unknown> | n
       addOns: i.addOns,
       notes: i.notes,
       status: i.status,
+      kotId: i.kotId, // lets the cloud tell fired items from unsent ones
     })),
     invoice: invoice
       ? {

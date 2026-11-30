@@ -25,7 +25,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { BottomSheet } from "./BottomSheet";
 import { QuantityStepper } from "./QuantityStepper";
 import { colors, spacing, fontSize, fontWeight, radius } from "../config/theme";
-import { voidOrderItem, type OrderItemResponse } from "../services/api";
+import { voidOrderItem, ApprovalRequestedError, type OrderItemResponse } from "../services/api";
 import { useAuthStore } from "../stores/auth.store";
 
 interface VoidItemModalProps {
@@ -105,6 +105,12 @@ export function VoidItemModal({
           : `Item voided completely. Kitchen cancellation slip printed.`
       );
     } catch (err: unknown) {
+      if (err instanceof ApprovalRequestedError) {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+        onClose();
+        Alert.alert("Sent for approval", err.message);
+        return;
+      }
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
       const message =
         err instanceof Error ? err.message : "Failed to void item. Please try again.";

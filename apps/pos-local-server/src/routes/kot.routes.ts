@@ -17,6 +17,7 @@ import {
   assertKOTBelongsToOrder,
 } from "../services/kot.service.js";
 import { getReadyStationsMap, resetStationStatus } from "../services/expo.service.js";
+import { respondIfApprovalRequired } from "./approval-response.js";
 
 const router = Router();
 
@@ -136,6 +137,7 @@ router.post("/orders/:orderId/kot/:kotId/cancel", (req, res) => {
       message: `KOT ${result.kotNumber} cancelled`,
     });
   } catch (err: unknown) {
+    if (respondIfApprovalRequired(err, req, res, { reason: req.body?.reason, approvedBy: req.body?.approvedBy })) return;
     const message = err instanceof Error ? err.message : "Failed to cancel KOT";
     res.status(400).json({ success: false, message });
   }

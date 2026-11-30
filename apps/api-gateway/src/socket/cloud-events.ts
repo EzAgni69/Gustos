@@ -23,7 +23,8 @@ import type { JWTPayload } from "../plugins/auth.js";
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:6379";
 
 type SocketIdentity =
-  | { kind: "user"; organizationId: string; userId: string; outletId: string | null }
+  /** branchOutletId is set for a branch user: they only ever hear that branch */
+  | { kind: "user"; organizationId: string; userId: string; outletId: string | null; branchOutletId: string | null }
   | { kind: "pos"; organizationId: string; outletId: string };
 
 const TABLE_STATUSES = ["AVAILABLE", "OCCUPIED", "RESERVED", "CLEANING"] as const;
@@ -51,7 +52,7 @@ export function initCloudSocket(io: Server, verifyJwt: (token: string) => JWTPay
         }
         const user = await db.query.users.findFirst({
           where: eq(cloudSchema.users.id, payload.id),
-          columns: { id: true, isActive: true, organizationId: true, outletId: true },
+          columns: { id: true, isActive: true, organizationId: true, outletId: true, role: true },
         });
         if (!user || !user.isActive) return next(new Error("Unauthorized: account is not active"));
         socket.data.identity = {
@@ -59,13 +60,14 @@ export function initCloudSocket(io: Server, verifyJwt: (token: string) => JWTPay
           organizationId: user.organizationId,
           userId: user.id,
           outletId: user.outletId,
+          branchOutletId: user.role === "OWNER" || user.role === "SUPER_ADMIN" ? null : user.outletId,
         } satisfies SocketIdentity;
         return next();
       }
 
       // Outlet POS
       const outletId = typeof auth.outletId === "string" ? auth.outletId : undefined;
-      const check = checkPosApiKey(typeof auth.posApiKey === "string" ? auth.posApiKey : undefined, outletId);
+      const check = await checkPosApiKey(typeof auth.posApiKey === "string" ? auth.posApiKey : undefined, outletId);
       if (!check.ok) return next(new Error(`Unauthorized: ${check.message}`));
 
       const ctx = await resolveOutletContext(check.boundOutletId ?? outletId);
@@ -81,9 +83,12 @@ export function initCloudSocket(io: Server, verifyJwt: (token: string) => JWTPay
   io.on("connection", (socket: Socket) => {
     const identity = socket.data.identity as SocketIdentity;
 
-    // ERP users hear their whole organization; a POS hears only its own outlet
+    // Owners / head office hear the whole organization; a POS or a branch
+    // user hears only their own branch
     if (identity.kind === "pos") {
       socket.join(`store:${identity.organizationId}:${identity.outletId}`);
+    } else if (identity.branchOutletId) {
+      socket.join(`store:${identity.organizationId}:${identity.branchOutletId}`);
     } else {
       socket.join(`org:${identity.organizationId}`);
     }
@@ -100,6 +105,17 @@ export function initCloudSocket(io: Server, verifyJwt: (token: string) => JWTPay
             organizationId: identity.organizationId,
             outletId: identity.outletId,
             room: `store:${identity.organizationId}:${identity.outletId}`,
+          });
+          return;
+        }
+
+        if (identity.branchOutletId) {
+          // A branch user stays in their own branch whatever they ask for
+          socket.emit("store:joined", {
+            success: true,
+            organizationId: identity.organizationId,
+            outletId: identity.branchOutletId,
+            room: `store:${identity.organizationId}:${identity.branchOutletId}`,
           });
           return;
         }
@@ -170,7 +186,8 @@ export function initCloudSocket(io: Server, verifyJwt: (token: string) => JWTPay
       }
 
       // Fan out to ERP users watching this organization (store rooms are a subset of the org room)
-      socket.to(`org:${identity.organizationId}`).emit("cloud:sync_update", event);
+      // and to branch users of this outlet (socket.to de-duplicates; the POS itself is the sender)
+      socket.to([`org:${identity.organizationId}`, `store:${identity.organizationId}:${identity.outletId}`]).emit("cloud:sync_update", event);
     });
   });
 

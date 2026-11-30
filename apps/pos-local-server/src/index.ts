@@ -8,11 +8,12 @@
  * - Thermal printer interface (simulated)
  */
 
+// Must stay the first import: settings have to be loaded before any service reads them
+import "./load-env.js";
 import express from "express";
 import cors from "cors";
 import { createServer } from "http";
 import { Server as SocketIOServer } from "socket.io";
-import dotenv from "dotenv";
 import { initializeDatabase, sqlite } from "./db/index.js";
 import { initSocketEvents } from "./socket/events.js";
 import { authMiddleware } from "./middleware/auth.js";
@@ -28,6 +29,7 @@ import { expoRoutes } from "./routes/expo.routes.js";
 import { printRoutes } from "./routes/print.routes.js";
 import { shiftRoutes } from "./routes/shift.routes.js";
 import { syncRoutes } from "./routes/sync.routes.js";
+import { deletionRequestRoutes } from "./routes/deletion-request.routes.js";
 import { startCloudSyncPoller, stopCloudSyncPoller } from "./services/cloud-sync.service.js";
 import { startPrintRetryLoop, stopPrintRetryLoop } from "./services/print.service.js";
 import { initRealtimeUplink, stopRealtimeUplink } from "./services/realtime-uplink.service.js";
@@ -40,8 +42,6 @@ import { fileURLToPath } from "url";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-dotenv.config({ path: path.resolve(__dirname, "../../../.env") });
-dotenv.config();
 
 // ─── Initialize Local Database ───
 try {
@@ -147,6 +147,7 @@ app.use("/api", expoRoutes);        // /api/kots/:id/stations/*, /api/expo/*
 app.use("/api/print", printRoutes);
 app.use("/api/shifts", shiftRoutes);
 app.use("/api/sync", syncRoutes);
+app.use("/api/deletion-requests", deletionRequestRoutes);
 
 // ─── Static Frontends: KDS TV & POS UI ───
 const possibleKdsPaths = [

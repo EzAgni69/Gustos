@@ -35,6 +35,12 @@ export const outletSchema = z.object({
   greetingMessage: z.string().max(255).optional(),
   logoImagePath: z.string().optional(),
   isActive: z.boolean().default(true),
+  /** Fired orders, KOTs and paid bills can only be removed with the owner's approval */
+  requireDeletionApproval: z.boolean().default(false),
+  /** Printed in this branch's bill and order numbers (INV-<prefix>-…) */
+  billPrefix: z.string().nullable().optional(),
+  /** True once the branch has its own POS key */
+  hasPosKey: z.boolean().optional(),
   createdAt: z.coerce.date(),
   updatedAt: z.coerce.date(),
 });
@@ -357,6 +363,19 @@ export const createFranchiseSchema = z.object({
   name: z.string().min(1).max(255),
 });
 
+/** 1–8 capital letters / digits, e.g. "AND" or "B2" */
+export const billPrefixSchema = z
+  .string()
+  .trim()
+  .toUpperCase()
+  .regex(/^[A-Z0-9]{1,8}$/, "Bill prefix must be 1–8 letters or digits");
+
+/** Empty means "not given" (forms send "") */
+const optionalBillPrefixSchema = z.preprocess(
+  (v) => (typeof v === "string" && v.trim() === "" ? undefined : v),
+  billPrefixSchema.optional()
+);
+
 export const createOutletSchema = z.object({
   franchiseId: z.string().uuid("Invalid franchise ID"),
   name: z.string().min(1).max(255),
@@ -366,6 +385,7 @@ export const createOutletSchema = z.object({
   fssaiLicenseNo: z.string().max(20).optional(),
   greetingMessage: z.string().max(255).optional(),
   logoImagePath: z.string().optional(),
+  billPrefix: optionalBillPrefixSchema,
 });
 
 export const createUserSchema = z.object({
@@ -447,6 +467,9 @@ export const updateOutletSchema = z.object({
   greetingMessage: z.string().max(255).optional().nullable(),
   logoImagePath: z.string().optional().nullable(),
   isActive: z.boolean().optional(),
+  /** Owner only */
+  requireDeletionApproval: z.boolean().optional(),
+  billPrefix: optionalBillPrefixSchema,
 });
 
 export const updateUserSchema = z.object({
@@ -628,15 +651,22 @@ export const inventoryItemSchema = z.object({
   organizationId: z.string().uuid(),
   name: z.string().min(1).max(255),
   unit: z.string().max(50),
+  /** Stock at the requested branch, or the total of all branches */
   currentStock: z.number().default(0),
   minimumStock: z.number().default(0),
   costPerUnit: z.number().default(0),
   expiryDate: z.coerce.date().nullable().optional(),
+  /** Set when the list was asked for all branches */
+  byOutlet: z
+    .array(z.object({ outletId: z.string().uuid(), outletName: z.string(), currentStock: z.number(), minimumStock: z.number() }))
+    .optional(),
   createdAt: z.coerce.date(),
   updatedAt: z.coerce.date(),
 });
 
 export const createInventoryItemSchema = z.object({
+  /** Branch that receives the opening stock (required when currentStock > 0) */
+  outletId: z.preprocess((v) => (v === "" ? undefined : v), z.string().uuid().optional()),
   name: z.string().min(1).max(255),
   unit: z.string().max(50),
   currentStock: z.number().default(0),
@@ -646,6 +676,8 @@ export const createInventoryItemSchema = z.object({
 });
 
 export const updateInventoryItemSchema = z.object({
+  /** Branch whose stock / minimum is being changed (required for those fields) */
+  outletId: z.preprocess((v) => (v === "" ? undefined : v), z.string().uuid().optional()),
   name: z.string().min(1).max(255).optional(),
   unit: z.string().max(50).optional(),
   currentStock: z.number().optional(),
@@ -656,7 +688,21 @@ export const updateInventoryItemSchema = z.object({
 
 export const listInventoryQuerySchema = paginationSchema.extend({
   search: z.string().optional(),
+  /** A branch id, or "all" / absent for every branch */
+  outletId: z.string().optional(),
 });
+
+export const stockTransferSchema = z
+  .object({
+    fromOutletId: z.string().uuid(),
+    toOutletId: z.string().uuid(),
+    inventoryItemId: z.string().uuid(),
+    quantity: z.number().positive(),
+    notes: z.string().max(500).optional(),
+  })
+  .refine((v) => v.fromOutletId !== v.toOutletId, { message: "Pick two different branches", path: ["toOutletId"] });
+
+export type StockTransfer = z.infer<typeof stockTransferSchema>;
 
 export type InventoryItem = z.infer<typeof inventoryItemSchema>;
 export type CreateInventoryItem = z.infer<typeof createInventoryItemSchema>;
@@ -709,6 +755,8 @@ export const stockTransactionTypeEnum = z.enum([
 export const stockTransactionSchema = z.object({
   id: z.string().uuid(),
   organizationId: z.string().uuid(),
+  outletId: z.string().uuid().nullable().optional(),
+  outletName: z.string().nullable().optional(),
   inventoryItemId: z.string().uuid(),
   inventoryItemName: z.string().optional(),
   orderId: z.string().uuid().optional().nullable(),
@@ -721,6 +769,7 @@ export const stockTransactionSchema = z.object({
 
 export const listStockTransactionsQuerySchema = paginationSchema.extend({
   inventoryItemId: z.string().uuid().optional(),
+  outletId: z.string().optional(),
   type: stockTransactionTypeEnum.optional(),
 });
 
@@ -1263,7 +1312,8 @@ export const salesReportQuerySchema = z.object({
 });
 
 export const inventoryReportQuerySchema = z.object({
-  outletId: z.string().uuid().optional(),
+  /** A branch id, or "all" / absent for every branch */
+  outletId: z.string().optional(),
   lowStockOnly: z.coerce.boolean().default(false),
 });
 
@@ -1506,3 +1556,53 @@ export type PosHeartbeat = z.infer<typeof posHeartbeatSchema>;
 
 // ─── Kitchen stations ───
 export * from "./kds-stations.js";
+
+// ─── Deletion approvals (branch → main branch) ───
+
+export const DELETION_ACTIONS = ["CANCEL_ORDER", "VOID_ITEM", "CANCEL_KOT", "VOID_SETTLED_BILL"] as const;
+export type DeletionAction = (typeof DELETION_ACTIONS)[number];
+
+/**
+ * PENDING      waiting for the owner
+ * APPROVED     owner approved (executionStatus says whether the POS carried it out)
+ * REJECTED     owner refused; the order stays as it is
+ * UNAUTHORIZED the branch removed it without asking; the cloud kept the sale
+ */
+export const DELETION_REQUEST_STATUSES = ["PENDING", "APPROVED", "REJECTED", "UNAUTHORIZED"] as const;
+export type DeletionRequestStatus = (typeof DELETION_REQUEST_STATUSES)[number];
+
+export const listDeletionRequestsQuerySchema = z.object({
+  status: z.enum(DELETION_REQUEST_STATUSES).optional(),
+  outletId: z.string().uuid().optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+});
+
+export const decideDeletionRequestSchema = z.object({
+  note: z.string().trim().max(500).optional(),
+});
+
+export interface DeletionRequest {
+  id: string;
+  outletId: string;
+  outletName: string | null;
+  orderId: string;
+  orderNumber: string;
+  action: DeletionAction;
+  targetLabel: string | null;
+  quantity: number | null;
+  amount: number;
+  paymentMode: string | null;
+  reason: string;
+  requestedByName: string | null;
+  requestedByRole: string | null;
+  requestedAt: string;
+  status: DeletionRequestStatus;
+  decidedByName: string | null;
+  decisionNote: string | null;
+  decidedAt: string | null;
+  executionStatus: "APPLIED" | "FAILED" | null;
+  executionMessage: string | null;
+}
+
+export type DecideDeletionRequest = z.infer<typeof decideDeletionRequestSchema>;

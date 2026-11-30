@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { apiClient } from "../../api/client";
+import { apiClient, isApprovalRequested } from "../../api/client";
 import { useUIStore } from "../../store/useUIStore";
 import { useAuthStore } from "../../store/useAuthStore";
 
@@ -689,6 +689,11 @@ const VoidForm: React.FC<FormProps> = ({ order: o, busy, setBusy, staff, default
       });
       await onDone(`🚫 ${inv.invoiceNumber} voided — refund ${inr(payable(o))} via ${inv.paymentMode}`);
     } catch (e) {
+      if (isApprovalRequested(e)) {
+        // Nothing is refunded yet: the bill stays paid until the owner approves
+        await onDone(`🔐 ${e.message} Do not refund until it is approved.`);
+        return;
+      }
       setError(e instanceof Error ? e.message : "Void failed");
     } finally {
       setBusy(false);

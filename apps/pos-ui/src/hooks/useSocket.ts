@@ -82,6 +82,22 @@ export const useSocket = (): Socket => {
     });
 
     socket.on("order:updated", (data: any) => {
+      // The main branch answered a deletion request
+      const decided: Record<string, string> = {
+        DELETION_APPLIED: "✅ Main branch approved",
+        DELETION_REJECTED: "⛔ Main branch rejected",
+        DELETION_FAILED: "⚠️ Main branch approved, but it could not be done:",
+      };
+      if (data?.type && decided[data.type]) {
+        const what = data.orderNumber ? ` the request for order ${data.orderNumber}` : " a request";
+        useUIStore
+          .getState()
+          .showNotification(
+            data.type === "DELETION_FAILED"
+              ? `${decided[data.type]} ${data.message ?? ""}`.trim()
+              : `${decided[data.type]}${what}`
+          );
+      }
       const updatedOrderId = data?.orderId || data?.order?.id;
       const currentCart = useCartStore.getState();
       if (

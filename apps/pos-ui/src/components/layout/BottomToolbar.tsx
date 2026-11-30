@@ -32,7 +32,7 @@ export const BottomToolbar: React.FC = () => {
           showNotification("ℹ️ All items already fired to kitchen. Add new items to fire another KOT.");
           return;
         }
-        await fireKOT();
+        if (!(await fireKOT())) return;
         showNotification("🖨️ KOT Fired! Sent to Kitchen Display & Thermal Printer.");
       },
     },

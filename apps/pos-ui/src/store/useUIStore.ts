@@ -1,6 +1,15 @@
 import { create } from "zustand";
 
 export type POSView = "BILLING" | "TABLES";
+
+/**
+ * Lets the cart store veto opening a modal (e.g. Settle on a Dine-In bill with
+ * no table) without this store importing the cart store. Returns true to block.
+ */
+let modalGuard: ((modal: POSModal) => boolean) | null = null;
+export function setModalGuard(guard: (modal: POSModal) => boolean): void {
+  modalGuard = guard;
+}
 export type POSModal =
   | "NONE"
   | "PAYMENT"
@@ -92,11 +101,13 @@ export const useUIStore = create<UIStoreState>((set) => ({
 
   setActiveView: (view) => set({ activeView: view }),
 
-  openModal: (modal, cartItemId = null) =>
+  openModal: (modal, cartItemId = null) => {
+    if (modalGuard?.(modal)) return;
     set({
       activeModal: modal,
       selectedCartItemIdForModifiers: cartItemId,
-    }),
+    });
+  },
 
   openVoidModal: (target) =>
     set({
@@ -104,11 +115,13 @@ export const useUIStore = create<UIStoreState>((set) => ({
       voidItemTarget: target,
     }),
 
-  openItemCustomizer: (menuItemId) =>
+  openItemCustomizer: (menuItemId) => {
+    if (modalGuard?.("ITEM_CUSTOMIZER")) return;
     set({
       activeModal: "ITEM_CUSTOMIZER",
       customizerItemId: menuItemId,
-    }),
+    });
+  },
 
   openBillPreview: (data = null) =>
     set({

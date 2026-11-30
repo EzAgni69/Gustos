@@ -13,6 +13,7 @@ import { eq } from "drizzle-orm";
 import * as cloudSchema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
 import { isProduction } from "../utils/env.js";
+import { enforceBranchScope } from "../utils/branch-scope.js";
 
 // Shape of the JWT payload we sign & verify
 export interface JWTPayload {
@@ -127,6 +128,9 @@ export const authPlugin = fp(async function (fastify: FastifyInstance) {
       // Always act on the role / outlet stored in the database, not the token's copy
       request.user.role = current.role;
       request.user.outletId = current.outletId;
+
+      // A branch user only ever reads or writes their own branch
+      if (enforceBranchScope(request, reply)) return;
     }
   );
 });

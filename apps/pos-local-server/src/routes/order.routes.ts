@@ -41,6 +41,7 @@ import {
   type SettledVoidInput,
 } from "../services/settlement.service.js";
 import { requireRole, CASHIER_ROLES, MANAGER_ROLES } from "../middleware/auth.js";
+import { respondIfApprovalRequired } from "./approval-response.js";
 
 /** Post-settlement edits are cashier/manager operations — never waiters/captains. */
 function canEditSettledBill(role?: string): boolean {
@@ -131,6 +132,7 @@ router.post("/:id/void-settled", (req, res) => {
     const data = voidSettledOrder(req.params.id!, req.body as SettledVoidInput, req.currentUser?.id);
     res.json({ success: true, data, message: `Bill ${data.invoiceNumber} voided` });
   } catch (err: unknown) {
+    if (respondIfApprovalRequired(err, req, res, { reason: req.body?.reason, approvedBy: req.body?.approvedBy })) return;
     const message = err instanceof Error ? err.message : "Failed to void settled bill";
     res.status(message === "Order not found" ? 404 : 400).json({ success: false, message });
   }
@@ -179,6 +181,7 @@ router.patch("/:id/items/:itemId", (req, res) => {
     );
     res.json({ success: true, data: order, message: "Item updated" });
   } catch (err: unknown) {
+    if (respondIfApprovalRequired(err, req, res, { reason: "Quantity reduced after the KOT was sent" })) return;
     const message = err instanceof Error ? err.message : "Failed to update item";
     res.status(400).json({ success: false, message });
   }
@@ -193,6 +196,7 @@ router.delete("/:id/items/:itemId", (req, res) => {
     const order = removeItem(req.params.id!, req.params.itemId!, req.currentUser?.id);
     res.json({ success: true, data: order, message: "Item removed" });
   } catch (err: unknown) {
+    if (respondIfApprovalRequired(err, req, res, { reason: "Item removed after the KOT was sent" })) return;
     const message = err instanceof Error ? err.message : "Failed to remove item";
     res.status(400).json({ success: false, message });
   }
@@ -271,6 +275,7 @@ router.post("/:id/cancel", (req, res) => {
     const order = cancelOrder(req.params.id!, req.currentUser?.id, { reason });
     res.json({ success: true, data: order, message: "Order cancelled" });
   } catch (err: unknown) {
+    if (respondIfApprovalRequired(err, req, res, { reason: req.body?.reason })) return;
     const message = err instanceof Error ? err.message : "Failed to cancel order";
     res.status(400).json({ success: false, message });
   }
@@ -303,6 +308,7 @@ router.post("/:id/items/:itemId/void", (req, res) => {
     );
     res.json({ success: true, data: order, message: "Item voided (NCR)" });
   } catch (err: unknown) {
+    if (respondIfApprovalRequired(err, req, res, { reason: req.body?.reason, approvedBy: req.body?.approvedBy })) return;
     const message = err instanceof Error ? err.message : "Failed to void item";
     res.status(400).json({ success: false, message });
   }

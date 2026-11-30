@@ -16,6 +16,7 @@ import {
   timestamp,
   pgEnum,
   index,
+  uniqueIndex,
 } from "drizzle-orm/pg-core";
 import { relations } from "drizzle-orm";
 
@@ -116,12 +117,24 @@ export const outlets = pgTable(
     phone: varchar("phone", { length: 20 }),
     gstNumber: varchar("gst_number", { length: 20 }),
     isActive: boolean("is_active").default(true).notNull(),
+    // When on, the branch cannot cancel/void fired orders or void paid bills
+    // itself: it sends a request that the organization owner approves.
+    requireDeletionApproval: boolean("require_deletion_approval").default(false).notNull(),
+    // Printed in front of this branch's bill and order numbers (e.g. "AND" →
+    // INV-AND-20261130-0001) so numbers never repeat across branches.
+    billPrefix: varchar("bill_prefix", { length: 12 }),
+    // SHA-256 of this branch's own POS key. Once set, only that key can sync
+    // as this branch (the shared POS_API_KEY no longer works for it).
+    posKeyHash: varchar("pos_key_hash", { length: 64 }),
+    posKeyCreatedAt: timestamp("pos_key_created_at"),
     createdAt: timestamp("created_at").defaultNow().notNull(),
     updatedAt: timestamp("updated_at").defaultNow().notNull(),
   },
   (table) => [
     index("outlets_franchise_idx").on(table.franchiseId),
     index("outlets_org_idx").on(table.organizationId),
+    uniqueIndex("outlets_pos_key_hash_idx").on(table.posKeyHash),
+    uniqueIndex("outlets_org_bill_prefix_idx").on(table.organizationId, table.billPrefix),
   ]
 );
 
@@ -429,6 +442,34 @@ export const inventoryItems = pgTable(
     updatedAt: timestamp("updated_at").defaultNow().notNull(),
   },
   (table) => [index("inventory_org_idx").on(table.organizationId)]
+);
+
+/**
+ * Stock held by one branch. Inventory items are a shared catalogue (name,
+ * unit, cost, used by recipes); each branch keeps its own quantity here.
+ * `inventory_items.current_stock` / `minimum_stock` are no longer used.
+ */
+export const outletStock = pgTable(
+  "outlet_stock",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    outletId: uuid("outlet_id")
+      .notNull()
+      .references(() => outlets.id, { onDelete: "cascade" }),
+    inventoryItemId: uuid("inventory_item_id")
+      .notNull()
+      .references(() => inventoryItems.id, { onDelete: "cascade" }),
+    currentStock: decimal("current_stock", { precision: 10, scale: 3 }).default("0").notNull(),
+    minimumStock: decimal("minimum_stock", { precision: 10, scale: 3 }).default("0").notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("outlet_stock_outlet_item_idx").on(table.outletId, table.inventoryItemId),
+    index("outlet_stock_org_idx").on(table.organizationId),
+  ]
 );
 
 export const recipes = pgTable("recipes", {
@@ -849,6 +890,8 @@ export const stockTransactions = pgTable(
     organizationId: uuid("organization_id")
       .notNull()
       .references(() => organizations.id, { onDelete: "cascade" }),
+    // The branch whose stock moved (null only for rows from before per-branch stock)
+    outletId: uuid("outlet_id").references(() => outlets.id, { onDelete: "cascade" }),
     inventoryItemId: uuid("inventory_item_id")
       .notNull()
       .references(() => inventoryItems.id, { onDelete: "cascade" }),
@@ -865,6 +908,7 @@ export const stockTransactions = pgTable(
     index("stock_tx_org_idx").on(table.organizationId),
     index("stock_tx_item_idx").on(table.inventoryItemId),
     index("stock_tx_order_idx").on(table.orderId),
+    index("stock_tx_outlet_idx").on(table.outletId),
     index("stock_tx_created_idx").on(table.createdAt),
   ]
 );
@@ -1135,6 +1179,11 @@ export const payrollsRelations = relations(payrolls, ({ one }) => ({
   }),
 }));
 
+export const outletStockRelations = relations(outletStock, ({ one }) => ({
+  outlet: one(outlets, { fields: [outletStock.outletId], references: [outlets.id] }),
+  inventoryItem: one(inventoryItems, { fields: [outletStock.inventoryItemId], references: [inventoryItems.id] }),
+}));
+
 export const stockTransactionsRelations = relations(stockTransactions, ({ one }) => ({
   organization: one(organizations, {
     fields: [stockTransactions.organizationId],
@@ -1343,6 +1392,55 @@ export const posHeartbeats = pgTable(
     updatedAt: timestamp("updated_at").defaultNow().notNull(),
   },
   (table) => [index("heartbeats_outlet_idx").on(table.outletId)]
+);
+
+// ─── Deletion approvals (branch → main branch) ───
+// A branch with `outlets.require_deletion_approval` asks here before an order,
+// item, KOT or paid bill is removed. UNAUTHORIZED rows record removals the
+// cloud refused because no approval existed (e.g. an outdated POS build).
+
+export const deletionRequests = pgTable(
+  "deletion_requests",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    outletId: uuid("outlet_id")
+      .notNull()
+      .references(() => outlets.id, { onDelete: "cascade" }),
+    // The POS's own id for the request (idempotent re-sends); null for cloud-detected rows
+    localRequestId: varchar("local_request_id", { length: 64 }).unique(),
+    orderId: uuid("order_id").notNull(),
+    orderNumber: varchar("order_number", { length: 50 }).notNull(),
+    // CANCEL_ORDER | VOID_ITEM | CANCEL_KOT | VOID_SETTLED_BILL
+    action: varchar("action", { length: 30 }).notNull(),
+    targetId: varchar("target_id", { length: 64 }), // item / KOT id
+    targetLabel: varchar("target_label", { length: 255 }), // "2x Paneer Tikka", "KOT #14"
+    quantity: integer("quantity"),
+    amount: decimal("amount", { precision: 12, scale: 2 }).default("0").notNull(),
+    paymentMode: varchar("payment_mode", { length: 20 }),
+    reason: text("reason").notNull(),
+    requestedByName: varchar("requested_by_name", { length: 255 }),
+    requestedByRole: varchar("requested_by_role", { length: 30 }),
+    requestedAt: timestamp("requested_at").defaultNow().notNull(),
+    // PENDING | APPROVED | REJECTED | UNAUTHORIZED | DISMISSED
+    status: varchar("status", { length: 20 }).default("PENDING").notNull(),
+    decidedById: uuid("decided_by_id"),
+    decidedByName: varchar("decided_by_name", { length: 255 }),
+    decisionNote: text("decision_note"),
+    decidedAt: timestamp("decided_at"),
+    // Result reported back by the POS after an approval: APPLIED | FAILED
+    executionStatus: varchar("execution_status", { length: 20 }),
+    executionMessage: text("execution_message"),
+    executedAt: timestamp("executed_at"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (table) => [
+    index("deletion_requests_org_status_idx").on(table.organizationId, table.status),
+    index("deletion_requests_order_idx").on(table.orderId),
+  ]
 );
 
 export const vendorsRelations = relations(vendors, ({ one, many }) => ({

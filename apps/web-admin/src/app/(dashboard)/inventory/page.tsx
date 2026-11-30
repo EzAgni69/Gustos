@@ -52,6 +52,7 @@ import {
   Truck,
   ShoppingCart,
   ClipboardList,
+  ArrowRightLeft,
 } from "lucide-react";
 import { apiFetch } from "@/lib/api-client";
 import {
@@ -108,6 +109,19 @@ export default function InventoryPage() {
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState("materials");
 
+  // ─── Branch ───
+  // Every branch keeps its own stock. "all" shows the total of every branch
+  // (owner / head office only — a branch user only gets their own branch).
+  const [outlets, setOutlets] = useState<Outlet[]>([]);
+  const [stockOutletId, setStockOutletId] = useState<string>("all");
+  const branchQuery = (id: string) => (id === "all" ? "" : `outletId=${id}`);
+  const outletName = (id: string | null | undefined) => outlets.find((o) => o.id === id)?.name ?? "—";
+
+  // ─── Transfer ───
+  const [isTransferOpen, setIsTransferOpen] = useState(false);
+  const [transferSaving, setTransferSaving] = useState(false);
+  const [transfer, setTransfer] = useState({ fromOutletId: "", toOutletId: "", inventoryItemId: "", quantity: "", notes: "" });
+
   // ─── Material Modal State ───
   const [isMaterialModalOpen, setIsMaterialModalOpen] = useState(false);
   const [isSubmittingMaterial, setIsSubmittingMaterial] = useState(false);
@@ -129,6 +143,7 @@ export default function InventoryPage() {
       currentStock: 0,
       minimumStock: 0,
       costPerUnit: 0,
+      outletId: "",
     },
   });
 
@@ -147,7 +162,13 @@ export default function InventoryPage() {
   const loadData = async () => {
     setLoading(true);
 
-    const invRes = await apiFetch<InventoryItem[]>("/inventory");
+    const outletsRes = await apiFetch<Outlet[]>("/outlets");
+    const branchList = outletsRes.success && outletsRes.data ? outletsRes.data : [];
+    setOutlets(branchList);
+    const initialBranch = branchList.length === 1 ? branchList[0]!.id : "all";
+    setStockOutletId(initialBranch);
+
+    const invRes = await apiFetch<InventoryItem[]>(`/inventory?${branchQuery(initialBranch)}`);
     if (invRes.success && invRes.data) {
       setInventoryItems(invRes.data);
     } else {
@@ -159,7 +180,6 @@ export default function InventoryPage() {
       });
     }
 
-    const outletsRes = await apiFetch<Outlet[]>("/outlets");
     if (
       outletsRes.success &&
       outletsRes.data &&
@@ -177,7 +197,7 @@ export default function InventoryPage() {
     await loadRecipes();
 
     const txRes = await apiFetch<StockTransaction[]>(
-      "/stock/transactions?limit=50"
+      `/stock/transactions?limit=50&${branchQuery(initialBranch)}`
     );
     if (txRes.success && txRes.data) {
       setStockTransactions(
@@ -191,10 +211,10 @@ export default function InventoryPage() {
   };
 
   /** Refresh stock levels and the audit trail (e.g. after goods are received). */
-  const reloadMaterials = async () => {
+  const reloadMaterials = async (branchId: string = stockOutletId) => {
     const [invRes, txRes] = await Promise.all([
-      apiFetch<InventoryItem[]>("/inventory"),
-      apiFetch<StockTransaction[]>("/stock/transactions?limit=50"),
+      apiFetch<InventoryItem[]>(`/inventory?${branchQuery(branchId)}`),
+      apiFetch<StockTransaction[]>(`/stock/transactions?limit=50&${branchQuery(branchId)}`),
     ]);
     if (invRes.success && invRes.data) setInventoryItems(invRes.data);
     if (txRes.success && Array.isArray(txRes.data)) setStockTransactions(txRes.data);
@@ -233,6 +253,11 @@ export default function InventoryPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, vendorsLoaded]);
 
+  const changeBranch = (id: string) => {
+    setStockOutletId(id);
+    reloadMaterials(id);
+  };
+
   // ─── Material Handlers ───
   const openCreateMaterialModal = () => {
     setEditingMaterial(null);
@@ -242,36 +267,48 @@ export default function InventoryPage() {
       currentStock: 0,
       minimumStock: 0,
       costPerUnit: 0,
+      outletId: stockOutletId === "all" ? outlets[0]?.id ?? "" : stockOutletId,
     });
     setIsMaterialModalOpen(true);
   };
 
   const openEditMaterialModal = (item: InventoryItem) => {
     setEditingMaterial(item);
+    // Stock numbers are edited for one branch: the selected one, or the first
+    const branchId = stockOutletId === "all" ? outlets[0]?.id ?? "" : stockOutletId;
+    const atBranch = item.byOutlet?.find((b) => b.outletId === branchId);
     materialForm.reset({
       name: item.name,
       unit: item.unit,
-      currentStock: item.currentStock,
-      minimumStock: item.minimumStock,
+      currentStock: stockOutletId === "all" ? atBranch?.currentStock ?? 0 : item.currentStock,
+      minimumStock: stockOutletId === "all" ? atBranch?.minimumStock ?? item.minimumStock : item.minimumStock,
       costPerUnit: item.costPerUnit,
+      outletId: branchId,
     });
     setIsMaterialModalOpen(true);
   };
 
   const handleSaveMaterial = async (data: any) => {
     setIsSubmittingMaterial(true);
+    const payload = { ...data, outletId: data.outletId || undefined };
 
     if (editingMaterial) {
+      // Only send what changed, so a branch manager adjusting stock does not
+      // also "rename" the shared catalogue item
+      const changed: Record<string, unknown> = { outletId: payload.outletId };
+      for (const key of ["name", "unit", "costPerUnit", "currentStock", "minimumStock"] as const) {
+        const before =
+          key === "currentStock" || key === "minimumStock"
+            ? materialForm.formState.defaultValues?.[key]
+            : (editingMaterial as any)[key];
+        if (payload[key] !== before) changed[key] = payload[key];
+      }
       const res = await apiFetch<InventoryItem>(
         `/inventory/${editingMaterial.id}`,
-        { method: "PUT", body: JSON.stringify(data) }
+        { method: "PUT", body: JSON.stringify(changed) }
       );
       if (res.success && res.data) {
-        setInventoryItems(
-          inventoryItems.map((item) =>
-            item.id === editingMaterial.id ? res.data! : item
-          )
-        );
+        await reloadMaterials();
         setIsMaterialModalOpen(false);
       } else {
         toast({
@@ -283,10 +320,10 @@ export default function InventoryPage() {
     } else {
       const res = await apiFetch<InventoryItem>("/inventory", {
         method: "POST",
-        body: JSON.stringify(data),
+        body: JSON.stringify(payload),
       });
       if (res.success && res.data) {
-        setInventoryItems([...inventoryItems, res.data]);
+        await reloadMaterials();
         setIsMaterialModalOpen(false);
       } else {
         toast({
@@ -402,6 +439,40 @@ export default function InventoryPage() {
     }
   };
 
+  // ─── Transfer between branches ───
+  const openTransfer = (item?: InventoryItem) => {
+    const from = stockOutletId === "all" ? outlets[0]?.id ?? "" : stockOutletId;
+    setTransfer({
+      fromOutletId: from,
+      toOutletId: outlets.find((o) => o.id !== from)?.id ?? "",
+      inventoryItemId: item?.id ?? inventoryItems[0]?.id ?? "",
+      quantity: "",
+      notes: "",
+    });
+    setIsTransferOpen(true);
+  };
+
+  const submitTransfer = async () => {
+    const quantity = Number(transfer.quantity);
+    if (!transfer.inventoryItemId || !transfer.fromOutletId || !transfer.toOutletId || !(quantity > 0)) {
+      toast({ title: "Pick an item, both branches and a quantity", variant: "error" });
+      return;
+    }
+    setTransferSaving(true);
+    const res = await apiFetch<{ quantity: number }>("/inventory/transfer", {
+      method: "POST",
+      body: JSON.stringify({ ...transfer, quantity, notes: transfer.notes || undefined }),
+    });
+    setTransferSaving(false);
+    if (res.success) {
+      toast({ title: res.message ?? "Stock moved", variant: "success" });
+      setIsTransferOpen(false);
+      await reloadMaterials();
+    } else {
+      toast({ title: "Transfer failed", description: res.message, variant: "error" });
+    }
+  };
+
   // ─── Recipe Handlers ───
   const openRecipeModal = (menuItem: MenuItem) => {
     setSelectedMenuItem({ id: menuItem.id, name: menuItem.name });
@@ -461,17 +532,42 @@ export default function InventoryPage() {
                 <div>
                   <CardTitle className="text-lg">Raw Materials</CardTitle>
                   <CardDescription>
-                    Current stock levels across your organization.
+                    {stockOutletId === "all"
+                      ? "Total stock of every branch. Pick a branch to see or change its own stock."
+                      : `Stock held at ${outletName(stockOutletId)}.`}
                   </CardDescription>
                 </div>
               </div>
-              <Button
-                onClick={openCreateMaterialModal}
-                className="bg-blue-600 hover:bg-blue-700"
-              >
-                <Plus className="w-4 h-4 mr-2" />
-                Add Material
-              </Button>
+              <div className="flex items-center gap-2">
+                {outlets.length > 1 ? (
+                  <select
+                    aria-label="Branch"
+                    className="h-9 rounded-md border border-input bg-background px-3 text-sm"
+                    value={stockOutletId}
+                    onChange={(e) => changeBranch(e.target.value)}
+                  >
+                    <option value="all">All branches</option>
+                    {outlets.map((o) => (
+                      <option key={o.id} value={o.id}>
+                        {o.name}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  outlets[0] && <span className="text-sm font-medium text-gray-700">{outlets[0].name}</span>
+                )}
+                <Button variant="outline" onClick={() => openTransfer()} disabled={inventoryItems.length === 0}>
+                  <ArrowRightLeft className="w-4 h-4 mr-2" />
+                  Transfer
+                </Button>
+                <Button
+                  onClick={openCreateMaterialModal}
+                  className="bg-blue-600 hover:bg-blue-700"
+                >
+                  <Plus className="w-4 h-4 mr-2" />
+                  Add Material
+                </Button>
+              </div>
             </CardHeader>
             <CardContent className="p-0">
               {loading ? (
@@ -493,8 +589,12 @@ export default function InventoryPage() {
                   </TableHeader>
                   <TableBody>
                     {inventoryItems.map((item) => {
+                      // With all branches shown, an item is low when any branch is low
+                      const lowBranches = (item.byOutlet ?? []).filter((b) => b.currentStock <= b.minimumStock);
                       const isLowStock =
-                        item.currentStock <= item.minimumStock;
+                        stockOutletId === "all" && item.byOutlet
+                          ? lowBranches.length > 0
+                          : item.currentStock <= item.minimumStock;
                       return (
                         <TableRow key={item.id}>
                           <TableCell className="font-medium text-gray-900">
@@ -502,6 +602,11 @@ export default function InventoryPage() {
                           </TableCell>
                           <TableCell className="text-gray-900 font-medium">
                             {item.currentStock} {item.unit}
+                            {stockOutletId === "all" && (item.byOutlet?.length ?? 0) > 0 && (
+                              <div className="mt-0.5 text-xs font-normal text-gray-500">
+                                {item.byOutlet!.map((b) => `${b.outletName} ${b.currentStock}`).join(" · ")}
+                              </div>
+                            )}
                           </TableCell>
                           <TableCell className="text-gray-500">
                             {item.minimumStock} {item.unit}
@@ -513,7 +618,9 @@ export default function InventoryPage() {
                             {isLowStock ? (
                               <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-amber-100 text-amber-800">
                                 <AlertTriangle className="w-3.5 h-3.5" />
-                                Low Stock
+                                {stockOutletId === "all" && lowBranches.length > 0
+                                  ? `Low at ${lowBranches.map((b) => b.outletName).join(", ")}`
+                                  : "Low Stock"}
                               </span>
                             ) : (
                               <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-100 text-emerald-800">
@@ -539,6 +646,12 @@ export default function InventoryPage() {
                                   <Edit className="w-4 h-4 mr-2" />
                                   Edit
                                 </DropdownMenuItem>
+                                {outlets.length > 1 && (
+                                  <DropdownMenuItem onClick={() => openTransfer(item)}>
+                                    <ArrowRightLeft className="w-4 h-4 mr-2" />
+                                    Transfer to another branch
+                                  </DropdownMenuItem>
+                                )}
                                 <DropdownMenuItem
                                   className="text-red-600"
                                   onClick={() =>
@@ -685,6 +798,7 @@ export default function InventoryPage() {
                   <TableHeader>
                     <TableRow className="bg-gray-50 hover:bg-gray-50">
                       <TableHead>Date &amp; Time</TableHead>
+                      <TableHead>Branch</TableHead>
                       <TableHead>Material</TableHead>
                       <TableHead>Type</TableHead>
                       <TableHead>Quantity Change</TableHead>
@@ -697,6 +811,9 @@ export default function InventoryPage() {
                       <TableRow key={tx.id}>
                         <TableCell className="text-sm text-gray-500">
                           {new Date(tx.createdAt).toLocaleString()}
+                        </TableCell>
+                        <TableCell className="text-sm text-gray-600">
+                          {tx.outletName ?? outletName(tx.outletId)}
                         </TableCell>
                         <TableCell className="font-medium text-gray-900">
                           {tx.inventoryItemName}
@@ -873,6 +990,107 @@ export default function InventoryPage() {
         </TabsContent>
       </Tabs>
 
+      {/* ─── TRANSFER DIALOG ─── */}
+      <Dialog open={isTransferOpen} onOpenChange={setIsTransferOpen}>
+        <DialogContent className="sm:max-w-[440px]">
+          <DialogHeader>
+            <DialogTitle>Move stock between branches</DialogTitle>
+            <DialogDescription>
+              The quantity leaves the first branch and arrives at the second. Both show it in their audit trail.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-4 py-2">
+            <div className="space-y-2">
+              <Label htmlFor="tr-item">Material</Label>
+              <select
+                id="tr-item"
+                className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+                value={transfer.inventoryItemId}
+                onChange={(e) => setTransfer({ ...transfer, inventoryItemId: e.target.value })}
+              >
+                {inventoryItems.map((i) => (
+                  <option key={i.id} value={i.id}>
+                    {i.name} ({i.unit})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="grid grid-cols-2 gap-4">
+              <div className="space-y-2">
+                <Label htmlFor="tr-from">From</Label>
+                <select
+                  id="tr-from"
+                  className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+                  value={transfer.fromOutletId}
+                  onChange={(e) => setTransfer({ ...transfer, fromOutletId: e.target.value })}
+                >
+                  {outlets.map((o) => (
+                    <option key={o.id} value={o.id}>
+                      {o.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="tr-to">To</Label>
+                <select
+                  id="tr-to"
+                  className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+                  value={transfer.toOutletId}
+                  onChange={(e) => setTransfer({ ...transfer, toOutletId: e.target.value })}
+                >
+                  {outlets
+                    .filter((o) => o.id !== transfer.fromOutletId)
+                    .map((o) => (
+                      <option key={o.id} value={o.id}>
+                        {o.name}
+                      </option>
+                    ))}
+                </select>
+              </div>
+            </div>
+            {outlets.length < 2 && (
+              <p className="text-xs text-amber-700">
+                Only branches you can see are listed. Ask the owner to send stock to another branch.
+              </p>
+            )}
+            <div className="space-y-2">
+              <Label htmlFor="tr-qty">Quantity</Label>
+              <Input
+                id="tr-qty"
+                type="number"
+                min="0"
+                step="0.01"
+                value={transfer.quantity}
+                onChange={(e) => setTransfer({ ...transfer, quantity: e.target.value })}
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="tr-notes">Note (optional)</Label>
+              <Input
+                id="tr-notes"
+                placeholder="e.g. Weekend top-up"
+                value={transfer.notes}
+                onChange={(e) => setTransfer({ ...transfer, notes: e.target.value })}
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setIsTransferOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              className="bg-blue-600 hover:bg-blue-700"
+              disabled={transferSaving || outlets.length < 2}
+              onClick={submitTransfer}
+            >
+              {transferSaving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+              Move stock
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       {/* ─── MATERIAL DIALOG ─── */}
       <Dialog open={isMaterialModalOpen} onOpenChange={setIsMaterialModalOpen}>
         <DialogContent className="sm:max-w-[425px]">
@@ -912,6 +1130,34 @@ export default function InventoryPage() {
                   </select>
                 </div>
               </div>
+              {outlets.length > 1 && (
+                <div className="space-y-2">
+                  <Label htmlFor="mat-branch">Stock at branch</Label>
+                  <select
+                    id="mat-branch"
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+                    {...materialForm.register("outletId", {
+                      onChange: (e) => {
+                        if (!editingMaterial) return;
+                        const b = editingMaterial.byOutlet?.find((x) => x.outletId === e.target.value);
+                        if (editingMaterial.byOutlet) {
+                          materialForm.setValue("currentStock", b?.currentStock ?? 0);
+                          materialForm.setValue("minimumStock", b?.minimumStock ?? editingMaterial.minimumStock);
+                        }
+                      },
+                    })}
+                  >
+                    {outlets.map((o) => (
+                      <option key={o.id} value={o.id}>
+                        {o.name}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-xs text-gray-500">
+                    Stock and alert level below are for this branch only. Changing the stock records a stock count.
+                  </p>
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
                   <Label htmlFor="mat-current-stock">Current Stock</Label>
