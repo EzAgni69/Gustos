@@ -43,12 +43,69 @@ export interface SyncChangeSummary {
   menuCategoriesPruned: number;
   menuItemsUpdated: number;
   menuItemsPruned: number;
+  /** Add-on groups/options differ from what was stored locally */
+  addOnsUpdated: boolean;
   diningTablesUpdated: number;
   diningTablesPruned: number;
   usersUpdated: number;
   usersPruned: number;
   outletConfigUpdated: boolean;
   timestamp: string;
+}
+
+// ─── Add-on mirroring ───
+
+type AddOnGroupRow = typeof schema.addOnGroups.$inferSelect;
+type AddOnOptionRow = typeof schema.addOnOptions.$inferSelect;
+
+function jsonOrNull(v: unknown): string | null {
+  if (v === null || v === undefined) return null;
+  if (typeof v === "string") return v;
+  return JSON.stringify(v);
+}
+
+/** Cloud pull payload → local rows. Malformed entries are skipped. */
+function addOnRowsFromCloud(raw: any[]): { groups: AddOnGroupRow[]; options: AddOnOptionRow[] } {
+  const groups: AddOnGroupRow[] = [];
+  const options: AddOnOptionRow[] = [];
+  for (const g of raw) {
+    if (!g || typeof g.id !== "string" || typeof g.name !== "string") continue;
+    groups.push({
+      id: g.id,
+      outletId: String(g.outletId ?? OUTLET_ID),
+      name: g.name,
+      categoryIds: jsonOrNull(g.categoryIds) ?? "[]",
+      menuItemIds: jsonOrNull(g.menuItemIds) ?? "[]",
+      variantNames: jsonOrNull(g.variantNames) ?? "[]",
+      maxSelections: Number(g.maxSelections) >= 1 ? Math.floor(Number(g.maxSelections)) : null,
+      sortOrder: Number(g.sortOrder) || 0,
+      isActive: g.isActive !== false,
+    });
+    for (const o of Array.isArray(g.options) ? g.options : []) {
+      const price = Number(o?.price);
+      if (!o || typeof o.id !== "string" || typeof o.name !== "string" || !Number.isFinite(price)) continue;
+      options.push({
+        id: o.id,
+        groupId: g.id,
+        name: o.name,
+        price,
+        variantPrices: jsonOrNull(o.variantPrices),
+        maxQty: Math.max(1, Number(o.maxQty) || 1),
+        isAvailable: o.isAvailable !== false,
+        sortOrder: Number(o.sortOrder) || 0,
+      });
+    }
+  }
+  return { groups, options };
+}
+
+/** Order-independent fingerprint, so an unchanged pull doesn't rewrite or re-notify. */
+function addOnSnapshot(rows: { groups: AddOnGroupRow[]; options: AddOnOptionRow[] }): string {
+  const byId = (a: { id: string }, b: { id: string }) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  return JSON.stringify({
+    g: [...rows.groups].sort(byId).map((g) => [g.id, g.outletId, g.name, g.categoryIds, g.menuItemIds, g.variantNames, g.maxSelections, g.sortOrder, !!g.isActive]),
+    o: [...rows.options].sort(byId).map((o) => [o.id, o.groupId, o.name, o.price, o.variantPrices, o.maxQty, !!o.isAvailable, o.sortOrder]),
+  });
 }
 
 /**
@@ -168,6 +225,7 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
       menuCategoriesPruned: 0,
       menuItemsUpdated: 0,
       menuItemsPruned: 0,
+      addOnsUpdated: false,
       diningTablesUpdated: 0,
       diningTablesPruned: 0,
       usersUpdated: 0,
@@ -308,6 +366,25 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
           tx.delete(schema.menuItems).where(eq(schema.menuItems.id, item.id)).run();
           summary.menuItemsPruned++;
           console.log(`[CloudSync] 🗑️ Pruned orphan item without category: "${item.name}" (${item.id})`);
+        }
+      }
+
+      // 2b. Add-ons — the cloud sends the complete list on every pull, so the
+      // local copy is replaced whenever it differs. A cloud without add-on
+      // support omits the field and the local copy is left as it is.
+      if (Array.isArray(data.addOnGroups)) {
+        const incoming = addOnRowsFromCloud(data.addOnGroups);
+        const current = {
+          groups: tx.select().from(schema.addOnGroups).all(),
+          options: tx.select().from(schema.addOnOptions).all(),
+        };
+        if (addOnSnapshot(incoming) !== addOnSnapshot(current)) {
+          tx.delete(schema.addOnOptions).run();
+          tx.delete(schema.addOnGroups).run();
+          for (const g of incoming.groups) tx.insert(schema.addOnGroups).values(g).run();
+          for (const o of incoming.options) tx.insert(schema.addOnOptions).values(o).run();
+          summary.addOnsUpdated = true;
+          console.log(`[CloudSync] Add-ons updated: ${incoming.groups.length} groups, ${incoming.options.length} options`);
         }
       }
 
@@ -538,6 +615,7 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
       summary.diningTablesPruned > 0 ||
       summary.usersUpdated > 0 ||
       summary.usersPruned > 0 ||
+      summary.addOnsUpdated ||
       summary.outletConfigUpdated;
 
     if (hasChanges) {

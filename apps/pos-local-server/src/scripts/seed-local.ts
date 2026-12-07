@@ -9,6 +9,7 @@
 
 import { v4 as uuid } from "uuid";
 import * as schema from "@gusto/db-schema/local";
+import { STANDARD_ADDON_GROUPS } from "@gusto/core-logic";
 import { db, sqlite } from "../db/index.js";
 import { initializeDatabase } from "../db/index.js";
 
@@ -29,6 +30,8 @@ try {
   db.delete(schema.orderItems).run();
   db.delete(schema.invoices).run();
   db.delete(schema.orders).run();
+  db.delete(schema.addOnOptions).run();
+  db.delete(schema.addOnGroups).run();
   db.delete(schema.menuItems).run();
   db.delete(schema.menuCategories).run();
   db.delete(schema.localUsers).run();
@@ -1465,6 +1468,34 @@ for (const item of items) {
   db.insert(schema.menuItems).values({ ...item, categoryId: mappedCategoryId }).run();
 }
 console.log(`✅ ${items.length} menu items seeded`);
+
+// ─── Seed Menu Add-ons (menu.md) ───
+const categoryIdByName = new Map(categories.map((c) => [c.name, c.id]));
+for (const [gi, group] of STANDARD_ADDON_GROUPS.entries()) {
+  const groupId = uuid();
+  db.insert(schema.addOnGroups).values({
+    id: groupId,
+    outletId,
+    name: group.name,
+    categoryIds: JSON.stringify(group.categoryNames.map((n) => categoryIdByName.get(n)).filter(Boolean)),
+    menuItemIds: "[]",
+    sortOrder: gi + 1,
+    isActive: true,
+  }).run();
+  for (const [oi, opt] of group.options.entries()) {
+    db.insert(schema.addOnOptions).values({
+      id: uuid(),
+      groupId,
+      name: opt.name,
+      price: opt.price,
+      variantPrices: opt.variantPrices ? JSON.stringify(opt.variantPrices) : null,
+      maxQty: opt.maxQty,
+      isAvailable: true,
+      sortOrder: oi + 1,
+    }).run();
+  }
+}
+console.log(`✅ ${STANDARD_ADDON_GROUPS.length} add-on groups seeded`);
 
 // ─── Seed Dining Tables ───
 const tables = [

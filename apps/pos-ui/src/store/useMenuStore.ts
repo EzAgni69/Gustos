@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { GSTRate } from "@gusto/core-logic";
+import type { GSTRate, MenuAddOn } from "@gusto/core-logic";
 import { db } from "../lib/db";
 
 export interface MenuCategory {
@@ -21,6 +21,8 @@ export interface POSMenuItem {
   isVeg: boolean;
   isAvailable: boolean;
   availableModifiers?: string[];
+  /** Add-ons this item can be ordered with (from the POS server; managed in the Cloud ERP) */
+  addOns?: MenuAddOn[];
 }
 
 export interface MenuStoreState {

@@ -95,6 +95,116 @@ export function resolveGSTSupplyType(
   return supplierStateCode === placeOfSupplyStateCode ? "INTRA_STATE" : "INTER_STATE";
 }
 
+export * from "./standard-addons.js";
+export * from "./combos.js";
+
+// ─── Menu Add-ons ───
+
+/**
+ * An add-on offered on a menu item, as served by the POS local server on each
+ * item (`GET /api/menu/items` → `addOns`). Managed in the Cloud ERP.
+ */
+export interface MenuAddOn {
+  id: string;
+  groupId: string;
+  groupName: string;
+  name: string;
+  /** Price for items without sizes, or sizes not listed in `variantPrices` */
+  price: number;
+  /** Size-specific prices keyed by variant name (e.g. { '8"': 50, '12"': 100 }) */
+  variantPrices: Record<string, number> | null;
+  /** Most of this add-on one item line can carry */
+  maxQty: number;
+  /** Most add-ons (units) a guest can pick from this add-on's group per item; null = no limit */
+  groupMaxSelections: number | null;
+  /** Sizes this add-on's group is offered on; empty = every size */
+  groupVariants: string[];
+}
+
+/** Price of one unit of an add-on on an item of the given size. */
+export function addOnUnitPrice(addOn: Pick<MenuAddOn, "price" | "variantPrices">, variantName?: string | null): number {
+  if (variantName && addOn.variantPrices) {
+    const sized = addOn.variantPrices[variantName];
+    if (typeof sized === "number" && Number.isFinite(sized)) return sized;
+  }
+  return addOn.price;
+}
+
+/**
+ * The add-ons on offer for the chosen size: groups tied to other sizes are
+ * left out (an item without sizes only gets groups for every size), and an
+ * add-on name offered by two groups is shown once, first group wins.
+ */
+export function addOnsForVariant<T extends Pick<MenuAddOn, "name" | "groupVariants">>(addOns: readonly T[], variantName?: string | null): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const a of addOns) {
+    const sizes = a.groupVariants ?? [];
+    if (sizes.length > 0 && !(variantName && sizes.includes(variantName))) continue;
+    const key = a.name.trim().toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(a);
+  }
+  return out;
+}
+
+/** Units picked from a group, for its "picked / max" counter. */
+export function addOnGroupCount(group: { addOns: readonly { id: string }[] }, quantities: ReadonlyMap<string, number>): number {
+  let n = 0;
+  for (const a of group.addOns) n += quantities.get(a.id) ?? 0;
+  return n;
+}
+
+/**
+ * Keeps a guest's add-ons when the size changes: each pick moves to the
+ * add-on of the same name on offer for the new size (size-specific groups
+ * have their own ids), within its max quantity and its group's limit.
+ */
+export function carryAddOnSelection(
+  quantities: ReadonlyMap<string, number>,
+  from: readonly Pick<MenuAddOn, "id" | "name">[],
+  to: readonly Pick<MenuAddOn, "id" | "name" | "groupId" | "maxQty" | "groupMaxSelections">[]
+): Map<string, number> {
+  const nameOf = new Map(from.map((a) => [a.id, a.name.trim().toLowerCase()]));
+  const byName = new Map(to.map((a) => [a.name.trim().toLowerCase(), a]));
+  const used = new Map<string, number>();
+  const next = new Map<string, number>();
+  for (const [id, qty] of quantities) {
+    const name = nameOf.get(id);
+    const target = name === undefined ? undefined : byName.get(name);
+    if (!target || qty <= 0) continue;
+    const room = target.groupMaxSelections == null ? Infinity : target.groupMaxSelections - (used.get(target.groupId) ?? 0);
+    const q = Math.min(qty, target.maxQty, room);
+    if (q <= 0) continue;
+    next.set(target.id, q);
+    used.set(target.groupId, (used.get(target.groupId) ?? 0) + q);
+  }
+  return next;
+}
+
+export interface AddOnGroupView<T> {
+  groupId: string;
+  groupName: string;
+  /** Most units a guest can pick from the group per item; null = no limit */
+  maxSelections: number | null;
+  addOns: T[];
+}
+
+/** Add-ons grouped for display, keeping the order they were served in. */
+export function groupAddOns<T extends Pick<MenuAddOn, "groupId" | "groupName"> & Partial<Pick<MenuAddOn, "groupMaxSelections">>>(addOns: readonly T[]): AddOnGroupView<T>[] {
+  const groups = new Map<string, AddOnGroupView<T>>();
+  for (const a of addOns) {
+    let g = groups.get(a.groupId);
+    if (!g) {
+      g = { groupId: a.groupId, groupName: a.groupName, maxSelections: a.groupMaxSelections ?? null, addOns: [] };
+      groups.set(a.groupId, g);
+    }
+    g.addOns.push(a);
+  }
+  return [...groups.values()];
+}
+
 // ─── Cart Calculation Engine ───
 
 export interface CartItemAddOn {

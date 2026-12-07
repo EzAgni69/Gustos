@@ -852,3 +852,7 @@ export const STANDARD_MENU_ITEMS: StandardMenuItem[] = [
     isVeg: true,
   },
 ];
+
+// ─── Standard Add-ons ───
+// Defined in @gusto/core-logic so the POS local seed uses the same list.
+export { STANDARD_ADDON_GROUPS, type StandardAddOnGroup, type StandardAddOnOption } from "@gusto/core-logic";

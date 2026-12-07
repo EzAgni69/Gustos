@@ -7,6 +7,7 @@
 import { View, Text, Pressable, StyleSheet, Alert, Image } from "react-native";
 import { colors, fontSize, radius, spacing, fontWeight, shadow } from "../config/theme";
 import type { MenuItemResponse } from "../services/api";
+import { detectCombo } from "@gusto/core-logic";
 
 interface MenuItemCardProps {
   item: MenuItemResponse;
@@ -64,7 +65,7 @@ export function MenuItemCard({ item, quantity = 0, onAdd, onPress, onInfoPress }
             <Text style={[styles.price, !isAvailable && styles.textUnavailable]}>
               ₹{Number(item.price).toFixed(0)}
             </Text>
-            {isAvailable && (item.variants || item.categoryId === "cat-pizza-reg" || item.categoryId === "cat-pizza-prem" || item.categoryId === "cat-combos" || item.name.toLowerCase().includes("pizza") || item.name.toLowerCase().includes("combo")) ? (
+            {isAvailable && (item.variants || (item.addOns?.length ?? 0) > 0 || detectCombo(item.name) !== null) ? (
               <View style={styles.customizableRow}>
                 <Image
                   source={require("../../assets/images/icons/customizable_badge.png")}
@@ -83,7 +84,8 @@ export function MenuItemCard({ item, quantity = 0, onAdd, onPress, onInfoPress }
                 quantity > 0 && styles.addButtonActive,
                 pressed && styles.addButtonPressed,
               ]}
-              onPress={() => onAdd(item)}
+              // Combos need their pizza/drink picked, so "+" opens the customizer
+              onPress={() => (detectCombo(item.name) ? onPress(item) : onAdd(item))}
               hitSlop={8}
             >
               {quantity > 0 ? (

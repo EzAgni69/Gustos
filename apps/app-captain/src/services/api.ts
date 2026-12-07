@@ -7,6 +7,7 @@
 
 import { API } from "../config/constants";
 import { enqueueOfflineAction, resolveLocalIds } from "../lib/offlineQueue";
+import type { MenuAddOn } from "@gusto/core-logic";
 
 let baseUrl = "";
 let currentUserId: string | null = null;
@@ -242,6 +243,8 @@ export interface MenuItemResponse {
   sortOrder: number;
   /** POS short code (sent by the local server; same code cashiers type) */
   shortCode?: string;
+  /** Add-ons this item can be ordered with (managed in the Cloud ERP) */
+  addOns?: MenuAddOn[];
   createdAt: string;
   updatedAt: string;
 }

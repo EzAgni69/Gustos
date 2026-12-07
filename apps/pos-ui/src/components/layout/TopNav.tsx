@@ -2,6 +2,7 @@ import React from "react";
 import { useCartStore, type OrderMode } from "../../store/useCartStore";
 import { useMenuStore } from "../../store/useMenuStore";
 import { useUIStore } from "../../store/useUIStore";
+import { detectCombo } from "@gusto/core-logic";
 import { useShiftStore } from "../../store/useShiftStore";
 import { usePrinterStore } from "../../store/usePrinterStore";
 
@@ -22,7 +23,9 @@ export const TopNav: React.FC = () => {
     if (e.key === "Enter" && searchQuery.trim()) {
       const match = getItemByShortCode(searchQuery.trim());
       if (match) {
-        addItem(match);
+        // Combos need their pizza/drink picked first
+        if (detectCombo(match.name)) useUIStore.getState().openItemCustomizer(match.id);
+        else addItem(match);
         resetSearch();
       }
     }

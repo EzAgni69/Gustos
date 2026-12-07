@@ -209,6 +209,49 @@ export const menuItems = pgTable(
   ]
 );
 
+// ─── Menu Add-ons ───
+// A group ("Regular Veg Add-ons", "Cheese Upgrades") holds options and is offered
+// on every item in `categoryIds` plus any item listed in `menuItemIds`.
+// An option's price can vary by item size: `variantPrices` maps a variant name
+// (e.g. '8"', '12"') to its price; any other size uses `price`.
+
+export const addOnGroups = pgTable(
+  "addon_groups",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    outletId: uuid("outlet_id")
+      .notNull()
+      .references(() => outlets.id, { onDelete: "cascade" }),
+    name: varchar("name", { length: 255 }).notNull(),
+    categoryIds: text("category_ids").notNull().default("[]"), // JSON: string[]
+    menuItemIds: text("menu_item_ids").notNull().default("[]"), // JSON: string[]
+    variantNames: text("variant_names").notNull().default("[]"), // JSON: string[]; sizes it is offered on, [] = all
+    maxSelections: integer("max_selections"), // most add-ons a guest can pick from it per item; null = no limit
+    sortOrder: integer("sort_order").default(0).notNull(),
+    isActive: boolean("is_active").default(true).notNull(),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (table) => [index("addon_groups_outlet_idx").on(table.outletId)]
+);
+
+export const addOnOptions = pgTable(
+  "addon_options",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    groupId: uuid("group_id")
+      .notNull()
+      .references(() => addOnGroups.id, { onDelete: "cascade" }),
+    name: varchar("name", { length: 255 }).notNull(),
+    price: decimal("price", { precision: 10, scale: 2 }).notNull(),
+    variantPrices: text("variant_prices"), // JSON: { [variantName]: number }
+    maxQty: integer("max_qty").default(1).notNull(),
+    isAvailable: boolean("is_available").default(true).notNull(),
+    sortOrder: integer("sort_order").default(0).notNull(),
+  },
+  (table) => [index("addon_options_group_idx").on(table.groupId)]
+);
+
 // ─── Dining Tables ───
 
 export const diningTables = pgTable(

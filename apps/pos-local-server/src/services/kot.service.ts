@@ -32,6 +32,40 @@ import { recalculateOrderTotals } from "./order.service.js";
 import { assertDeletionAllowed } from "./deletion-approval.service.js";
 
 /**
+ * What the kitchen should see for an order item: its modifiers followed by its
+ * add-ons ("Add Mushroom ×2", quantity per unit of the item). Stored on the
+ * KOT item, so the KDS, KOT print, reprints and rush slips all show add-ons.
+ */
+export function kitchenModifiers(item: { modifiers: string | null; addOns?: string | null }): string[] {
+  const out: string[] = [];
+  try {
+    const mods = item.modifiers ? JSON.parse(item.modifiers) : [];
+    if (Array.isArray(mods)) out.push(...mods.filter((m): m is string => typeof m === "string" && m.trim() !== ""));
+  } catch {
+    // malformed modifiers: show add-ons only
+  }
+  try {
+    const addOns = item.addOns ? JSON.parse(item.addOns) : [];
+    if (Array.isArray(addOns)) {
+      for (const a of addOns) {
+        const name = typeof a?.name === "string" ? a.name.trim() : "";
+        const qty = Number(a?.quantity) || 1;
+        if (name) out.push(qty > 1 ? `Add ${name} ×${qty}` : `Add ${name}`);
+      }
+    }
+  } catch {
+    // malformed add-ons: nothing extra to show
+  }
+  return out;
+}
+
+function kitchenModifiersJson(item: { modifiers: string | null; addOns?: string | null }): string | null {
+  const mods = kitchenModifiers(item);
+  return mods.length > 0 ? JSON.stringify(mods) : null;
+}
+
+
+/**
  * Generate a KOT for items in an order that haven't been sent to kitchen yet.
  */
 export const generateKOT = atomicFn(function generateKOT(
@@ -99,7 +133,7 @@ export const generateKOT = atomicFn(function generateKOT(
         orderItemId: item.id,
         menuItemName: item.menuItemName,
         quantity: item.quantity,
-        modifiers: item.modifiers,
+        modifiers: kitchenModifiersJson(item),
         notes: item.notes,
       })
       .run();
@@ -137,12 +171,15 @@ export const generateKOT = atomicFn(function generateKOT(
     tableName,
     waiterName: order.waiterName ?? undefined,
     station: station ?? undefined,
-    items: itemsToSend.map((item) => ({
-      name: item.menuItemName,
-      quantity: item.quantity,
-      modifiers: item.modifiers ? JSON.parse(item.modifiers) : undefined,
-      notes: item.notes ?? undefined,
-    })),
+    items: itemsToSend.map((item) => {
+      const modifiers = kitchenModifiers(item);
+      return {
+        name: item.menuItemName,
+        quantity: item.quantity,
+        modifiers: modifiers.length > 0 ? modifiers : undefined,
+        notes: item.notes ?? undefined,
+      };
+    }),
     createdAt: new Date(),
   };
 
@@ -180,7 +217,7 @@ export const generateKOT = atomicFn(function generateKOT(
         variantName: item.variantName ?? null,
         categoryId: menuItem?.categoryId ?? null,
         quantity: item.quantity,
-        modifiers: item.modifiers ? JSON.parse(item.modifiers) : [],
+        modifiers: kitchenModifiers(item),
         notes: item.notes,
       };
     }),
@@ -800,7 +837,7 @@ export const generateModificationKOT = atomicFn(function generateModificationKOT
         orderItemId: mod.orderItemId,
         menuItemName: orderItem.menuItemName,
         quantity: orderItem.quantity,
-        modifiers: orderItem.modifiers,
+        modifiers: kitchenModifiersJson(orderItem),
         notes: modNote,
       })
       .run();

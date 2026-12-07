@@ -506,6 +506,37 @@ export const updateMenuItemSchema = z.object({
   sortOrder: z.number().int().optional(),
 });
 
+// ─── Menu Add-ons ───
+
+export const addOnOptionInputSchema = z.object({
+  /** Present when editing an existing option; omitted for a new one */
+  id: z.string().uuid().optional(),
+  name: z.string().trim().min(1).max(255),
+  price: z.number().nonnegative().max(100000),
+  /** Size-specific prices keyed by variant name, e.g. { '8"': 50, '12"': 100 } */
+  variantPrices: z.record(z.string().min(1).max(100), z.number().nonnegative().max(100000)).nullable().optional(),
+  maxQty: z.number().int().min(1).max(20).default(1),
+  isAvailable: z.boolean().default(true),
+  sortOrder: z.number().int().default(0),
+});
+
+export const createAddOnGroupSchema = z.object({
+  outletId: z.string().uuid("Invalid outlet ID"),
+  name: z.string().trim().min(1).max(255),
+  categoryIds: z.array(z.string().uuid()).max(200).default([]),
+  menuItemIds: z.array(z.string().uuid()).max(1000).default([]),
+  /** Sizes the group is offered on (variant names, e.g. '8"'); empty = every size */
+  variantNames: z.array(z.string().trim().min(1).max(100)).max(20).default([]),
+  /** Most add-ons a guest can pick from this group for one item; null = no limit */
+  maxSelections: z.number().int().min(1).max(50).nullable().default(null),
+  sortOrder: z.number().int().default(0),
+  isActive: z.boolean().default(true),
+  options: z.array(addOnOptionInputSchema).max(200).default([]),
+});
+
+/** `options`, when sent, is the complete list: options left out are removed. */
+export const updateAddOnGroupSchema = createAddOnGroupSchema.omit({ outletId: true }).partial();
+
 export const updateDiningTableSchema = z.object({
   name: z.string().min(1).max(50).optional(),
   capacity: z.number().int().positive().optional(),
@@ -640,6 +671,9 @@ export type UpdateUser = z.infer<typeof updateUserSchema>;
 export type UpdateMenuCategory = z.infer<typeof updateMenuCategorySchema>;
 export type UpdateMenuItem = z.infer<typeof updateMenuItemSchema>;
 export type UpdateDiningTable = z.infer<typeof updateDiningTableSchema>;
+export type AddOnOptionInput = z.infer<typeof addOnOptionInputSchema>;
+export type CreateAddOnGroup = z.infer<typeof createAddOnGroupSchema>;
+export type UpdateAddOnGroup = z.infer<typeof updateAddOnGroupSchema>;
 export type UpdateTableStatus = z.infer<typeof updateTableStatusSchema>;
 export type UpdateTableReservation = z.infer<typeof updateTableReservationSchema>;
 export type UpdateCustomer = z.infer<typeof updateCustomerSchema>;

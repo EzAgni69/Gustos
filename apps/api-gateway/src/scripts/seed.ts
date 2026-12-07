@@ -10,7 +10,7 @@ import { db } from "../db/index.js";
 import * as cloudSchema from "@gusto/db-schema/cloud";
 import { hashPassword } from "../utils/password.js";
 import { eq, or } from "drizzle-orm";
-import { STANDARD_MENU_CATEGORIES, STANDARD_MENU_ITEMS } from "../data/standard-menu.js";
+import { STANDARD_MENU_CATEGORIES, STANDARD_MENU_ITEMS, STANDARD_ADDON_GROUPS } from "../data/standard-menu.js";
 
 async function seed() {
   console.log("🌱 Seeding database...\n");
@@ -204,6 +204,31 @@ async function seed() {
     .values(menuItemValues)
     .returning();
   console.log(`  ✅ Created ${menuItems.length} menu items`);
+
+  // ─── Menu Add-ons ───
+  console.log("Creating menu add-ons...");
+  for (const [idx, group] of STANDARD_ADDON_GROUPS.entries()) {
+    const [created] = await db
+      .insert(cloudSchema.addOnGroups)
+      .values({
+        outletId: outlet.id,
+        name: group.name,
+        categoryIds: JSON.stringify(group.categoryNames.map((n) => catMap.get(n)).filter(Boolean)),
+        sortOrder: idx + 1,
+      })
+      .returning();
+    await db.insert(cloudSchema.addOnOptions).values(
+      group.options.map((o, i) => ({
+        groupId: created!.id,
+        name: o.name,
+        price: o.price.toFixed(2),
+        variantPrices: o.variantPrices ? JSON.stringify(o.variantPrices) : null,
+        maxQty: o.maxQty,
+        sortOrder: i + 1,
+      }))
+    );
+  }
+  console.log(`  ✅ Created ${STANDARD_ADDON_GROUPS.length} add-on groups`);
 
   // ─── Dining Tables ───
   console.log("Creating dining tables...");

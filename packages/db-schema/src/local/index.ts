@@ -44,6 +44,33 @@ export const menuItems = sqliteTable("menu_items", {
   updatedAt: text("updated_at").notNull(),
 });
 
+// ─── Menu Add-ons (synced from cloud; see cloud schema for semantics) ───
+
+export const addOnGroups = sqliteTable("addon_groups", {
+  id: text("id").primaryKey(),
+  outletId: text("outlet_id").notNull(),
+  name: text("name").notNull(),
+  categoryIds: text("category_ids").notNull().default("[]"), // JSON: string[]
+  menuItemIds: text("menu_item_ids").notNull().default("[]"), // JSON: string[]
+  variantNames: text("variant_names").notNull().default("[]"), // JSON: string[]; [] = all sizes
+  maxSelections: integer("max_selections"), // null = no limit
+  sortOrder: integer("sort_order").default(0).notNull(),
+  isActive: integer("is_active", { mode: "boolean" }).default(true).notNull(),
+});
+
+export const addOnOptions = sqliteTable("addon_options", {
+  id: text("id").primaryKey(),
+  groupId: text("group_id")
+    .notNull()
+    .references(() => addOnGroups.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  price: real("price").notNull(),
+  variantPrices: text("variant_prices"), // JSON: { [variantName]: number }
+  maxQty: integer("max_qty").default(1).notNull(),
+  isAvailable: integer("is_available", { mode: "boolean" }).default(true).notNull(),
+  sortOrder: integer("sort_order").default(0).notNull(),
+});
+
 // ─── Dining Tables ───
 
 export const diningTables = sqliteTable("dining_tables", {

@@ -15,7 +15,7 @@
  *   DELETE /api/v1/menu/items/:id — Delete item
  *
  * Standard menu:
- *   POST   /api/v1/menu/load-standard — Load / refresh the menu.md catalogue
+ *   POST   /api/v1/menu/load-standard — Load / refresh the menu.md catalogue (incl. add-ons)
  */
 
 import type { FastifyInstance } from "fastify";
@@ -34,7 +34,8 @@ import { requireMinRole, getOrganizationId } from "../middleware/auth.js";
 import { inBranch } from "../utils/branch-scope.js";
 import { success, paginated, error } from "../utils/response.js";
 import { publishSyncUpdate } from "../utils/sync-publisher.js";
-import { STANDARD_MENU_CATEGORIES, STANDARD_MENU_ITEMS } from "../data/standard-menu.js";
+import { STANDARD_MENU_CATEGORIES, STANDARD_MENU_ITEMS, STANDARD_ADDON_GROUPS } from "../data/standard-menu.js";
+import { replaceAddOnOptions } from "../services/addon.service.js";
 
 export async function menuRoutes(fastify: FastifyInstance) {
   fastify.addHook("preHandler", fastify.authenticate);
@@ -537,7 +538,55 @@ export async function menuRoutes(fastify: FastifyInstance) {
           }
         }
 
+        // 4. Add-on groups — matched by name. Options keep their ids when the
+        // name matches, so re-loading never churns what terminals have cached.
+        // Groups the outlet created itself are left alone.
+        const existingGroups = await tx
+          .select()
+          .from(cloudSchema.addOnGroups)
+          .where(eq(cloudSchema.addOnGroups.outletId, outletId));
+        const groupByName = new Map(existingGroups.map((g) => [g.name.trim().toLowerCase(), g]));
+        let addOnGroupsLoaded = 0;
+        for (const [idx, std] of STANDARD_ADDON_GROUPS.entries()) {
+          const categoryIds = JSON.stringify(
+            std.categoryNames.map((n) => catIdByName.get(n)).filter((id): id is string => !!id)
+          );
+          let groupId = groupByName.get(std.name.toLowerCase())?.id;
+          if (groupId) {
+            await tx
+              .update(cloudSchema.addOnGroups)
+              .set({ categoryIds, sortOrder: idx + 1, isActive: true, updatedAt: now })
+              .where(eq(cloudSchema.addOnGroups.id, groupId));
+          } else {
+            const [created] = await tx
+              .insert(cloudSchema.addOnGroups)
+              .values({ outletId, name: std.name, categoryIds, sortOrder: idx + 1 })
+              .returning({ id: cloudSchema.addOnGroups.id });
+            groupId = created!.id;
+          }
+          const currentOpts = await tx
+            .select({ id: cloudSchema.addOnOptions.id, name: cloudSchema.addOnOptions.name })
+            .from(cloudSchema.addOnOptions)
+            .where(eq(cloudSchema.addOnOptions.groupId, groupId));
+          const optIdByName = new Map(currentOpts.map((o) => [o.name.trim().toLowerCase(), o.id]));
+          await replaceAddOnOptions(
+            tx,
+            groupId,
+            std.options.map((o, i) => ({
+              id: optIdByName.get(o.name.toLowerCase()),
+              name: o.name,
+              price: o.price,
+              variantPrices: o.variantPrices,
+              maxQty: o.maxQty,
+              isAvailable: true,
+              sortOrder: i + 1,
+            }))
+          );
+          addOnGroupsLoaded++;
+        }
+
         return {
+          addOnGroupsLoaded,
           categoriesCount: STANDARD_MENU_CATEGORIES.length,
           itemsInserted,
           itemsUpdated,

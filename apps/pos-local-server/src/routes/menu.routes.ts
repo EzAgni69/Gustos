@@ -11,6 +11,7 @@ import { db } from "../db/index.js";
 import { queueSyncEvent } from "../services/sync.service.js";
 import { emitMenuUpdated } from "../socket/events.js";
 import { requireRole } from "../middleware/auth.js";
+import { buildAddOnResolver } from "../services/addon.service.js";
 
 const router = Router();
 
@@ -40,7 +41,8 @@ router.get("/categories", (_req, res) => {
 
 /**
  * GET /api/menu/items
- * List menu items with optional filters.
+ * List menu items with optional filters. Each item carries `addOns`: the
+ * add-ons it can be ordered with (managed in the Cloud ERP), [] if none.
  */
 router.get("/items", (req, res) => {
   const { categoryId, available } = req.query;
@@ -77,9 +79,11 @@ router.get("/items", (req, res) => {
     items = items.filter((item) => item.isAvailable);
   }
 
+  const addOnsFor = buildAddOnResolver();
   const itemsWithShortCode = items.map((item) => ({
     ...item,
     shortCode: String(item.sortOrder),
+    addOns: addOnsFor(item),
   }));
 
   res.json({ success: true, data: itemsWithShortCode });

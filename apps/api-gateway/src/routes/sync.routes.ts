@@ -17,6 +17,7 @@ import { inBranch } from "../utils/branch-scope.js";
 import { success, error } from "../utils/response.js";
 import { posSyncQueue } from "../config/queue.js";
 import { db } from "../db/index.js";
+import { loadAddOnGroups } from "../services/addon.service.js";
 import * as schema from "@gusto/db-schema/cloud";
 import { checkPosApiKey, resolveOutletContext, isUuid, type PosOutletContext } from "../utils/pos-auth.js";
 
@@ -361,6 +362,9 @@ export async function syncRoutes(fastify: FastifyInstance) {
       .from(schema.menuItems)
       .where(and(...menuItemConditions));
 
+    // 2b. Add-on groups — always the full list (small), so the POS can mirror it exactly
+    const addOnGroups = await loadAddOnGroups(outletId);
+
     // 3. Dining Tables
     const diningTables = await db
       .select()
@@ -426,6 +430,7 @@ export async function syncRoutes(fastify: FastifyInstance) {
             createdAt: item.createdAt?.toISOString() ?? now,
             updatedAt: item.updatedAt?.toISOString() ?? now,
           })),
+          addOnGroups: addOnGroups.map(({ createdAt: _c, updatedAt: _u, ...g }) => g),
           diningTables: diningTables.map((t) => ({
             id: t.id,
             outletId: t.outletId,

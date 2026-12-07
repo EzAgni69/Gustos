@@ -261,13 +261,15 @@ httpServer.listen(PORT as number, "0.0.0.0", () => {
       changes.menuItemsUpdated > 0 ||
       changes.menuCategoriesUpdated > 0 ||
       changes.menuCategoriesPruned > 0 ||
-      changes.menuItemsPruned > 0
+      changes.menuItemsPruned > 0 ||
+      changes.addOnsUpdated
     ) {
       io.emit("sync:menu-updated", {
         menuItemsUpdated: changes.menuItemsUpdated,
         menuCategoriesUpdated: changes.menuCategoriesUpdated,
         menuItemsPruned: changes.menuItemsPruned,
         menuCategoriesPruned: changes.menuCategoriesPruned,
+        addOnsUpdated: changes.addOnsUpdated,
         timestamp: changes.timestamp,
       });
     }

@@ -4,6 +4,7 @@ import { useMenuStore, type POSMenuItem } from "../../store/useMenuStore";
 import { useCartStore } from "../../store/useCartStore";
 import { useUIStore } from "../../store/useUIStore";
 import { useAuthStore } from "../../store/useAuthStore";
+import { detectCombo } from "@gusto/core-logic";
 
 const LONG_PRESS_MS = 550;
 const MANAGER_ROLES = ["MANAGER", "OWNER", "ADMIN", "SUPER_ADMIN"];
@@ -62,13 +63,10 @@ export const MenuItemCard: React.FC<MenuItemCardProps> = React.memo(({ item }) =
     }
   };
 
-  // Items with variants (8"/12" sizes) or categories with add-ons should open the customizer
+  // Items with sizes (8"/12") or add-ons open the customizer
   const hasVariants = item.variants != null;
-  const hasAddOns = [
-    "cat-pizza-reg", "cat-pizza-prem", "cat-starters",
-    "cat-sandwiches", "cat-calzones", "cat-pasta", "cat-combos",
-  ].includes(item.categoryId);
-  const needsCustomizer = hasVariants || hasAddOns;
+  const hasAddOns = (item.addOns?.length ?? 0) > 0;
+  const needsCustomizer = hasVariants || hasAddOns || detectCombo(item.name) !== null;
 
   const handleItemClick = () => {
     if (longPressed.current) {

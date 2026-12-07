@@ -60,12 +60,14 @@ import {
   Layers,
   Check,
   RefreshCw,
+  CirclePlus,
 } from "lucide-react";
 import { apiFetch } from "@/lib/api-client";
 import { useRealtimeEvent } from "@/lib/socket-context";
 import { getPersistedOutletId, setPersistedOutletId } from "@/lib/outlet-context";
 import { OutletSwitcher } from "@/components/shared/OutletSwitcher";
 import { EmptyState } from "@/components/shared/EmptyState";
+import { AddOnManager, type AddOnGroupDto } from "@/components/menu/AddOnManager";
 
 interface VariantRow {
   name: string;
@@ -100,6 +102,10 @@ export default function MenuPage() {
   const [isCategoryModalOpen, setIsCategoryModalOpen] = useState(false);
   const [categoryName, setCategoryName] = useState("");
   const [editingCategoryId, setEditingCategoryId] = useState<string | null>(null);
+
+  // Add-ons
+  const [addOnGroups, setAddOnGroups] = useState<AddOnGroupDto[]>([]);
+  const [isAddOnModalOpen, setIsAddOnModalOpen] = useState(false);
 
   // Load Standard Menu Modal State
   const [isLoadStandardModalOpen, setIsLoadStandardModalOpen] = useState(false);
@@ -155,10 +161,12 @@ export default function MenuPage() {
       setPersistedOutletId(initialOutletId);
       form.setValue("outletId", initialOutletId);
 
-      const [itemsRes, catRes] = await Promise.all([
+      const [itemsRes, catRes, addOnRes] = await Promise.all([
         apiFetch<MenuItem[]>(`/menu/items?outletId=${initialOutletId}&limit=500`),
         apiFetch<MenuCategory[]>(`/menu/categories?outletId=${initialOutletId}`),
+        apiFetch<AddOnGroupDto[]>(`/menu/addon-groups?outletId=${initialOutletId}`),
       ]);
+      setAddOnGroups(addOnRes.success && addOnRes.data ? addOnRes.data : []);
 
       if (catRes.success && catRes.data) {
         setCategories(catRes.data);
@@ -193,6 +201,7 @@ export default function MenuPage() {
 
     setCategories([]);
     setMenuItems([]);
+    setAddOnGroups([]);
     setSelectedCategoryId("ALL");
     setSearchQuery("");
     setSwitcherLoading(true);
@@ -204,12 +213,14 @@ export default function MenuPage() {
     }, 5_000);
 
     try {
-      const [itemsRes, catRes] = await Promise.all([
+      const [itemsRes, catRes, addOnRes] = await Promise.all([
         apiFetch<MenuItem[]>(`/menu/items?outletId=${newOutletId}&limit=500`),
         apiFetch<MenuCategory[]>(`/menu/categories?outletId=${newOutletId}`),
+        apiFetch<AddOnGroupDto[]>(`/menu/addon-groups?outletId=${newOutletId}`),
       ]);
 
       clearTimeout(timeoutId);
+      setAddOnGroups(addOnRes.success && addOnRes.data ? addOnRes.data : []);
 
       if (catRes.success && catRes.data) {
         setCategories(catRes.data);
@@ -682,6 +693,12 @@ export default function MenuPage() {
             </DialogContent>
           </Dialog>
 
+          {/* Add-ons */}
+          <Button variant="outline" className="bg-white" onClick={() => setIsAddOnModalOpen(true)}>
+            <CirclePlus className="w-4 h-4 mr-2 text-gray-600" />
+            Manage Add-ons ({addOnGroups.reduce((n, g) => n + g.options.length, 0)})
+          </Button>
+
           {/* Add Item Button */}
           <Button onClick={openCreateItemModal} className="bg-blue-600 hover:bg-blue-700 text-white shadow-xs">
             <Plus className="w-4 h-4 mr-2" />
@@ -998,6 +1015,18 @@ export default function MenuPage() {
         </CardContent>
       </Card>
 
+      {/* ─── Add-ons Manager ─── */}
+      <AddOnManager
+        open={isAddOnModalOpen}
+        onOpenChange={setIsAddOnModalOpen}
+        outletId={currentOutletId}
+        outletName={currentOutletName}
+        categories={categories}
+        menuItems={menuItems}
+        groups={addOnGroups}
+        onGroupsChange={setAddOnGroups}
+      />
+
       {/* ─── Load Gusto Standard Menu Modal ─── */}
       <Dialog open={isLoadStandardModalOpen} onOpenChange={setIsLoadStandardModalOpen}>
         <DialogContent className="sm:max-w-[500px]">
@@ -1027,7 +1056,8 @@ export default function MenuPage() {
                 <li>Regular Pizzas (30 handcrafted varieties)</li>
                 <li>Premium Pizzas (15 artisanal varieties)</li>
                 <li>Pastas (Dough bowl pasta dishes) & Desserts</li>
-                <li>Refreshments, Half N Half Specials, Combos & Add-Ons</li>
+                <li>Refreshments, Half N Half Specials & Combos</li>
+                <li>Add-ons: vegetables, cheese upgrades & flat-rate extras with 8"/12" prices</li>
               </ul>
             </div>
 

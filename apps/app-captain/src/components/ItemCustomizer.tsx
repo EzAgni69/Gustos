@@ -2,8 +2,8 @@
  * Gusto Captain — ItemCustomizer Component
  *
  * Full-featured bottom sheet for customizing a menu item before adding to cart.
- * Supports: Variants (size), Add-ons (extras), Half N Half pizza split,
- * Combo beverage picker, Modifiers (tags), Notes, and Quantity.
+ * Supports: Variants (size), Add-ons (extras), Half N Half halves and
+ * Combo pizza/beverage pickers (menu.md specials), Modifiers (tags), Notes, and Quantity.
  */
 
 import React, { useState, useEffect, useMemo, useCallback } from "react";
@@ -16,6 +16,7 @@ import {
   TextInput,
   KeyboardAvoidingView,
   Platform,
+  Alert,
 } from "react-native";
 import { BottomSheet } from "./BottomSheet";
 import { QuantityStepper } from "./QuantityStepper";
@@ -24,6 +25,19 @@ import { COMMON_MODIFIERS } from "../config/constants";
 import { useDataStore } from "../stores/data.store";
 import type { MenuItemResponse } from "../services/api";
 import type { CartItemAddOn } from "../stores/cart.store";
+import {
+  addOnGroupCount,
+  addOnsForVariant,
+  addOnUnitPrice,
+  carryAddOnSelection,
+  comboBeverageChoices,
+  comboModifiers,
+  detectCombo,
+  groupAddOns,
+  isComboComplete,
+  parseComboModifiers,
+  pizzaChoicesByTier,
+} from "@gusto/core-logic";
 
 // ─── Variant & Add-on Definitions ───
 
@@ -32,37 +46,6 @@ export interface VariantOption {
   /** Price delta or override */
   price: number;
 }
-
-export interface AddOnOption {
-  name: string;
-  unitPrice: number;
-  /** Max quantity selectable */
-  maxQty: number;
-}
-
-export const BEVERAGE_OPTIONS = [
-  "Coke",
-  "Sprite",
-  "Thumbs Up",
-  "Fanta",
-  "Diet Coke",
-  "Sweet Lime Soda",
-  "Virgin Mojito",
-  "Lemonade",
-  "Cold Coffee",
-  "Mineral Water",
-];
-
-const PRESET_PIZZAS = [
-  "Margherita",
-  "Four Cheese",
-  "Truffle Funghi",
-  "Farmhouse",
-  "Paneer Tikka",
-  "Pesto Genovese",
-  "Diavola (Spicy)",
-  "Capricciosa",
-];
 
 /** Returns variant options for a given item category. Empty = no variants. */
 function getVariantsForCategory(categoryId: string): VariantOption[] {
@@ -75,46 +58,6 @@ function getVariantsForCategory(categoryId: string): VariantOption[] {
         { name: '8"', price: 0 },
         { name: '12"', price: 0 },
       ];
-    default:
-      return [];
-  }
-}
-
-/** Returns add-on options for a given item category. */
-function getAddOnsForCategory(categoryId: string): AddOnOption[] {
-  const REGULAR_VEG_ADDONS: AddOnOption[] = [
-    { name: "Capsicum", unitPrice: 50, maxQty: 2 },
-    { name: "Green Olives", unitPrice: 50, maxQty: 2 },
-    { name: "Black Olives", unitPrice: 50, maxQty: 2 },
-    { name: "Mushroom", unitPrice: 50, maxQty: 2 },
-    { name: "Onion", unitPrice: 50, maxQty: 2 },
-    { name: "Jalapenos", unitPrice: 50, maxQty: 2 },
-    { name: "Baby Corn", unitPrice: 50, maxQty: 2 },
-    { name: "Sweet Corn", unitPrice: 50, maxQty: 2 },
-    { name: "Tomato", unitPrice: 50, maxQty: 2 },
-    { name: "Sun-dried Tomato", unitPrice: 50, maxQty: 2 },
-  ];
-
-  const CHEESE_UPGRADES: AddOnOption[] = [
-    { name: "Periphery Cheese Burst", unitPrice: 250, maxQty: 1 },
-    { name: "Full Cheese Burst", unitPrice: 400, maxQty: 1 },
-    { name: "Ricotta Cheese", unitPrice: 150, maxQty: 1 },
-    { name: "Burrata", unitPrice: 200, maxQty: 1 },
-    { name: "Extra Mozzarella", unitPrice: 100, maxQty: 2 },
-    { name: "Extra Parmesan", unitPrice: 150, maxQty: 2 },
-    { name: "Truffle Oil", unitPrice: 200, maxQty: 1 },
-  ];
-
-  switch (categoryId) {
-    case "cat-pizza-reg":
-    case "cat-pizza-prem":
-    case "cat-combos":
-      return [...REGULAR_VEG_ADDONS, ...CHEESE_UPGRADES];
-    case "cat-starters":
-    case "cat-sandwiches":
-    case "cat-calzones":
-    case "cat-pasta":
-      return REGULAR_VEG_ADDONS;
     default:
       return [];
   }
@@ -159,44 +102,30 @@ export function ItemCustomizer({
   const [addOnQuantities, setAddOnQuantities] = useState<Map<string, number>>(new Map());
   const [notes, setNotes] = useState("");
 
-  // Half N Half and Combo States
-  const [enableHalfNHalf, setEnableHalfNHalf] = useState(false);
+  // Combo / Half N Half choices (for a pizza combo, the pizza)
   const [leftHalf, setLeftHalf] = useState("");
   const [rightHalf, setRightHalf] = useState("");
+  const [comboPizza, setComboPizza] = useState("");
   const [selectedBeverage, setSelectedBeverage] = useState("");
 
   const allMenuItems = useDataStore((s) => s.menuItems);
+  const categories = useDataStore((s) => s.categories);
 
-  // Available pizzas for Half N Half selection
-  const availablePizzaNames = useMemo(() => {
-    const list = allMenuItems
-      .filter(
-        (m) =>
-          m.isAvailable &&
-          (m.categoryId === "cat-pizza-reg" || m.categoryId === "cat-pizza-prem") &&
-          !m.name.toLowerCase().includes("half")
-      )
-      .map((m) => m.name);
-    return list.length > 0 ? list : PRESET_PIZZAS;
-  }, [allMenuItems]);
-
-  const isPizza = useMemo(() => {
-    if (!item) return false;
-    return (
-      item.categoryId === "cat-pizza-reg" ||
-      item.categoryId === "cat-pizza-prem" ||
-      item.name.toLowerCase().includes("pizza") ||
-      item.name.toLowerCase().includes("half")
-    );
-  }, [item]);
-
-  const isCombo = useMemo(() => {
-    if (!item) return false;
-    return (
-      item.categoryId === "cat-combos" ||
-      item.name.toLowerCase().includes("combo")
-    );
-  }, [item]);
+  // Specials are recognised by name (menu.md); their pizza and beverage
+  // choices come from the live menu's categories.
+  const combo = useMemo(() => (item ? detectCombo(item.name) : null), [item?.name]);
+  const isHalfNHalf = combo?.kind === "HALF_N_HALF";
+  const isPizzaCombo = combo?.kind === "PIZZA_COMBO";
+  const pizzasByTier = useMemo(() => pizzaChoicesByTier(allMenuItems, categories), [allMenuItems, categories]);
+  const leftChoices = combo?.firstTier ? pizzasByTier[combo.firstTier] : [];
+  const rightChoices = combo?.secondTier ? pizzasByTier[combo.secondTier] : [];
+  const beverageChoices = useMemo(() => comboBeverageChoices(allMenuItems, categories), [allMenuItems, categories]);
+  const comboSelection = useMemo(
+    () => ({ left: leftHalf, right: rightHalf, pizza: comboPizza, beverage: selectedBeverage }),
+    [leftHalf, rightHalf, comboPizza, selectedBeverage]
+  );
+  const comboValid =
+    !combo || isComboComplete(combo, comboSelection, { pizzas: pizzasByTier, beverages: beverageChoices });
 
   // Get definitions for this item
   const variants = useMemo(() => {
@@ -217,10 +146,27 @@ export function ItemCustomizer({
     return getVariantsForCategory(item.categoryId);
   }, [item]);
 
+  // Add-ons come with the item from the POS server (managed in the Cloud ERP),
+  // priced for the selected size.
+  // Groups tied to a size only show for that size; prices follow the size.
   const addOnOptions = useMemo(
-    () => (item ? getAddOnsForCategory(item.categoryId) : []),
-    [item?.categoryId]
+    () =>
+      addOnsForVariant(item?.addOns ?? [], selectedVariant).map((a) => ({
+        ...a,
+        unitPrice: addOnUnitPrice(a, selectedVariant),
+      })),
+    [item?.addOns, selectedVariant]
   );
+  const addOnGroups = useMemo(() => groupAddOns(addOnOptions), [addOnOptions]);
+
+  // Changing size keeps the guest's add-ons (size-specific groups list the
+  // same add-on under a different id and price).
+  const changeVariant = (name: string) => {
+    if (name === selectedVariant) return;
+    const next = addOnsForVariant(item?.addOns ?? [], name);
+    setAddOnQuantities((prev) => carryAddOnSelection(prev, addOnOptions, next));
+    setSelectedVariant(name);
+  };
 
   // Reset state when item changes
   useEffect(() => {
@@ -228,48 +174,35 @@ export function ItemCustomizer({
       if (initialValues) {
         setQuantity(initialValues.quantity);
         setSelectedVariant(initialValues.variantName);
-        setSelectedModifiers(new Set(initialValues.modifiers));
+        // Combo choices travel in the modifiers ("L: … | R: …", "Pizza: …", "Drink: …")
+        const { selection, rest } = parseComboModifiers(initialValues.modifiers);
+        setSelectedModifiers(new Set(rest));
+        setLeftHalf(selection.left);
+        setRightHalf(selection.right);
+        setComboPizza(selection.pizza);
+        setSelectedBeverage(selection.beverage);
+        // Cart lines keep add-ons by name; match them back to this item's add-ons
         const aqMap = new Map<string, number>();
+        const offered = addOnsForVariant(item.addOns ?? [], initialValues.variantName);
         for (const ao of initialValues.addOns) {
-          aqMap.set(ao.name, ao.quantity);
+          const match = offered.find((a) => a.name === ao.name);
+          if (match) aqMap.set(match.id, Math.min(ao.quantity, match.maxQty));
         }
         setAddOnQuantities(aqMap);
         setNotes(initialValues.notes);
-
-        // Check if existing modifiers contain Half N Half or Beverage
-        const hnhMod = initialValues.modifiers.find((m) => m.startsWith("L:") && m.includes("R:"));
-        if (hnhMod) {
-          setEnableHalfNHalf(true);
-          const parts = hnhMod.split("|").map((p) => p.trim());
-          if (parts[0]) setLeftHalf(parts[0].replace("L:", "").trim());
-          if (parts[1]) setRightHalf(parts[1].replace("R:", "").trim());
-        } else {
-          setEnableHalfNHalf(item.name.toLowerCase().includes("half"));
-          setLeftHalf(availablePizzaNames[0] || "Margherita");
-          setRightHalf(availablePizzaNames[1] || "Four Cheese");
-        }
-
-        const drinkMod = initialValues.modifiers.find((m) => m.startsWith("Drink:"));
-        if (drinkMod) {
-          setSelectedBeverage(drinkMod.replace("Drink:", "").trim());
-        } else {
-          setSelectedBeverage(isCombo ? BEVERAGE_OPTIONS[0]! : "");
-        }
       } else {
         setQuantity(1);
         setSelectedVariant(variants.length > 0 ? variants[0]!.name : "");
         setSelectedModifiers(new Set());
         setAddOnQuantities(new Map());
         setNotes("");
-
-        const isHnhByDefault = item.name.toLowerCase().includes("half");
-        setEnableHalfNHalf(isHnhByDefault);
-        setLeftHalf(availablePizzaNames[0] || "Margherita");
-        setRightHalf(availablePizzaNames[1] || "Four Cheese");
-        setSelectedBeverage(isCombo ? BEVERAGE_OPTIONS[0]! : "");
+        setLeftHalf("");
+        setRightHalf("");
+        setComboPizza("");
+        setSelectedBeverage("");
       }
     }
-  }, [item?.id, isVisible, availablePizzaNames, isCombo]);
+  }, [item?.id, isVisible]);
 
   // Calculate prices
   const basePrice = item ? Number(item.price) : 0;
@@ -285,9 +218,9 @@ export function ItemCustomizer({
 
   const addOnsTotal = useMemo(() => {
     let total = 0;
-    for (const [name, qty] of addOnQuantities) {
+    for (const [id, qty] of addOnQuantities) {
       if (qty > 0) {
-        const opt = addOnOptions.find((a) => a.name === name);
+        const opt = addOnOptions.find((a) => a.id === id);
         if (opt) total += opt.unitPrice * qty;
       }
     }
@@ -309,11 +242,11 @@ export function ItemCustomizer({
     });
   }, []);
 
-  const updateAddOnQty = useCallback((name: string, qty: number) => {
+  const updateAddOnQty = useCallback((id: string, qty: number) => {
     setAddOnQuantities((prev) => {
       const next = new Map(prev);
-      if (qty <= 0) next.delete(name);
-      else next.set(name, qty);
+      if (qty <= 0) next.delete(id);
+      else next.set(id, qty);
       return next;
     });
   }, []);
@@ -323,29 +256,27 @@ export function ItemCustomizer({
       onClose();
       return;
     }
+    if (!comboValid) {
+      Alert.alert(
+        "Complete the selection",
+        isHalfNHalf ? "Pick a pizza for both halves." : "Pick the combo's pizza and beverage."
+      );
+      return;
+    }
 
     // Build add-ons array
     const addOns: CartItemAddOn[] = [];
-    for (const [name, qty] of addOnQuantities) {
+    for (const [id, qty] of addOnQuantities) {
       if (qty > 0) {
-        const opt = addOnOptions.find((a) => a.name === name);
+        const opt = addOnOptions.find((a) => a.id === id);
         if (opt) {
-          addOns.push({ name, quantity: qty, unitPrice: opt.unitPrice });
+          addOns.push({ name: opt.name, quantity: Math.min(qty, opt.maxQty), unitPrice: opt.unitPrice });
         }
       }
     }
 
     // Compose final modifiers
-    const finalModifiers: string[] = [];
-    if (enableHalfNHalf && leftHalf && rightHalf) {
-      finalModifiers.push(`L: ${leftHalf} | R: ${rightHalf}`);
-    }
-    if (isCombo && selectedBeverage) {
-      finalModifiers.push(`Drink: ${selectedBeverage}`);
-    }
-    for (const mod of selectedModifiers) {
-      finalModifiers.push(mod);
-    }
+    const finalModifiers = [...(combo ? comboModifiers(combo, comboSelection) : []), ...selectedModifiers];
 
     onConfirm({
       menuItem: item,
@@ -361,7 +292,12 @@ export function ItemCustomizer({
   if (!item) return null;
 
   return (
-    <BottomSheet isVisible={isVisible} onClose={handleConfirm} height="88%">
+    <BottomSheet
+      isVisible={isVisible}
+      // Swiping away saves the item, except an unfinished combo, which is discarded
+      onClose={comboValid ? handleConfirm : onClose}
+      height="88%"
+    >
       <KeyboardAvoidingView
         style={{ flex: 1 }}
         behavior={Platform.OS === "ios" ? "padding" : "height"}
@@ -394,7 +330,7 @@ export function ItemCustomizer({
                     <Pressable
                       key={v.name}
                       style={[styles.variantChip, isSelected && styles.variantChipSelected]}
-                      onPress={() => setSelectedVariant(v.name)}
+                      onPress={() => changeVariant(v.name)}
                     >
                       <Text style={[styles.variantName, isSelected && styles.variantNameSelected]}>
                         {v.name === '8"' ? '8" Regular' : v.name === '12"' ? '12" Large' : v.name}
@@ -409,30 +345,19 @@ export function ItemCustomizer({
             </View>
           )}
 
-          {/* Half N Half Pizza Split */}
-          {isPizza && (
+          {/* Half N Half: one pizza per half, from the tiers this special allows */}
+          {isHalfNHalf && (
             <View style={styles.section}>
-              <View style={styles.sectionHeaderRow}>
-                <View>
-                  <Text style={styles.sectionTitle}>Half & Half Flavors</Text>
-                  <Text style={styles.sectionSubtitle}>Split pizza into 2 distinct halves</Text>
-                </View>
-                <Pressable
-                  style={[styles.toggleBtn, enableHalfNHalf && styles.toggleBtnActive]}
-                  onPress={() => setEnableHalfNHalf(!enableHalfNHalf)}
-                >
-                  <Text style={[styles.toggleBtnText, enableHalfNHalf && styles.toggleBtnTextActive]}>
-                    {enableHalfNHalf ? "Active" : "Enable"}
-                  </Text>
-                </Pressable>
-              </View>
-
-              {enableHalfNHalf && (
-                <View style={styles.halfSelectorContainer}>
-                  {/* Left Half */}
-                  <Text style={styles.halfLabel}>Left Half Pizza:</Text>
-                  <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipRow}>
-                    {availablePizzaNames.map((pName) => {
+              <Text style={styles.sectionTitle}>Half & Half Flavors</Text>
+              <Text style={styles.sectionSubtitle}>
+                {combo?.firstTier === combo?.secondTier
+                  ? `Pick 2 ${combo?.firstTier === "PREMIUM" ? "premium" : "regular"} pizzas`
+                  : "Pick 1 regular and 1 premium pizza"}
+              </Text>
+              <View style={styles.halfSelectorContainer}>
+                <Text style={styles.halfLabel}>Left Half Pizza:</Text>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipRow}>
+                  {leftChoices.map((pName) => {
                       const isSel = leftHalf === pName;
                       return (
                         <Pressable
@@ -446,12 +371,11 @@ export function ItemCustomizer({
                         </Pressable>
                       );
                     })}
-                  </ScrollView>
+                </ScrollView>
 
-                  {/* Right Half */}
-                  <Text style={[styles.halfLabel, { marginTop: spacing.md }]}>Right Half Pizza:</Text>
-                  <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipRow}>
-                    {availablePizzaNames.map((pName) => {
+                <Text style={[styles.halfLabel, { marginTop: spacing.md }]}>Right Half Pizza:</Text>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipRow}>
+                  {rightChoices.map((pName) => {
                       const isSel = rightHalf === pName;
                       return (
                         <Pressable
@@ -465,25 +389,55 @@ export function ItemCustomizer({
                         </Pressable>
                       );
                     })}
-                  </ScrollView>
+                </ScrollView>
 
-                  <View style={styles.halfSummaryBox}>
-                    <Text style={styles.halfSummaryText}>
-                      Selected: {leftHalf || "None"} + {rightHalf || "None"}
-                    </Text>
-                  </View>
+                <View style={styles.halfSummaryBox}>
+                  <Text style={styles.halfSummaryText}>
+                    Selected: {leftHalf || "None"} + {rightHalf || "None"}
+                  </Text>
                 </View>
+              </View>
+            </View>
+          )}
+
+          {/* Pizza Combo: the pizza (unless fixed) and the included beverage */}
+          {isPizzaCombo && (
+            <View style={styles.section}>
+              <Text style={styles.sectionTitle}>Combo Pizza</Text>
+              {combo?.firstTier ? (
+                <>
+                  <Text style={styles.sectionSubtitle}>
+                    {combo.firstTier === "PREMIUM" ? "Any premium pizza" : "Any regular pizza"} + Cheese Garlic Tasca
+                  </Text>
+                  <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipRow}>
+                    {leftChoices.map((pName) => {
+                      const isSel = comboPizza === pName;
+                      return (
+                        <Pressable
+                          key={`P-${pName}`}
+                          style={[styles.smallChip, isSel && styles.smallChipSelected]}
+                          onPress={() => setComboPizza(pName)}
+                        >
+                          <Text style={[styles.smallChipText, isSel && styles.smallChipTextSelected]}>
+                            {pName}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </ScrollView>
+                </>
+              ) : (
+                <Text style={styles.sectionSubtitle}>Pesto Pizza + Pesto Cheese Garlic Tasca (fixed)</Text>
               )}
             </View>
           )}
 
-          {/* Combo Beverage Selection */}
-          {isCombo && (
+          {isPizzaCombo && beverageChoices.length > 0 && (
             <View style={styles.section}>
               <Text style={styles.sectionTitle}>Combo Beverage</Text>
               <Text style={styles.sectionSubtitle}>Included beverage with this combo</Text>
               <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipRow}>
-                {BEVERAGE_OPTIONS.map((bev) => {
+                {beverageChoices.map((bev) => {
                   const isSel = selectedBeverage === bev;
                   return (
                     <Pressable
@@ -501,30 +455,48 @@ export function ItemCustomizer({
             </View>
           )}
 
-          {/* Add-ons */}
-          {addOnOptions.length > 0 && (
+          {/* Add-ons (grouped; prices follow the selected size) */}
+          {addOnGroups.length > 0 && (
             <View style={styles.section}>
-              <Text style={styles.sectionTitle}>Extras & Add-ons</Text>
-              <Text style={styles.sectionSubtitle}>Toppings, cheese bursts & oils</Text>
-              <View style={styles.addOnsList}>
-                {addOnOptions.map((ao) => {
-                  const qty = addOnQuantities.get(ao.name) ?? 0;
-                  return (
-                    <View key={ao.name} style={styles.addOnRow}>
-                      <View style={styles.addOnInfo}>
-                        <Text style={styles.addOnName}>{ao.name}</Text>
-                        <Text style={styles.addOnPrice}>+₹{ao.unitPrice}</Text>
-                      </View>
-                      <QuantityStepper
-                        quantity={qty}
-                        onChange={(q) => updateAddOnQty(ao.name, q)}
-                        min={0}
-                        max={ao.maxQty}
-                      />
-                    </View>
-                  );
-                })}
-              </View>
+              <Text style={styles.sectionTitle}>
+                Extras & Add-ons{addOnsTotal > 0 ? `  +₹${addOnsTotal.toFixed(0)}` : ""}
+              </Text>
+              <Text style={styles.sectionSubtitle}>As requested by the guest</Text>
+              {addOnGroups.map((group) => {
+                const picked = addOnGroupCount(group, addOnQuantities);
+                const room = group.maxSelections == null ? Infinity : group.maxSelections - picked;
+                return (
+                <View key={group.groupId} style={styles.addOnGroup}>
+                  <View style={styles.addOnGroupHeader}>
+                    <Text style={styles.addOnGroupTitle}>{group.groupName}</Text>
+                    {group.maxSelections != null && (
+                      <Text style={[styles.addOnGroupCount, room <= 0 && styles.addOnGroupCountFull]}>
+                        {picked}/{group.maxSelections}
+                      </Text>
+                    )}
+                  </View>
+                  <View style={styles.addOnsList}>
+                    {group.addOns.map((ao) => {
+                      const qty = addOnQuantities.get(ao.id) ?? 0;
+                      return (
+                        <View key={ao.id} style={styles.addOnRow}>
+                          <View style={styles.addOnInfo}>
+                            <Text style={styles.addOnName}>{ao.name}</Text>
+                            <Text style={styles.addOnPrice}>+₹{ao.unitPrice}</Text>
+                          </View>
+                          <QuantityStepper
+                            quantity={qty}
+                            onChange={(q) => updateAddOnQty(ao.id, q)}
+                            min={0}
+                            max={Math.min(ao.maxQty, qty + Math.max(0, room))}
+                          />
+                        </View>
+                      );
+                    })}
+                  </View>
+                </View>
+                );
+              })}
             </View>
           )}
 
@@ -699,26 +671,6 @@ const styles = StyleSheet.create({
   },
 
   // Half N Half
-  toggleBtn: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs,
-    borderRadius: radius.full,
-    borderWidth: 1,
-    borderColor: colors.borderLight,
-    backgroundColor: colors.bgInput,
-  },
-  toggleBtnActive: {
-    borderColor: colors.accent,
-    backgroundColor: colors.accentBg,
-  },
-  toggleBtnText: {
-    fontSize: fontSize.xs,
-    color: colors.textSecondary,
-    fontWeight: fontWeight.bold,
-  },
-  toggleBtnTextActive: {
-    color: colors.accent,
-  },
   halfSelectorContainer: {
     backgroundColor: colors.bgCard,
     borderWidth: 1,
@@ -796,6 +748,35 @@ const styles = StyleSheet.create({
   },
 
   // Add-ons
+  addOnGroup: {
+    marginTop: spacing.sm,
+  },
+  addOnGroupHeader: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  addOnGroupCount: {
+    fontSize: fontSize.xs,
+    fontWeight: fontWeight.bold,
+    color: colors.textSecondary,
+    backgroundColor: colors.bgInput,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 2,
+    borderRadius: radius.full,
+    overflow: "hidden",
+  },
+  addOnGroupCountFull: {
+    color: colors.accent,
+  },
+  addOnGroupTitle: {
+    fontSize: fontSize.xs,
+    color: colors.textTertiary,
+    fontWeight: fontWeight.bold,
+    textTransform: "uppercase",
+    letterSpacing: 0.5,
+    marginBottom: spacing.xs,
+  },
   addOnsList: {
     backgroundColor: colors.bgCard,
     borderRadius: radius.md,
