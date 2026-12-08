@@ -72,7 +72,8 @@ export function pizzaTierOfCategory(categoryName: string): PizzaTier | null {
   return null;
 }
 
-function isBeverageCategory(categoryName: string): boolean {
+/** True for drink categories ("Refreshments", "Beverages", "Drinks", "Mocktails"). */
+export function isBeverageCategory(categoryName: string): boolean {
   return /\b(refreshments?|beverages?|drinks?|mocktails?)\b/.test(norm(categoryName));
 }
 

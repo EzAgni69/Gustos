@@ -4,7 +4,7 @@ import { useMenuStore, type POSMenuItem } from "../../store/useMenuStore";
 import { useCartStore } from "../../store/useCartStore";
 import { useUIStore } from "../../store/useUIStore";
 import { useAuthStore } from "../../store/useAuthStore";
-import { detectCombo } from "@gusto/core-logic";
+import { detectCombo, isBeverageCategory } from "@gusto/core-logic";
 
 const LONG_PRESS_MS = 550;
 const MANAGER_ROLES = ["MANAGER", "OWNER", "ADMIN", "SUPER_ADMIN"];
@@ -63,10 +63,13 @@ export const MenuItemCard: React.FC<MenuItemCardProps> = React.memo(({ item }) =
     }
   };
 
-  // Items with sizes (8"/12") or add-ons open the customizer
+  // Food opens the customizer (size, add-ons, kitchen notes like "Less spicy");
+  // drinks without sizes or add-ons are added in one tap.
+  const categoryName = useMenuStore((st) => st.categories.find((c) => c.id === item.categoryId)?.name ?? "");
   const hasVariants = item.variants != null;
   const hasAddOns = (item.addOns?.length ?? 0) > 0;
-  const needsCustomizer = hasVariants || hasAddOns || detectCombo(item.name) !== null;
+  const needsCustomizer =
+    hasVariants || hasAddOns || detectCombo(item.name) !== null || !isBeverageCategory(categoryName);
 
   const handleItemClick = () => {
     if (longPressed.current) {

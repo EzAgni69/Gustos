@@ -54,11 +54,9 @@ import {
   Edit,
   Trash2,
   FolderEdit,
-  Sparkles,
   Search,
   X,
   Layers,
-  Check,
   RefreshCw,
   CirclePlus,
 } from "lucide-react";
@@ -108,9 +106,6 @@ export default function MenuPage() {
   const [isAddOnModalOpen, setIsAddOnModalOpen] = useState(false);
 
   // Load Standard Menu Modal State
-  const [isLoadStandardModalOpen, setIsLoadStandardModalOpen] = useState(false);
-  const [replaceExisting, setReplaceExisting] = useState(true);
-  const [isLoadingStandard, setIsLoadingStandard] = useState(false);
 
   const form = useForm<CreateMenuItem & { isActive?: boolean }>({
     resolver: zodResolver(createMenuItemSchema) as any,
@@ -276,49 +271,6 @@ export default function MenuPage() {
     );
   });
 
-  // ─── Load Standard Menu from menu.md ───
-  const handleLoadStandardMenu = async () => {
-    if (!currentOutletId) return;
-    setIsLoadingStandard(true);
-
-    try {
-      const res = await apiFetch<{ categoriesCount: number; itemsInserted: number; totalItems: number }>(
-        "/menu/load-standard",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            outletId: currentOutletId,
-            replace: replaceExisting,
-          }),
-        }
-      );
-
-      if (res.success && res.data) {
-        toast({
-          title: "Menu Loaded Successfully",
-          description: `Loaded ${res.data.totalItems} items across ${res.data.categoriesCount} categories from menu.md.`,
-          variant: "success",
-        });
-        setIsLoadStandardModalOpen(false);
-        // Refresh data
-        await handleOutletChange(currentOutletId);
-      } else {
-        toast({
-          title: "Failed to load menu",
-          description: res.message || "Could not load standard menu",
-          variant: "error",
-        });
-      }
-    } catch {
-      toast({
-        title: "Error",
-        description: "An unexpected error occurred while loading menu.",
-        variant: "error",
-      });
-    } finally {
-      setIsLoadingStandard(false);
-    }
-  };
 
   // ─── Inline Availability Toggle with Optimistic Update (Task 3.3) ───
   const handleToggleAvailability = async (itemId: string, newStatus: boolean) => {
@@ -566,19 +518,6 @@ export default function MenuPage() {
         </div>
 
         <div className="flex flex-wrap gap-2">
-          {/* Load Standard Menu from menu.md button */}
-          <Button
-            variant="outline"
-            className="bg-white border-amber-200 text-amber-900 hover:bg-amber-50"
-            onClick={() => {
-              setReplaceExisting(menuItems.length === 0);
-              setIsLoadStandardModalOpen(true);
-            }}
-          >
-            <Sparkles className="w-4 h-4 mr-2 text-amber-600" />
-            Load Menu from menu.md
-          </Button>
-
           {/* Manage Categories Modal */}
           <Dialog open={isCategoryModalOpen} onOpenChange={setIsCategoryModalOpen}>
             <Button
@@ -682,7 +621,7 @@ export default function MenuPage() {
                       {categories.length === 0 && (
                         <TableRow>
                           <TableCell colSpan={3} className="text-center text-gray-500 py-6">
-                            No categories yet. Click "Load Menu from menu.md" or add a new category above.
+                            No categories yet. Add a new category above.
                           </TableCell>
                         </TableRow>
                       )}
@@ -845,14 +784,7 @@ export default function MenuPage() {
               <EmptyState
                 icon={UtensilsCrossed}
                 title={`No menu items in ${currentOutletName}`}
-                description="This outlet does not have any dishes configured yet. You can load all 105 dishes and 12 categories from menu.md instantly, or add custom dishes."
-                action={{
-                  label: "Load Gusto's Standard Menu (menu.md)",
-                  onClick: () => {
-                    setReplaceExisting(true);
-                    setIsLoadStandardModalOpen(true);
-                  },
-                }}
+                description="This outlet does not have any dishes configured yet. Use “Add Item” to create its dishes."
               />
             </div>
           ) : filteredItems.length === 0 ? (
@@ -1026,78 +958,6 @@ export default function MenuPage() {
         groups={addOnGroups}
         onGroupsChange={setAddOnGroups}
       />
-
-      {/* ─── Load Gusto Standard Menu Modal ─── */}
-      <Dialog open={isLoadStandardModalOpen} onOpenChange={setIsLoadStandardModalOpen}>
-        <DialogContent className="sm:max-w-[500px]">
-          <DialogHeader>
-            <div className="flex items-center gap-2 mb-1">
-              <div className="p-2 bg-amber-100 rounded-lg">
-                <Sparkles className="w-5 h-5 text-amber-600" />
-              </div>
-              <DialogTitle className="text-lg">Load Menu from menu.md</DialogTitle>
-            </div>
-            <DialogDescription>
-              Populate the authentic Gusto's restaurant menu directly into{" "}
-              <span className="font-semibold text-gray-900">{currentOutletName}</span>.
-            </DialogDescription>
-          </DialogHeader>
-
-          <div className="space-y-4 py-3 text-sm">
-            <div className="bg-amber-50/70 border border-amber-200 rounded-lg p-3.5 space-y-2 text-amber-900">
-              <p className="font-medium flex items-center gap-1.5">
-                <Check className="w-4 h-4 text-emerald-600 shrink-0" />
-                Includes all official sections:
-              </p>
-              <ul className="text-xs space-y-1 list-disc list-inside text-amber-800 ml-1">
-                <li>Starters (Tasca & Spiccio D'aglio with 8" & 12" variants)</li>
-                <li>Salads & Bruschetta (Authentic sourdough recipes)</li>
-                <li>Sandwiches & Calzones (Panuozzo, Panzerotti, Tricolor)</li>
-                <li>Regular Pizzas (30 handcrafted varieties)</li>
-                <li>Premium Pizzas (15 artisanal varieties)</li>
-                <li>Pastas (Dough bowl pasta dishes) & Desserts</li>
-                <li>Refreshments, Half N Half Specials & Combos</li>
-                <li>Add-ons: vegetables, cheese upgrades & flat-rate extras with 8"/12" prices</li>
-              </ul>
-            </div>
-
-            <div className="flex items-start space-x-3 pt-2">
-              <Switch
-                id="replaceExisting"
-                checked={replaceExisting}
-                onCheckedChange={setReplaceExisting}
-              />
-              <div className="space-y-0.5">
-                <Label htmlFor="replaceExisting" className="font-medium cursor-pointer text-gray-900">
-                  Clean & Replace existing items
-                </Label>
-                <p className="text-xs text-gray-500">
-                  If enabled, existing dishes and categories for this outlet will be cleanly refreshed with the standard menu.
-                </p>
-              </div>
-            </div>
-          </div>
-
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => setIsLoadStandardModalOpen(false)}
-              disabled={isLoadingStandard}
-            >
-              Cancel
-            </Button>
-            <Button
-              onClick={handleLoadStandardMenu}
-              disabled={isLoadingStandard}
-              className="bg-amber-600 hover:bg-amber-700 text-white"
-            >
-              {isLoadingStandard && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
-              {isLoadingStandard ? "Loading Menu..." : "Load Menu into Outlet"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
 
       {/* ─── Add / Edit Item Modal ─── */}
       <Dialog open={isItemModalOpen} onOpenChange={setIsItemModalOpen}>

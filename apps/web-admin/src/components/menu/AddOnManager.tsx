@@ -316,7 +316,7 @@ export function AddOnManager({
             <div className="space-y-3 py-2">
               {groups.length === 0 && (
                 <div className="text-sm text-gray-500 border border-dashed rounded-lg p-6 text-center">
-                  No add-ons yet. Create a group below, or use “Load Menu from menu.md” to import the standard add-ons.
+                  No add-ons yet. Create a group below.
                 </div>
               )}
               {groups.map((g) => (
