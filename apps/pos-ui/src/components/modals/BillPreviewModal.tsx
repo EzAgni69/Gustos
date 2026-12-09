@@ -17,14 +17,12 @@ export const BillPreviewModal: React.FC = () => {
     getTotals,
   } = useCartStore();
 
-  const [isFlipped, setIsFlipped] = useState(false);
   const [isPrinting, setIsPrinting] = useState(false);
   const modalRef = useRef<HTMLDivElement>(null);
 
   // Focus modal on open for keyboard navigation
   useEffect(() => {
     if (activeModal === "BILL_PREVIEW") {
-      setIsFlipped(false);
       modalRef.current?.focus();
     }
   }, [activeModal]);
@@ -70,10 +68,6 @@ export const BillPreviewModal: React.FC = () => {
     hour12: false,
   });
 
-  const handleFlip = () => {
-    setIsFlipped((prev) => !prev);
-  };
-
   const handlePrint = async () => {
     setIsPrinting(true);
     const targetOrderId = billPreviewData?.orderId || cartActiveOrderId;
@@ -99,9 +93,6 @@ export const BillPreviewModal: React.FC = () => {
     if (e.key === "Escape") {
       e.preventDefault();
       closeModal();
-    } else if (e.key === " " || e.key.toLowerCase() === "f") {
-      e.preventDefault();
-      handleFlip();
     } else if (e.key.toLowerCase() === "p" && !e.ctrlKey && !e.metaKey) {
       e.preventDefault();
       handlePrint();
@@ -126,29 +117,14 @@ export const BillPreviewModal: React.FC = () => {
           <div>
             <h3 className="text-sm font-black tracking-wide uppercase flex items-center gap-1.5">
               <span>80mm Thermal Bill Paper</span>
-              <span className="text-[10px] font-mono font-bold bg-primary/20 text-primary-hover px-1.5 py-0.5 rounded border border-primary/40">
-                {isFlipped ? "BACKSIDE ROLL" : "FRONT BILL"}
-              </span>
             </h3>
             <p className="text-[11px] text-gray-400 font-mono">
-              Press <kbd className="bg-gray-800 px-1 rounded text-gray-300">Space</kbd> or <kbd className="bg-gray-800 px-1 rounded text-gray-300">F</kbd> to Flip • <kbd className="bg-gray-800 px-1 rounded text-gray-300">Esc</kbd> to Close
+              Press <kbd className="bg-gray-800 px-1 rounded text-gray-300">P</kbd> to Print • <kbd className="bg-gray-800 px-1 rounded text-gray-300">Esc</kbd> to Close
             </p>
           </div>
         </div>
 
         <div className="flex items-center gap-2">
-          {/* Flip Button */}
-          <button
-            onClick={handleFlip}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-surface-hover hover:bg-gray-700 border border-border-hover text-xs font-bold text-text-main hover:text-white transition-all active:scale-95 shadow-lg"
-            title="Flip paper to see backside [Space / F]"
-          >
-            <span className="text-base transition-transform duration-300" style={{ transform: isFlipped ? "rotate(180deg)" : "none" }}>
-              🔄
-            </span>
-            <span>{isFlipped ? "View Front (Bill)" : "Flip to Backside"}</span>
-          </button>
-
           {/* Close button */}
           <button
             onClick={closeModal}
@@ -160,28 +136,11 @@ export const BillPreviewModal: React.FC = () => {
         </div>
       </div>
 
-      {/* ═══ 3D Card Container ═══ */}
-      <div
-        className="w-full max-w-[380px] my-auto cursor-pointer"
-        style={{ perspective: "1400px" }}
-        onClick={handleFlip}
-        title="Click paper to flip"
-      >
-        <div
-          className="relative w-full transition-transform duration-700 ease-out"
-          style={{
-            transformStyle: "preserve-3d",
-            transform: isFlipped ? "rotateY(180deg)" : "rotateY(0deg)",
-          }}
-        >
-          {/* ══════════════════════════════════════════════════════
-              FRONT SIDE: Authentic 80mm Thermal Receipt Bill
-             ══════════════════════════════════════════════════════ */}
+      {/* ═══ Bill Paper ═══ */}
+      <div className="w-full max-w-[380px] my-auto">
           <div
             className="w-full bg-[#fcfbf7] text-neutral-900 rounded-sm shadow-2xl overflow-hidden relative font-mono text-[12px] leading-relaxed border border-stone-200"
             style={{
-              backfaceVisibility: "hidden",
-              WebkitBackfaceVisibility: "hidden",
               filter: "drop-shadow(0 20px 25px rgba(0, 0, 0, 0.45))",
             }}
           >
@@ -355,86 +314,11 @@ export const BillPreviewModal: React.FC = () => {
                 backgroundSize: "14px 7px",
               }}
             />
-
-            {/* Flip hint banner */}
-            <div className="bg-neutral-200/90 text-neutral-700 text-center py-1 text-[10px] font-bold tracking-wide flex items-center justify-center gap-1">
-              <span>🔄 Click paper to see backside roll pattern</span>
-            </div>
           </div>
-
-          {/* ══════════════════════════════════════════════════════
-              BACKSIDE: Continuous Repeating Gusto's Red Logo Pattern
-              (Exactly matching the user's reference photo)
-             ══════════════════════════════════════════════════════ */}
-          <div
-            className="absolute inset-0 w-full bg-[#FCFBF7] rounded-sm shadow-2xl overflow-hidden border border-stone-200 flex flex-col justify-between"
-            style={{
-              backfaceVisibility: "hidden",
-              WebkitBackfaceVisibility: "hidden",
-              transform: "rotateY(180deg)",
-              filter: "drop-shadow(0 20px 25px rgba(0, 0, 0, 0.45))",
-            }}
-          >
-            {/* Top Serrated Jagged Tear Edge */}
-            <div className="w-full h-3 bg-repeat-x overflow-hidden opacity-90 shrink-0"
-              style={{
-                backgroundImage: `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='8' viewBox='0 0 16 8'%3E%3Cpolygon points='0,0 8,8 16,0' fill='%23111827'/%3E%3C/svg%3E")`,
-                backgroundSize: "14px 7px",
-              }}
-            />
-
-            {/* Continuous Logo Pattern Container */}
-            <div
-              className="flex-1 w-full relative min-h-[480px]"
-              style={{
-                backgroundImage: "url('/logo-red-monochrome.png')",
-                backgroundRepeat: "repeat-y",
-                backgroundPosition: "center top",
-                backgroundSize: "260px auto",
-                opacity: 0.96,
-              }}
-            >
-              {/* Subtle authentic paper grain texture overlay */}
-              <div
-                className="absolute inset-0 pointer-events-none mix-blend-multiply opacity-20"
-                style={{
-                  backgroundImage: `radial-gradient(#d32f2f 0.5px, transparent 0.5px)`,
-                  backgroundSize: "8px 8px",
-                }}
-              />
-
-              {/* Floating watermark badge indicating backside */}
-              <div className="absolute top-2 right-2 bg-red-900/10 border border-red-900/20 text-red-800 text-[9px] font-bold px-1.5 py-0.5 rounded font-mono">
-                ROLL BACKSIDE
-              </div>
-            </div>
-
-            {/* Bottom Serrated Jagged Tear Edge */}
-            <div className="w-full h-3 bg-repeat-x overflow-hidden opacity-90 rotate-180 shrink-0"
-              style={{
-                backgroundImage: `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='8' viewBox='0 0 16 8'%3E%3Cpolygon points='0,0 8,8 16,0' fill='%23111827'/%3E%3C/svg%3E")`,
-                backgroundSize: "14px 7px",
-              }}
-            />
-
-            {/* Flip hint banner */}
-            <div className="bg-red-50 text-red-800 text-center py-1 text-[10px] font-bold tracking-wide flex items-center justify-center gap-1 border-t border-red-100 shrink-0">
-              <span>🔄 Click paper to flip back to bill receipt</span>
-            </div>
-          </div>
-        </div>
       </div>
 
       {/* ═══ Floating Bottom Action Buttons ═══ */}
       <div className="w-full max-w-lg flex items-center justify-center gap-2.5 mt-4 z-10 px-2">
-        <button
-          onClick={handleFlip}
-          className="flex-1 py-2 px-3 rounded-xl bg-surface-hover hover:bg-gray-700 text-text-main hover:text-white border border-border-hover text-xs font-bold flex items-center justify-center gap-1.5 shadow-lg active:scale-95 transition-all"
-        >
-          <span>🔄</span>
-          <span>{isFlipped ? "Front Bill" : "Backside"}</span>
-        </button>
-
         <button
           onClick={handlePrint}
           disabled={isPrinting}

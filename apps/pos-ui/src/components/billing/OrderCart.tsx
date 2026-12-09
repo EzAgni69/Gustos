@@ -338,7 +338,7 @@ export const OrderCart: React.FC = () => {
                 openModal("BILL_PREVIEW");
               }}
               className="text-[10px] bg-primary/10 hover:bg-primary/20 text-primary-hover border border-primary/30 px-2 py-0.5 rounded font-mono font-bold flex items-center gap-1 transition-all active:scale-95"
-              title="Preview 80mm thermal bill paper with 3D backside roll [F11]"
+              title="Preview 80mm thermal bill paper [F11]"
             >
               <span>🧾 Bill Paper</span>
               <span className="text-[9px] opacity-75">[F11]</span>
