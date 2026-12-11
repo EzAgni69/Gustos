@@ -12,8 +12,4 @@ config.resolver.nodeModulesPaths = [
   path.resolve(monorepoRoot, 'node_modules'),
 ];
 
-// React Native 0.79 introduced new package exports resolution that can cause
-// Hermes ReferenceErrors and TDZ issues with internal Web Performance APIs.
-config.resolver.unstable_enablePackageExports = false;
-
 module.exports = config;

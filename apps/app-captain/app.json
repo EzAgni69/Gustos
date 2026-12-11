@@ -52,7 +52,9 @@
           "backgroundColor": "#09090b"
         }
       ],
-      "expo-audio"
+      "expo-audio",
+      "expo-status-bar",
+      "expo-asset"
     ],
     "extra": {
       "router": {},

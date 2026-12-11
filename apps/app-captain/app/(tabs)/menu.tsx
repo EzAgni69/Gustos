@@ -211,7 +211,7 @@ export default function MenuScreen() {
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
         ListEmptyComponent={
-          menuLoading ? null : (
+          menuLoading ? undefined : (
             <View style={styles.emptyState}>
               <Text style={styles.emptyTitle}>{hasRefinement ? "No matching items" : "No items in this category"}</Text>
               {hasRefinement && (

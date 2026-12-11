@@ -70,7 +70,7 @@ export default function TabsLayout() {
         options={{
           title: "Home",
           tabBarIcon: ({ color, focused }) => (
-            <Ionicons name={focused ? "home" : "home-outline"} size={22} color={color} />
+            <Ionicons name={focused ? "home" : "home-outline"} size={22} color={color as string} />
           ),
         }}
       />
@@ -79,7 +79,7 @@ export default function TabsLayout() {
         options={{
           title: "Tables",
           tabBarIcon: ({ color, focused }) => (
-            <Ionicons name={focused ? "grid" : "grid-outline"} size={22} color={color} />
+            <Ionicons name={focused ? "grid" : "grid-outline"} size={22} color={color as string} />
           ),
         }}
       />
@@ -88,7 +88,7 @@ export default function TabsLayout() {
         options={{
           title: tableName ? (existingOrderId ? `Add to ${tableName}` : `Menu - ${tableName}`) : "Menu",
           tabBarIcon: ({ color, focused }) => (
-            <Ionicons name={focused ? "restaurant" : "restaurant-outline"} size={22} color={color} />
+            <Ionicons name={focused ? "restaurant" : "restaurant-outline"} size={22} color={color as string} />
           ),
           tabBarBadge: cartItemCount > 0 ? cartItemCount : undefined,
           tabBarBadgeStyle: { backgroundColor: colors.accent },
@@ -99,7 +99,7 @@ export default function TabsLayout() {
         options={{
           title: "My Orders",
           tabBarIcon: ({ color, focused }) => (
-            <Ionicons name={focused ? "receipt" : "receipt-outline"} size={22} color={color} />
+            <Ionicons name={focused ? "receipt" : "receipt-outline"} size={22} color={color as string} />
           ),
         }}
       />
@@ -108,7 +108,7 @@ export default function TabsLayout() {
         options={{
           title: "KOTs",
           tabBarIcon: ({ color, focused }) => (
-            <Ionicons name={focused ? "print" : "print-outline"} size={22} color={color} />
+            <Ionicons name={focused ? "print" : "print-outline"} size={22} color={color as string} />
           ),
         }}
       />
@@ -117,7 +117,7 @@ export default function TabsLayout() {
         options={{
           title: "Bookings",
           tabBarIcon: ({ color, focused }) => (
-            <Ionicons name={focused ? "calendar" : "calendar-outline"} size={22} color={color} />
+            <Ionicons name={focused ? "calendar" : "calendar-outline"} size={22} color={color as string} />
           ),
         }}
       />

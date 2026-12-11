@@ -139,7 +139,7 @@ export const BottomToolbar: React.FC = () => {
     {
       key: "F11",
       alt: "Alt+B",
-      label: "Bill Paper (Flip)",
+      label: "Bill Paper",
       icon: "🧾",
       color: "bg-surface-hover hover:bg-surface-hover border-border-hover text-text-main",
       action: async () => {
