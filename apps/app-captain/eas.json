@@ -8,7 +8,7 @@
       "android": {
         "buildType": "apk"
       },
-      "node": "20.18.3",
+      "node": "22.24.0",
       "pnpm": "10.29.3"
     },
     "development": {
@@ -16,7 +16,7 @@
       "distribution": "internal"
     },
     "production": {
-      "node": "20.18.3",
+      "node": "22.24.0",
       "pnpm": "10.29.3"
     }
   },
