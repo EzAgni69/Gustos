@@ -701,7 +701,8 @@ export function roundCurrency(amount: number): number {
 
 /**
  * Generate a sequential order number for a given outlet.
- * Format: OUT-YYYYMMDD-XXXX (e.g., OUT-20260714-0042)
+ * Format: OUT-DDMMYYYY-XXXX (e.g., OUT-14072026-0042). The sequence number
+ * is per day: the caller restarts it at 1 each new day.
  */
 export function generateOrderNumber(
   outletPrefix: string,
@@ -709,9 +710,9 @@ export function generateOrderNumber(
 ): string {
   const date = new Date();
   const dateStr =
-    date.getFullYear().toString() +
+    date.getDate().toString().padStart(2, "0") +
     (date.getMonth() + 1).toString().padStart(2, "0") +
-    date.getDate().toString().padStart(2, "0");
+    date.getFullYear().toString();
   const seq = sequenceNumber.toString().padStart(4, "0");
   return `${outletPrefix}-${dateStr}-${seq}`;
 }

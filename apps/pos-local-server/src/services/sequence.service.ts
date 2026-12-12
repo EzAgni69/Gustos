@@ -65,8 +65,9 @@ function getNextSequence(prefix: string): number {
 }
 
 /**
- * Get the next order number for today.
- * Format: OUT-YYYYMMDD-XXXX
+ * Get the next order number for today. The counter starts again at 1 on
+ * each new day (sequences are keyed by date).
+ * Format: <branch prefix>-DDMMYYYY-XXXX
  */
 export function getNextOrderNumber(outletPrefix?: string): string {
   const seq = getNextSequence("order");
@@ -83,12 +84,17 @@ export function getNextKOTNumber(): string {
 }
 
 /**
- * Get the next invoice number for today.
- * Format: INV-<branch prefix>-YYYYMMDD-XXXX (INV-YYYYMMDD-XXXX before the first sync)
+ * Get the next invoice number for today. The counter starts again at 1 on
+ * each new day.
+ * Format: INV-<branch prefix>-DDMMYYYY-XXXX (INV-DDMMYYYY-XXXX before the first sync)
  */
 export function getNextInvoiceNumber(): string {
   const seq = getNextSequence("invoice");
-  const dateKey = getTodayKey();
+  const d = new Date();
+  const dateKey =
+    d.getDate().toString().padStart(2, "0") +
+    (d.getMonth() + 1).toString().padStart(2, "0") +
+    d.getFullYear().toString();
   const prefix = getBranchBillPrefix();
   const num = seq.toString().padStart(4, "0");
   return prefix ? `INV-${prefix}-${dateKey}-${num}` : `INV-${dateKey}-${num}`;
