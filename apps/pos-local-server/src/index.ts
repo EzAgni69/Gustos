@@ -30,6 +30,7 @@ import { printRoutes } from "./routes/print.routes.js";
 import { shiftRoutes } from "./routes/shift.routes.js";
 import { syncRoutes } from "./routes/sync.routes.js";
 import { deletionRequestRoutes } from "./routes/deletion-request.routes.js";
+import systemUpdateRoutes, { setRestartForUpdate, INSTALL_UPDATE_EXIT_CODE } from "./routes/system-update.routes.js";
 import { startCloudSyncPoller, stopCloudSyncPoller } from "./services/cloud-sync.service.js";
 import { startPrintRetryLoop, stopPrintRetryLoop } from "./services/print.service.js";
 import { initRealtimeUplink, stopRealtimeUplink } from "./services/realtime-uplink.service.js";
@@ -101,6 +102,7 @@ const PUBLIC_API_ROUTES: Array<{ method: string; pattern: RegExp }> = [
   { method: "POST", pattern: /^\/api\/auth\/(login|pin-login)\/?$/ },
   { method: "GET", pattern: /^\/api\/auth\/users\/?$/ },
   { method: "GET", pattern: /^\/api\/system\/network\/?$/ },
+  { method: "GET", pattern: /^\/api\/system\/version\/?$/ },
   { method: "GET", pattern: /^\/api\/kots\/?$/ },
   { method: "PATCH", pattern: /^\/api\/kots\/[^/]+\/status\/?$/ },
   { method: "POST", pattern: /^\/api\/kots\/[^/]+\/stations\/[^/]+\/(ready|recall)\/?$/ },
@@ -148,6 +150,7 @@ app.use("/api/print", printRoutes);
 app.use("/api/shifts", shiftRoutes);
 app.use("/api/sync", syncRoutes);
 app.use("/api/deletion-requests", deletionRequestRoutes);
+app.use("/api/system", systemUpdateRoutes);
 
 // ─── Static Frontends: KDS TV & POS UI ───
 const possibleKdsPaths = [
@@ -381,6 +384,9 @@ function shutdown(signal: string, exitCode = 0): void {
   setTimeout(finish, 5_000).unref();
   io.close(() => finish());
 }
+
+// "Install now" in the POS: close cleanly, then the launcher installs the update and restarts us
+setRestartForUpdate(() => shutdown("INSTALL_UPDATE", INSTALL_UPDATE_EXIT_CODE));
 
 process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));

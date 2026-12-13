@@ -24,10 +24,12 @@
  */
 
 import { createHash, timingSafeEqual } from "node:crypto";
+import type { FastifyReply, FastifyRequest } from "fastify";
 import { eq } from "drizzle-orm";
 import * as schema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
 import { isProduction } from "./env.js";
+import { error } from "./response.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const isUuid = (v: unknown): v is string => typeof v === "string" && UUID_RE.test(v);
@@ -172,6 +174,40 @@ export async function resolveOutletContext(outletId: string | undefined | null):
   outletCache.set(id, { ctx, expires: Date.now() + OUTLET_CACHE_MS });
   if (outletCache.size > 2_000) {
     for (const [k, v] of outletCache) if (v.expires < Date.now()) outletCache.delete(k);
+  }
+  return ctx;
+}
+
+export function header(request: FastifyRequest, name: string): string | undefined {
+  const value = request.headers[name];
+  return Array.isArray(value) ? value[0] : value;
+}
+
+/**
+ * Authenticate a POS request and resolve the outlet it speaks for.
+ * Replies and returns null when the request must not proceed.
+ */
+export async function authenticatePos(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  claimedOutletId: string | undefined
+): Promise<PosOutletContext | null> {
+  const check = await checkPosApiKey(header(request, "x-pos-api-key"), claimedOutletId);
+  if (!check.ok) {
+    reply.status(check.status).send(error(check.message));
+    return null;
+  }
+
+  const outletId = check.boundOutletId ?? claimedOutletId;
+  if (!isUuid(outletId)) {
+    reply.status(400).send(error("A valid outlet id is required (x-outlet-id header or outletId parameter)"));
+    return null;
+  }
+
+  const ctx = await resolveOutletContext(outletId);
+  if (!ctx) {
+    reply.status(404).send(error("Outlet not found"));
+    return null;
   }
   return ctx;
 }

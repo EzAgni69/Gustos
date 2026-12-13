@@ -5,6 +5,7 @@ import { useUIStore } from "../../store/useUIStore";
 import { detectCombo } from "@gusto/core-logic";
 import { useShiftStore } from "../../store/useShiftStore";
 import { usePrinterStore } from "../../store/usePrinterStore";
+import { UpdatePill } from "./UpdatePill";
 
 export const TopNav: React.FC = () => {
   const { orderMode, setOrderMode, switchOrderMode, tableId, tableNumber, paxCount, addItem, heldBills, activeOrderId, items, holdCurrentBill, syncOrderToBackend } = useCartStore();
@@ -165,6 +166,8 @@ export const TopNav: React.FC = () => {
 
       {/* Right: Status Pills & Notification Banner */}
       <div className="flex items-center gap-3 shrink-0">
+        <UpdatePill />
+
         {/* Held Bills Counter Pill (F3) */}
         <button
           onClick={() => openModal("HOLD_BILLS")}

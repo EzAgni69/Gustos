@@ -20,7 +20,7 @@ import { db } from "../db/index.js";
 import { loadAddOnGroups } from "../services/addon.service.js";
 import * as schema from "@gusto/db-schema/cloud";
 import { HEAD_OFFICE_POS_ROLES, countBranches } from "../utils/branch-staff.js";
-import { checkPosApiKey, resolveOutletContext, isUuid, type PosOutletContext } from "../utils/pos-auth.js";
+import { authenticatePos, header, isUuid } from "../utils/pos-auth.js";
 
 const MAX_EVENTS_PER_PUSH = 200;
 const KNOWN_EVENT_TYPE = /^[A-Z][A-Z0-9_]{2,63}$/;
@@ -40,40 +40,6 @@ function isMissingTable(err: unknown): boolean {
     cur = cur.cause;
   }
   return false;
-}
-
-function header(request: FastifyRequest, name: string): string | undefined {
-  const value = request.headers[name];
-  return Array.isArray(value) ? value[0] : value;
-}
-
-/**
- * Authenticate a POS request and resolve the outlet it speaks for.
- * Replies and returns null when the request must not proceed.
- */
-async function authenticatePos(
-  request: FastifyRequest,
-  reply: FastifyReply,
-  claimedOutletId: string | undefined
-): Promise<PosOutletContext | null> {
-  const check = await checkPosApiKey(header(request, "x-pos-api-key"), claimedOutletId);
-  if (!check.ok) {
-    reply.status(check.status).send(error(check.message));
-    return null;
-  }
-
-  const outletId = check.boundOutletId ?? claimedOutletId;
-  if (!isUuid(outletId)) {
-    reply.status(400).send(error("A valid outlet id is required (x-outlet-id header or outletId parameter)"));
-    return null;
-  }
-
-  const ctx = await resolveOutletContext(outletId);
-  if (!ctx) {
-    reply.status(404).send(error("Outlet not found"));
-    return null;
-  }
-  return ctx;
 }
 
 export async function syncRoutes(fastify: FastifyInstance) {

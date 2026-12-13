@@ -1,0 +1,85 @@
+name: Captain app update
+
+# Publishes the Captain app's JavaScript as an over-the-air update (EAS Update)
+# to phones running the production build. Phones download it in the background
+# and show "A new version of the app is ready — Restart".
+#
+# Only builds with the same native runtime receive it: if a change needs a new
+# native build (new Expo SDK, new native module), the update is published for
+# that new runtime and older APKs keep running their current version until the
+# new APK is installed.
+#
+# Needs the repository secret EXPO_TOKEN (expo.dev → Account settings → Access tokens).
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "apps/app-captain/**"
+      - "packages/api-contracts/**"
+      - "packages/core-logic/**"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Channel to publish to"
+        default: "production"
+        type: choice
+        options: ["production", "preview"]
+      message:
+        description: "What changed (shown in the Expo dashboard)"
+        required: false
+
+concurrency:
+  group: captain-update
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check for the Expo token
+        id: token
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          if [ -z "$EXPO_TOKEN" ]; then
+            echo "::warning::EXPO_TOKEN is not set: the Captain update was not published."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.token.outputs.ok == 'true'
+
+      - uses: pnpm/action-setup@v4
+        if: steps.token.outputs.ok == 'true'
+
+      - uses: actions/setup-node@v4
+        if: steps.token.outputs.ok == 'true'
+        with:
+          node-version: 22
+          cache: "pnpm"
+
+      - name: Install dependencies
+        if: steps.token.outputs.ok == 'true'
+        run: pnpm install --frozen-lockfile
+
+      - name: Build shared packages
+        if: steps.token.outputs.ok == 'true'
+        run: pnpm turbo run build --filter=@gusto/api-contracts --filter=@gusto/core-logic --filter=@gusto/printer
+
+      - name: Typecheck the Captain app
+        if: steps.token.outputs.ok == 'true'
+        working-directory: apps/app-captain
+        run: pnpm exec tsc --noEmit
+
+      - name: Publish the update
+        if: steps.token.outputs.ok == 'true'
+        working-directory: apps/app-captain
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          CHANNEL: ${{ inputs.channel || 'production' }}
+          MESSAGE: ${{ inputs.message || github.event.head_commit.message || 'Captain update' }}
+        run: npx eas-cli@latest update --channel "$CHANNEL" --message "$(printf '%s' "$MESSAGE" | head -n 1)" --non-interactive

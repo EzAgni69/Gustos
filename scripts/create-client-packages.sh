@@ -89,10 +89,12 @@ pnpm turbo run build --filter=@gusto/pos-ui...
 pnpm turbo run build --filter=@gusto/kds-tv...
 pnpm turbo run build --filter=@gusto/pos-local-server...
 
-# 3. Copy built frontends to POS server static directory
-echo "📂 Step 2: Copying frontends into POS Desktop package..."
-cp -R "$ROOT_DIR/apps/pos-ui/dist/"* "$DIST_DIR/gusto-pos-desktop/public/pos/"
-cp -R "$ROOT_DIR/apps/kds-tv/dist/"* "$DIST_DIR/gusto-pos-desktop/public/kds/"
+# 3. Program files: exactly what an automatic update installs (server,
+#    launcher, POS + KDS screens, migrations, logo, VERSION)
+echo "📂 Step 2: Assembling POS program files..."
+SKIP_BUILD=1 OUT_DIR="$DIST_DIR/pos-update" "$ROOT_DIR/scripts/build-pos-update.sh"
+cp -R "$DIST_DIR/pos-update/program/." "$DIST_DIR/gusto-pos-desktop/"
+POS_VERSION="$(cat "$DIST_DIR/gusto-pos-desktop/VERSION")"
 
 # Also copy KDS standalone web distribution
 cp -R "$ROOT_DIR/apps/kds-tv/dist/"* "$DIST_DIR/gusto-kds/web/"
@@ -155,30 +157,6 @@ fi
 # 5. Create Standalone POS Package runner
 echo "📄 Step 4: Writing launcher scripts & packaging all dependencies for POS Desktop..."
 
-# Copy backend dist
-mkdir -p "$DIST_DIR/gusto-pos-desktop/server"
-cp -R "$ROOT_DIR/apps/pos-local-server/dist" "$DIST_DIR/gusto-pos-desktop/server/"
-
-# Copy all core packages into packages/ and server/ so every diagnostic check passes
-mkdir -p "$DIST_DIR/gusto-pos-desktop/packages"
-cp -R "$ROOT_DIR/packages/core-logic" "$DIST_DIR/gusto-pos-desktop/packages/"
-cp -R "$ROOT_DIR/packages/printer" "$DIST_DIR/gusto-pos-desktop/packages/"
-cp -R "$ROOT_DIR/packages/db-schema" "$DIST_DIR/gusto-pos-desktop/packages/"
-cp -R "$ROOT_DIR/packages/api-contracts" "$DIST_DIR/gusto-pos-desktop/packages/"
-
-# Also copy into server/ for direct relative imports
-cp -R "$ROOT_DIR/packages/core-logic" "$DIST_DIR/gusto-pos-desktop/server/"
-cp -R "$ROOT_DIR/packages/printer" "$DIST_DIR/gusto-pos-desktop/server/"
-cp -R "$ROOT_DIR/packages/db-schema" "$DIST_DIR/gusto-pos-desktop/server/"
-cp -R "$ROOT_DIR/packages/api-contracts" "$DIST_DIR/gusto-pos-desktop/server/"
-
-# Populate node_modules/@gusto so local resolution always succeeds
-mkdir -p "$DIST_DIR/gusto-pos-desktop/node_modules/@gusto"
-cp -R "$ROOT_DIR/packages/core-logic" "$DIST_DIR/gusto-pos-desktop/node_modules/@gusto/"
-cp -R "$ROOT_DIR/packages/printer" "$DIST_DIR/gusto-pos-desktop/node_modules/@gusto/"
-cp -R "$ROOT_DIR/packages/db-schema" "$DIST_DIR/gusto-pos-desktop/node_modules/@gusto/"
-cp -R "$ROOT_DIR/packages/api-contracts" "$DIST_DIR/gusto-pos-desktop/node_modules/@gusto/"
-
 # Also copy local pre-compiled better-sqlite3 and its native bindings dependencies for immediate execution
 if [ -d "$ROOT_DIR/node_modules/.pnpm/better-sqlite3@11.10.0/node_modules/better-sqlite3" ]; then
   cp -RL "$ROOT_DIR/node_modules/.pnpm/better-sqlite3@11.10.0/node_modules/better-sqlite3" "$DIST_DIR/gusto-pos-desktop/node_modules/" 2>/dev/null || true
@@ -186,46 +164,6 @@ if [ -d "$ROOT_DIR/node_modules/.pnpm/better-sqlite3@11.10.0/node_modules/better
   cp -RL "$ROOT_DIR/node_modules/.pnpm/file-uri-to-path@1.0.0/node_modules/file-uri-to-path" "$DIST_DIR/gusto-pos-desktop/node_modules/" 2>/dev/null || true
   touch "$DIST_DIR/gusto-pos-desktop/node_modules/.unix_installed" 2>/dev/null || true
 fi
-
-# Clean private workspace devDependencies from copied packages so npm install never 404s
-find "$DIST_DIR/gusto-pos-desktop" -name "package.json" | while read -r pkg_json; do
-  node -e '
-    const fs = require("fs");
-    const file = process.argv[1];
-    try {
-      const json = JSON.parse(fs.readFileSync(file, "utf8"));
-      if (json.devDependencies) {
-        delete json.devDependencies["@gusto/eslint-config"];
-        delete json.devDependencies["@gusto/tsconfig"];
-      }
-      fs.writeFileSync(file, JSON.stringify(json, null, 2));
-    } catch (_err) {
-      // ignore
-    }
-  ' "$pkg_json"
-done
-
-# Create clean Root package.json
-cat << 'EOF' > "$DIST_DIR/gusto-pos-desktop/package.json"
-{
-  "name": "gusto-pos-desktop",
-  "version": "1.0.0",
-  "private": true,
-  "type": "module",
-  "description": "Gusto POS Desktop & Local Server (Self-Contained Client Release)",
-  "main": "server/dist/index.js",
-  "scripts": {
-    "start": "node server/dist/index.js",
-    "install-deps": "npm install --no-audit --no-fund"
-  },
-  "dependencies": {
-    "better-sqlite3": "^11.10.0"
-  }
-}
-EOF
-
-# Copy root package.json to server/ as well
-cp "$DIST_DIR/gusto-pos-desktop/package.json" "$DIST_DIR/gusto-pos-desktop/server/package.json"
 
 # Self-healing launcher scripts
 cat << 'EOF' > "$DIST_DIR/gusto-pos-desktop/start-pos.sh"
@@ -237,7 +175,7 @@ echo "=========================================="
 
 # Check if node is installed
 if ! command -v node &> /dev/null; then
-  echo "❌ [ERROR] Node.js is not found. Please install Node.js (v20+ LTS) from https://nodejs.org/"
+  echo "❌ [ERROR] Node.js is not found. Please install Node.js (v22 LTS) from https://nodejs.org/"
   exit 1
 fi
 
@@ -263,7 +201,8 @@ export API_GATEWAY_URL="${API_GATEWAY_URL:-https://api-service-production-a0cd.u
 export CLOUD_API_URL="${CLOUD_API_URL:-https://api-service-production-a0cd.up.railway.app}"
 # OUTLET_ID and POS_API_KEY come from .env (this branch's own values)
 export CLOUD_SYNC_ENABLED="true"
-node server/dist/index.js
+# The launcher installs updates, then starts and watches the POS server
+node server/dist/launcher.mjs
 EOF
 chmod +x "$DIST_DIR/gusto-pos-desktop/start-pos.sh"
 
@@ -279,7 +218,7 @@ REM Check if node is installed
 where node >nul 2>nul
 if %errorlevel% neq 0 (
   echo [ERROR] Node.js was not detected!
-  echo Please download and install Node.js (v20 LTS or higher) from:
+  echo Please download and install Node.js (v22 LTS) from:
   echo https://nodejs.org/
   echo.
   pause
@@ -310,7 +249,8 @@ if "%API_GATEWAY_URL%"=="" set API_GATEWAY_URL=https://api-service-production-a0
 if "%CLOUD_API_URL%"=="" set CLOUD_API_URL=https://api-service-production-a0cd.up.railway.app
 REM OUTLET_ID and POS_API_KEY come from .env (this branch's own values)
 set CLOUD_SYNC_ENABLED=true
-node server/dist/index.js
+REM The launcher installs updates, then starts and watches the POS server
+node server/dist/launcher.mjs
 if errorlevel 1 (
   echo.
   echo [ERROR] POS Server stopped with an error.
@@ -331,6 +271,8 @@ OUTLET_ID=${3}
 CLOUD_SYNC_ENABLED=true
 # This branch's own POS key (ERP → Outlets → POS key)
 POS_API_KEY=${4}
+# New POS versions install themselves when the POS starts. false = never update.
+POS_AUTO_UPDATE=true
 ENVFILE
 }
 
@@ -479,9 +421,7 @@ EOF
 # Standalone metro.config.js
 cat << 'EOF' > "$DIST_DIR/gusto-captain/metro.config.js"
 const { getDefaultConfig } = require('expo/metro-config');
-const config = getDefaultConfig(__dirname);
-config.resolver.unstable_enablePackageExports = false;
-module.exports = config;
+module.exports = getDefaultConfig(__dirname);
 EOF
 
 # Clean standalone package.json
@@ -667,7 +607,7 @@ fi
 
 echo ""
 echo "=========================================="
-echo "✅ All Client Packages Created Successfully!"
+echo "✅ All Client Packages Created Successfully! (POS version $POS_VERSION)"
 echo "=========================================="
 echo "Outputs:"
 for z in "${POS_ZIPS[@]}"; do echo "1. POS (one per branch): $DIST_DIR/$z"; done

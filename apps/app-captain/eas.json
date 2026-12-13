@@ -9,15 +9,21 @@
         "buildType": "apk"
       },
       "node": "22.24.0",
-      "pnpm": "10.29.3"
+      "pnpm": "10.29.3",
+      "channel": "preview"
     },
     "development": {
       "developmentClient": true,
-      "distribution": "internal"
+      "distribution": "internal",
+      "channel": "development"
     },
     "production": {
       "node": "22.24.0",
-      "pnpm": "10.29.3"
+      "pnpm": "10.29.3",
+      "channel": "production",
+      "android": {
+        "buildType": "apk"
+      }
     }
   },
   "submit": {

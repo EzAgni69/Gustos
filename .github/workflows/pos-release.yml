@@ -1,0 +1,80 @@
+name: POS release
+
+# Publishes a POS version that every restaurant installs automatically.
+#
+#   git tag pos-v1.2.0 && git push origin pos-v1.2.0
+#
+# Builds the program files, then creates the GitHub release "pos-v1.2.0" with
+#   gusto-pos-update-1.2.0.tar.gz and its .sha256
+# Each POS sees it within 30 minutes (cloud: GET /api/v1/pos/update), downloads
+# it in the background and installs it the next time it starts, or when a
+# manager taps "Install now". Pause or roll back with the Railway variables
+# POS_UPDATE_PAUSED=true / POS_UPDATE_VERSION=<version> on the API service.
+
+on:
+  push:
+    tags: ["pos-v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the version from the tag
+        id: version
+        run: |
+          VERSION="${GITHUB_REF_NAME#pos-v}"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag must look like pos-v1.2.3 (got $GITHUB_REF_NAME)"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Test the POS
+        run: pnpm --filter @gusto/pos-local-server test
+
+      - name: Build the update
+        env:
+          POS_VERSION: ${{ steps.version.outputs.version }}
+        run: ./scripts/build-pos-update.sh
+
+      - name: Check the server starts from the program files
+        working-directory: dist-packages/pos-update/program
+        run: |
+          npm install --no-audit --no-fund --omit=dev
+          mkdir -p data
+          POS_LOCAL_PORT=18080 CLOUD_SYNC_ENABLED=false POS_LOCAL_DB_PATH=./data/check.sqlite node server/dist/index.js &
+          PID=$!
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18080/health > /dev/null; then break; fi
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:18080/api/system/version
+          curl -sf http://127.0.0.1:18080/ | grep -q "<div id=\"root\">"
+          kill $PID
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "dist-packages/pos-update/gusto-pos-update-$VERSION.tar.gz" \
+            "dist-packages/pos-update/gusto-pos-update-$VERSION.tar.gz.sha256" \
+            --title "POS $VERSION" \
+            --generate-notes
