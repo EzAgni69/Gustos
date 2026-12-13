@@ -274,11 +274,17 @@ export default function StaffPage() {
                     className="flex h-10 w-full items-center justify-between rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
                     {...form.register("outletId")}
                   >
-                    <option value="">No specific outlet (Global)</option>
+                    <option value="">Head office: every branch</option>
                     {outlets.map(o => (
                       <option key={o.id} value={o.id}>{o.name}</option>
                     ))}
                   </select>
+                  {outlets.length > 1 && (
+                    <p className="text-xs text-gray-500">
+                      Cashiers, captains and chefs must belong to a branch and can only sign in at that branch&apos;s POS.
+                      Only owners and managers can be head office.
+                    </p>
+                  )}
                 </div>
                 
                 {editingUser && (

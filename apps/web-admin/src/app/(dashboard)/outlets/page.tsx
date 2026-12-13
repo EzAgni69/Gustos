@@ -76,6 +76,8 @@ export default function OutletsPage() {
   const [editingOutlet, setEditingOutlet] = useState<Outlet | null>(null);
   // When adding outlet from a franchise card, pre-fill the franchiseId
   const [prefilledFranchiseId, setPrefilledFranchiseId] = useState<string>("");
+  // New branch: copy this branch's menu and add-ons ("" = start with an empty menu)
+  const [copyMenuFrom, setCopyMenuFrom] = useState<string>("");
 
   // ─── Franchise Edit/Delete State (dialogs implemented in task 2.2 / 2.3) ───
   const [editingFranchise, setEditingFranchise] = useState<Franchise | null>(null);
@@ -223,6 +225,7 @@ export default function OutletsPage() {
     setEditingOutlet(null);
     const fid = franchiseId ?? franchises[0]?.id ?? "";
     setPrefilledFranchiseId(franchiseId ?? "");
+    setCopyMenuFrom(outlets[0]?.id ?? "");
     outletForm.reset({
       franchiseId: fid,
       name: "",
@@ -281,7 +284,7 @@ export default function OutletsPage() {
         });
       }
     } else {
-      const res = await apiFetch<Outlet>("/outlets", {
+      const res = await apiFetch<Outlet & { menuCopied?: { categories: number; items: number; addOnGroups: number } | null }>("/outlets", {
         method: "POST",
         body: JSON.stringify({
           franchiseId: data.franchiseId,
@@ -290,12 +293,21 @@ export default function OutletsPage() {
           phone: data.phone || undefined,
           gstNumber: data.gstNumber || undefined,
           billPrefix: data.billPrefix || undefined,
+          copyMenuFromOutletId: copyMenuFrom || undefined,
         }),
       });
 
       if (res.success && res.data) {
-        setOutlets((prev) => [...prev, res.data!]);
+        const { menuCopied, ...created } = res.data;
+        setOutlets((prev) => [...prev, created]);
         setIsOutletModalOpen(false);
+        if (menuCopied) {
+          toast({
+            title: `${created.name} created with the menu`,
+            description: `Copied ${menuCopied.categories} categories, ${menuCopied.items} items and ${menuCopied.addOnGroups} add-on groups. Prices and availability can now be changed for this branch alone.`,
+            variant: "success",
+          });
+        }
       } else {
         toast({
           title: "Creation failed",
@@ -757,6 +769,28 @@ export default function OutletsPage() {
                       {String(outletForm.formState.errors.billPrefix.message)}
                     </p>
                   )}
+                </div>
+              )}
+
+              {!editingOutlet && outlets.length > 0 && (
+                <div className="space-y-2">
+                  <Label htmlFor="copyMenuFrom">Start with the menu of</Label>
+                  <select
+                    id="copyMenuFrom"
+                    className="flex h-10 w-full items-center justify-between rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2"
+                    value={copyMenuFrom}
+                    onChange={(e) => setCopyMenuFrom(e.target.value)}
+                  >
+                    {outlets.map((o) => (
+                      <option key={o.id} value={o.id}>
+                        {o.name}
+                      </option>
+                    ))}
+                    <option value="">Empty menu</option>
+                  </select>
+                  <p className="text-xs text-gray-500">
+                    Copies categories, items, sizes and add-ons. The new branch gets its own copy, so later changes at one branch don&apos;t affect the other.
+                  </p>
                 </div>
               )}
 

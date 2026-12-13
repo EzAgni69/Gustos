@@ -10,7 +10,7 @@
  */
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { eq, and, gte, or, isNull, asc, sql } from "drizzle-orm";
+import { eq, and, gte, or, isNull, inArray, asc, sql } from "drizzle-orm";
 import type { OutletSyncStatus } from "@gusto/api-contracts";
 import { getOrganizationId, requireMinRole } from "../middleware/auth.js";
 import { inBranch } from "../utils/branch-scope.js";
@@ -19,6 +19,7 @@ import { posSyncQueue } from "../config/queue.js";
 import { db } from "../db/index.js";
 import { loadAddOnGroups } from "../services/addon.service.js";
 import * as schema from "@gusto/db-schema/cloud";
+import { HEAD_OFFICE_POS_ROLES, countBranches } from "../utils/branch-staff.js";
 import { checkPosApiKey, resolveOutletContext, isUuid, type PosOutletContext } from "../utils/pos-auth.js";
 
 const MAX_EVENTS_PER_PUSH = 200;
@@ -371,7 +372,11 @@ export async function syncRoutes(fastify: FastifyInstance) {
       .from(schema.diningTables)
       .where(eq(schema.diningTables.outletId, outletId));
 
-    // 4. Users/Staff (assigned to this outlet, or org-wide staff without specific outlet)
+    // 4. Users/Staff: those assigned to this branch, plus head-office staff
+    //    (no branch). Once there is more than one branch, floor staff without
+    //    a branch are left out, so a waiter/cashier/chef can only sign in at
+    //    the branch they were assigned to.
+    const unassignedRoles = (await countBranches(outlet.organizationId)) > 1 ? [...HEAD_OFFICE_POS_ROLES] : null;
     const users = await db
       .select({
         id: schema.users.id,
@@ -386,7 +391,9 @@ export async function syncRoutes(fastify: FastifyInstance) {
           eq(schema.users.organizationId, outlet.organizationId),
           or(
             eq(schema.users.outletId, outletId),
-            isNull(schema.users.outletId)
+            unassignedRoles
+              ? and(isNull(schema.users.outletId), inArray(schema.users.role, unassignedRoles))
+              : isNull(schema.users.outletId)
           )
         )
       );

@@ -24,6 +24,7 @@ import { invalidateUserCache } from "../plugins/auth.js";
 import { success, paginated, error } from "../utils/response.js";
 import { publishSyncUpdate } from "../utils/sync-publisher.js";
 import { branchScope, inBranch, OTHER_BRANCH_MESSAGE } from "../utils/branch-scope.js";
+import { lacksRequiredBranch, BRANCH_REQUIRED_MESSAGE } from "../utils/branch-staff.js";
 
 /** Strip sensitive fields from user objects before sending to client */
 function sanitizeUser(user: typeof cloudSchema.users.$inferSelect) {
@@ -134,6 +135,10 @@ export async function userRoutes(fastify: FastifyInstance) {
         if (!outlet) {
           return reply.status(400).send(error("Outlet not found in your organization"));
         }
+      }
+
+      if (await lacksRequiredBranch(orgId, body.role, body.outletId)) {
+        return reply.status(400).send(error(BRANCH_REQUIRED_MESSAGE));
       }
 
       // Prevent managers from creating users with higher roles
@@ -262,6 +267,16 @@ export async function userRoutes(fastify: FastifyInstance) {
         });
         if (clash && clash.id !== id) {
           return reply.status(409).send(error("Email already registered"));
+        }
+      }
+
+      // Only checked when the branch or role changes, so staff created before
+      // the second branch existed can still be edited (e.g. deactivated)
+      if (body.outletId !== undefined || (body.role !== undefined && body.role !== target.role)) {
+        const nextRole = body.role ?? target.role;
+        const nextOutletId = body.outletId !== undefined ? body.outletId : target.outletId;
+        if (await lacksRequiredBranch(orgId, nextRole, nextOutletId)) {
+          return reply.status(400).send(error(BRANCH_REQUIRED_MESSAGE));
         }
       }
 

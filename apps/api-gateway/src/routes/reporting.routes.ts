@@ -153,6 +153,30 @@ export async function reportingRoutes(fastify: FastifyInstance) {
             ) / 100
           : 0;
 
+      // Branch-by-branch totals, so the owner can compare branches side by side
+      const outletRows = await db
+        .select({ id: schema.outlets.id, name: schema.outlets.name })
+        .from(schema.outlets)
+        .where(
+          query.outletId && query.outletId !== "all"
+            ? and(eq(schema.outlets.organizationId, orgId), eq(schema.outlets.id, query.outletId))
+            : eq(schema.outlets.organizationId, orgId)
+        );
+      const byOutlet = outletRows
+        .map((o) => {
+          const branchOrders = orders.filter((ord) => ord.outletId === o.id);
+          const revenue = branchOrders.reduce((s, ord) => s + Number(ord.totalAmount), 0);
+          return {
+            outletId: o.id,
+            outletName: o.name,
+            orderCount: branchOrders.length,
+            totalRevenue: Math.round(revenue * 100) / 100,
+            avgOrderValue: branchOrders.length > 0 ? Math.round((revenue / branchOrders.length) * 100) / 100 : 0,
+            itemsSold: branchOrders.reduce((s, ord) => s + ord.items.reduce((is, i) => is + i.quantity, 0), 0),
+          };
+        })
+        .sort((a, b) => b.totalRevenue - a.totalRevenue);
+
       return reply.send(
         success({
           startDate: query.startDate,
@@ -160,6 +184,7 @@ export async function reportingRoutes(fastify: FastifyInstance) {
           groupBy: query.groupBy,
           summary,
           breakdown: report,
+          byOutlet,
         })
       );
     }

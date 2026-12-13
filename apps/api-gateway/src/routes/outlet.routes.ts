@@ -27,6 +27,7 @@ import { success, paginated, error } from "../utils/response.js";
 import { publishSyncUpdate } from "../utils/sync-publisher.js";
 import { inBranch, requireAllBranches } from "../utils/branch-scope.js";
 import { forgetOutletPosKey } from "../utils/pos-auth.js";
+import { copyMenu, type MenuCopySummary } from "../services/menu-copy.service.js";
 
 type OutletRow = typeof cloudSchema.outlets.$inferSelect;
 
@@ -106,27 +107,49 @@ export async function outletRoutes(fastify: FastifyInstance) {
         return reply.status(400).send(error("Franchise not found in your organization"));
       }
 
+      if (body.copyMenuFromOutletId) {
+        const source = await db.query.outlets.findFirst({
+          where: and(
+            eq(cloudSchema.outlets.id, body.copyMenuFromOutletId),
+            eq(cloudSchema.outlets.organizationId, orgId)
+          ),
+        });
+        if (!source) {
+          return reply.status(400).send(error("The branch to copy the menu from is not in your organization"));
+        }
+      }
+
+      const billPrefix = body.billPrefix ?? (await nextBillPrefix(orgId));
       let outlet: OutletRow;
+      let menuCopied: MenuCopySummary | null = null;
       try {
-        const results = await db
-          .insert(cloudSchema.outlets)
-          .values({
-            franchiseId: body.franchiseId,
-            organizationId: orgId,
-            name: body.name,
-            address: body.address,
-            phone: body.phone,
-            gstNumber: body.gstNumber,
-            billPrefix: body.billPrefix ?? (await nextBillPrefix(orgId)),
-          })
-          .returning();
-        outlet = results[0]!;
+        // The branch and its copied menu are created together or not at all
+        outlet = await db.transaction(async (tx) => {
+          const [created] = await tx
+            .insert(cloudSchema.outlets)
+            .values({
+              franchiseId: body.franchiseId,
+              organizationId: orgId,
+              name: body.name,
+              address: body.address,
+              phone: body.phone,
+              gstNumber: body.gstNumber,
+              billPrefix,
+            })
+            .returning();
+          if (body.copyMenuFromOutletId) {
+            menuCopied = await copyMenu(tx, body.copyMenuFromOutletId, created!.id);
+          }
+          return created!;
+        });
       } catch (err) {
         if (isUniqueViolation(err)) return reply.status(409).send(error("Another branch already uses this bill prefix"));
         throw err;
       }
 
-      return reply.status(201).send(success(formatOutlet(outlet), "Outlet created"));
+      return reply
+        .status(201)
+        .send(success({ ...formatOutlet(outlet), menuCopied }, "Outlet created"));
     }
   );
 

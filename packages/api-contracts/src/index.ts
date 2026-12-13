@@ -386,6 +386,8 @@ export const createOutletSchema = z.object({
   greetingMessage: z.string().max(255).optional(),
   logoImagePath: z.string().optional(),
   billPrefix: optionalBillPrefixSchema,
+  /** Start the new branch with a copy of this branch's menu and add-ons */
+  copyMenuFromOutletId: z.string().uuid("Invalid outlet ID").optional(),
 });
 
 export const createUserSchema = z.object({

@@ -77,6 +77,7 @@ function localDateString(d: Date = new Date()): string {
 type SalesReport = {
   summary: { totalOrders: number; totalRevenue: number; totalTax: number; totalDiscount: number; avgOrderValue: number; totalItemsSold: number };
   breakdown: { period: string; orderCount: number; totalRevenue: number; totalTax: number; totalDiscount: number; avgOrderValue: number; itemsSold: number }[];
+  byOutlet?: { outletId: string; outletName: string; orderCount: number; totalRevenue: number; avgOrderValue: number; itemsSold: number }[];
 };
 
 type ProfitReport = {
@@ -397,6 +398,49 @@ export default function ReportsPage() {
           </CardContent>
         </Card>
       </div>
+
+      {/* Branch Comparison (owner / head office, all branches) */}
+      {selectedOutletId === "all" && (salesReport?.byOutlet?.length ?? 0) > 1 && (
+        <Card className="shadow-xs border-gray-100">
+          <CardHeader className="bg-gray-50/50 border-b border-gray-100">
+            <CardTitle className="text-base">Branch Comparison</CardTitle>
+            <CardDescription>Completed orders per branch in this period · pick a branch above to see its own reports</CardDescription>
+          </CardHeader>
+          <CardContent className="p-0">
+            <Table>
+              <TableHeader>
+                <TableRow className="bg-gray-50 hover:bg-gray-50">
+                  <TableHead>Branch</TableHead>
+                  <TableHead className="text-right">Orders</TableHead>
+                  <TableHead className="text-right">Revenue</TableHead>
+                  <TableHead className="text-right">Avg Order</TableHead>
+                  <TableHead className="text-right">Items Sold</TableHead>
+                  <TableHead className="text-right">Share</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {salesReport!.byOutlet!.map((b) => (
+                  <TableRow
+                    key={b.outletId}
+                    className="cursor-pointer"
+                    onClick={() => setSelectedOutletId(b.outletId)}
+                    title={`Show reports for ${b.outletName}`}
+                  >
+                    <TableCell className="font-medium text-gray-900">{b.outletName}</TableCell>
+                    <TableCell className="text-right font-mono">{b.orderCount}</TableCell>
+                    <TableCell className="text-right font-mono">₹{b.totalRevenue.toLocaleString("en-IN", { maximumFractionDigits: 0 })}</TableCell>
+                    <TableCell className="text-right font-mono">₹{b.avgOrderValue.toLocaleString("en-IN", { maximumFractionDigits: 0 })}</TableCell>
+                    <TableCell className="text-right font-mono">{b.itemsSold}</TableCell>
+                    <TableCell className="text-right font-mono text-gray-500">
+                      {totalRevenue > 0 ? `${Math.round((b.totalRevenue / totalRevenue) * 100)}%` : "—"}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </CardContent>
+        </Card>
+      )}
 
       {/* Revenue Trend + Top Items */}
       <div className="grid gap-4 lg:grid-cols-7">
