@@ -58,6 +58,9 @@ const connection = {
   username: redisUrl.username ? decodeURIComponent(redisUrl.username) : undefined,
   password: redisUrl.password ? decodeURIComponent(redisUrl.password) : undefined,
   tls: redisUrl.protocol === "rediss:" ? { rejectUnauthorized: false } : undefined,
+  // redis://host:6379/5 → database 5. The gateway queues jobs in the database the
+  // URL names, so the worker must listen there too or jobs are never processed.
+  db: Number(redisUrl.pathname.slice(1)) || 0,
   maxRetriesPerRequest: null,
 };
 

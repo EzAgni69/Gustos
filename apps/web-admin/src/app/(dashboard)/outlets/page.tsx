@@ -284,7 +284,7 @@ export default function OutletsPage() {
         });
       }
     } else {
-      const res = await apiFetch<Outlet & { menuCopied?: { categories: number; items: number; addOnGroups: number } | null }>("/outlets", {
+      const res = await apiFetch<Outlet & { menuCopied?: { categories: number; items: number; addOnGroups: number } | null; staffAssignedToFirstBranch?: number }>("/outlets", {
         method: "POST",
         body: JSON.stringify({
           franchiseId: data.franchiseId,
@@ -298,9 +298,15 @@ export default function OutletsPage() {
       });
 
       if (res.success && res.data) {
-        const { menuCopied, ...created } = res.data;
+        const { menuCopied, staffAssignedToFirstBranch, ...created } = res.data;
         setOutlets((prev) => [...prev, created]);
         setIsOutletModalOpen(false);
+        if (staffAssignedToFirstBranch && outlets[0]) {
+          toast({
+            title: `${staffAssignedToFirstBranch} staff assigned to ${outlets[0].name}`,
+            description: `With two branches, cashiers, captains and chefs belong to one branch. Staff who had none were assigned to ${outlets[0].name}; move any who work at ${created.name} from the Staff page.`,
+          });
+        }
         if (menuCopied) {
           toast({
             title: `${created.name} created with the menu`,

@@ -14,7 +14,7 @@
 
 import type { FastifyInstance } from "fastify";
 import { createHash, randomBytes } from "node:crypto";
-import { eq, and, count, like } from "drizzle-orm";
+import { eq, and, count, like, isNull, notInArray } from "drizzle-orm";
 import {
   createOutletSchema,
   updateOutletSchema,
@@ -28,6 +28,8 @@ import { publishSyncUpdate } from "../utils/sync-publisher.js";
 import { inBranch, requireAllBranches } from "../utils/branch-scope.js";
 import { forgetOutletPosKey } from "../utils/pos-auth.js";
 import { copyMenu, type MenuCopySummary } from "../services/menu-copy.service.js";
+import { HEAD_OFFICE_POS_ROLES } from "../utils/branch-staff.js";
+import { invalidateUserCache } from "../plugins/auth.js";
 
 type OutletRow = typeof cloudSchema.outlets.$inferSelect;
 
@@ -122,6 +124,8 @@ export async function outletRoutes(fastify: FastifyInstance) {
       const billPrefix = body.billPrefix ?? (await nextBillPrefix(orgId));
       let outlet: OutletRow;
       let menuCopied: MenuCopySummary | null = null;
+      let staffAssigned: string[] = [];
+      let firstBranchId: string | null = null;
       try {
         // The branch and its copied menu are created together or not at all
         outlet = await db.transaction(async (tx) => {
@@ -140,8 +144,33 @@ export async function outletRoutes(fastify: FastifyInstance) {
           if (body.copyMenuFromOutletId) {
             menuCopied = await copyMenu(tx, body.copyMenuFromOutletId, created!.id);
           }
+          // Going from one branch to two: floor staff with no branch have only
+          // ever worked at the first one. Assign them to it, or the POS sync
+          // (which now sends a branch only its own floor staff) would lock them out.
+          const branches = await tx
+            .select({ id: cloudSchema.outlets.id })
+            .from(cloudSchema.outlets)
+            .where(eq(cloudSchema.outlets.organizationId, orgId));
+          if (branches.length === 2) {
+            const first = branches.find((b) => b.id !== created!.id)!;
+            const moved = await tx
+              .update(cloudSchema.users)
+              .set({ outletId: first.id, updatedAt: new Date() })
+              .where(
+                and(
+                  eq(cloudSchema.users.organizationId, orgId),
+                  isNull(cloudSchema.users.outletId),
+                  notInArray(cloudSchema.users.role, [...HEAD_OFFICE_POS_ROLES])
+                )
+              )
+              .returning({ id: cloudSchema.users.id });
+            staffAssigned = moved.map((u) => u.id);
+            firstBranchId = first.id;
+          }
           return created!;
         });
+        for (const id of staffAssigned) invalidateUserCache(id);
+        if (firstBranchId && staffAssigned.length > 0) await publishSyncUpdate(orgId, firstBranchId, "USER_UPDATED");
       } catch (err) {
         if (isUniqueViolation(err)) return reply.status(409).send(error("Another branch already uses this bill prefix"));
         throw err;
@@ -149,7 +178,7 @@ export async function outletRoutes(fastify: FastifyInstance) {
 
       return reply
         .status(201)
-        .send(success({ ...formatOutlet(outlet), menuCopied }, "Outlet created"));
+        .send(success({ ...formatOutlet(outlet), menuCopied, staffAssignedToFirstBranch: staffAssigned.length }, "Outlet created"));
     }
   );
 
