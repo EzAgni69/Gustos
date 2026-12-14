@@ -159,6 +159,7 @@ echo "📄 Step 4: Writing launcher scripts & packaging all dependencies for POS
 
 # Also copy local pre-compiled better-sqlite3 and its native bindings dependencies for immediate execution
 if [ -d "$ROOT_DIR/node_modules/.pnpm/better-sqlite3@11.10.0/node_modules/better-sqlite3" ]; then
+  mkdir -p "$DIST_DIR/gusto-pos-desktop/node_modules"
   cp -RL "$ROOT_DIR/node_modules/.pnpm/better-sqlite3@11.10.0/node_modules/better-sqlite3" "$DIST_DIR/gusto-pos-desktop/node_modules/" 2>/dev/null || true
   cp -RL "$ROOT_DIR/node_modules/.pnpm/bindings@1.5.0/node_modules/bindings" "$DIST_DIR/gusto-pos-desktop/node_modules/" 2>/dev/null || true
   cp -RL "$ROOT_DIR/node_modules/.pnpm/file-uri-to-path@1.0.0/node_modules/file-uri-to-path" "$DIST_DIR/gusto-pos-desktop/node_modules/" 2>/dev/null || true
@@ -179,9 +180,11 @@ if ! command -v node &> /dev/null; then
   exit 1
 fi
 
-# Auto-install runtime database module if missing or binary incompatible
-if ! node -e 'require("better-sqlite3")' 2>/dev/null; then
+# Auto-install runtime database module if missing or binary incompatible.
+# Opening a database loads the native binary; require() alone does not.
+if ! node -e 'new (require("better-sqlite3"))(":memory:").close()' 2>/dev/null; then
   echo "📦 Installing required database engine (better-sqlite3)..."
+  rm -rf node_modules/better-sqlite3
   npm install --no-audit --no-fund
   touch "node_modules/.unix_installed" 2>/dev/null || true
 fi
@@ -226,9 +229,11 @@ if %errorlevel% neq 0 (
 )
 
 REM Auto-install runtime database module for Windows if missing or incompatible
-node -e "require('better-sqlite3')" >nul 2>nul
+REM Opening a database loads the native binary; require() alone does not
+node -e "new (require('better-sqlite3'))(':memory:').close()" >nul 2>nul
 if %errorlevel% neq 0 (
   echo [1/2] Installing required database engine for Windows (better-sqlite3)...
+  if exist "node_modules\better-sqlite3" rmdir /s /q "node_modules\better-sqlite3"
   call npm install --no-audit --no-fund
   if errorlevel 1 (
     echo [ERROR] npm install encountered an issue. Check your internet connection.
