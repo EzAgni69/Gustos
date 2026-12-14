@@ -211,57 +211,74 @@ chmod +x "$DIST_DIR/gusto-pos-desktop/start-pos.sh"
 
 cat << 'EOF' > "$DIST_DIR/gusto-pos-desktop/start-pos.bat"
 @echo off
+REM Keep messages free of brackets, ampersands and emoji: inside an if-block
+REM cmd reads ")" as the end of the block and quits with a syntax error.
 title Gusto POS Local Server
 cd /d "%~dp0"
 echo ==========================================
-echo 🍽️ Starting Gusto POS & KDS Local Server...
+echo   Starting Gusto POS and KDS Local Server
 echo ==========================================
 
-REM Check if node is installed
+REM Run from the extracted folder, not from inside the zip
+if not exist "server\dist\launcher.mjs" goto not_extracted
+
+REM Check that Node.js is installed
+REM Exit codes can be negative on Windows, so test for "not 0", not "1 or more"
 where node >nul 2>nul
-if %errorlevel% neq 0 (
-  echo [ERROR] Node.js was not detected!
-  echo Please download and install Node.js (v22 LTS) from:
-  echo https://nodejs.org/
-  echo.
-  pause
-  exit /b 1
-)
+if %errorlevel% neq 0 goto no_node
 
-REM Auto-install runtime database module for Windows if missing or incompatible
-REM Opening a database loads the native binary; require() alone does not
+REM Opening a database loads the native driver; require alone does not.
+REM A driver built for another computer fails here and is reinstalled.
 node -e "new (require('better-sqlite3'))(':memory:').close()" >nul 2>nul
-if %errorlevel% neq 0 (
-  echo [1/2] Installing required database engine for Windows (better-sqlite3)...
-  if exist "node_modules\better-sqlite3" rmdir /s /q "node_modules\better-sqlite3"
-  call npm install --no-audit --no-fund
-  if errorlevel 1 (
-    echo [ERROR] npm install encountered an issue. Check your internet connection.
-    pause
-    exit /b 1
-  )
-  type nul > "node_modules\.windows_installed"
-)
+if %errorlevel% equ 0 goto launch
+echo [1/2] Installing the database engine for Windows - needs internet, about a minute...
+if exist "node_modules\better-sqlite3" rmdir /s /q "node_modules\better-sqlite3"
+call npm install --no-audit --no-fund
+if %errorlevel% neq 0 goto npm_failed
+node -e "new (require('better-sqlite3'))(':memory:').close()" >nul 2>nul
+if %errorlevel% neq 0 goto npm_failed
+type nul > "node_modules\.windows_installed"
 
-echo [2/2] Launching Gusto POS & KDS Services...
+:launch
+echo [2/2] Launching Gusto POS and KDS
 echo POS Cashier Screen: http://localhost:8080
 echo Kitchen KDS Screen: http://localhost:8080/kds
+echo Keep this window open while the restaurant is working.
 echo ==========================================
-start http://localhost:8080
+start "" http://localhost:8080
 set POS_LOCAL_PORT=8080
 set POS_LOCAL_DB_PATH=./data/local.sqlite
 if "%API_GATEWAY_URL%"=="" set API_GATEWAY_URL=https://api-service-production-a0cd.up.railway.app
 if "%CLOUD_API_URL%"=="" set CLOUD_API_URL=https://api-service-production-a0cd.up.railway.app
-REM OUTLET_ID and POS_API_KEY come from .env (this branch's own values)
+REM OUTLET_ID and POS_API_KEY come from .env - this branch's own values
 set CLOUD_SYNC_ENABLED=true
 REM The launcher installs updates, then starts and watches the POS server
-node server/dist/launcher.mjs
-if errorlevel 1 (
-  echo.
-  echo [ERROR] POS Server stopped with an error.
-  pause
-)
+node server\dist\launcher.mjs
+echo.
+echo The POS server has stopped. Read the messages above, then press a key to close.
+pause
+exit /b 0
+
+:not_extracted
+echo [ERROR] The POS files are not here. Extract the whole zip first:
+echo right-click the zip, choose Extract All or Extract Here, then open the
+echo extracted folder and double-click start-pos.bat there.
+pause
+exit /b 1
+
+:no_node
+echo [ERROR] Node.js was not found on this computer.
+echo Install Node.js version 22 LTS from https://nodejs.org/ and run this file again.
+pause
+exit /b 1
+
+:npm_failed
+echo [ERROR] Installing the database engine failed. Check the internet connection and run this file again.
+pause
+exit /b 1
 EOF
+# cmd.exe expects Windows line endings
+perl -pi -e 's/\r?\n/\r\n/' "$DIST_DIR/gusto-pos-desktop/start-pos.bat"
 
 # .env is written per branch when the zips are made (write_branch_env)
 write_branch_env() {
