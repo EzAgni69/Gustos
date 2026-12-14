@@ -46,7 +46,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Test the POS
-        run: pnpm --filter @gusto/pos-local-server test
+        run: pnpm turbo run test --filter=@gusto/pos-local-server
 
       - name: Build the update
         env:
