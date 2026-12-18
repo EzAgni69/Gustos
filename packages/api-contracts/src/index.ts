@@ -238,6 +238,15 @@ export const tableStatusEnum = z.enum([
   "CLEANING",
 ]);
 
+export const tableShapeEnum = z.enum(["SQUARE", "ROUND"]);
+
+/** Floor-plan bounds, in grid cells. Shared by the ERP editor, POS and Captain. */
+export const FLOOR_PLAN_MAX_CELLS = 60;
+export const TABLE_MAX_SPAN_CELLS = 8;
+
+const gridPos = z.number().int().min(0).max(FLOOR_PLAN_MAX_CELLS - 1);
+const gridSpan = z.number().int().min(1).max(TABLE_MAX_SPAN_CELLS);
+
 export const diningTableSchema = z.object({
   id: z.string().uuid(),
   outletId: z.string().uuid(),
@@ -246,6 +255,27 @@ export const diningTableSchema = z.object({
   status: tableStatusEnum.default("AVAILABLE"),
   section: z.string().optional(),
   sortOrder: z.number().int().default(0),
+  posX: gridPos.nullable().optional(),
+  posY: gridPos.nullable().optional(),
+  width: gridSpan.default(2),
+  height: gridSpan.default(2),
+  shape: tableShapeEnum.default("SQUARE"),
+});
+
+/** One table's placement on the floor plan. A null position means "auto-place". */
+export const tableLayoutSchema = z.object({
+  id: z.string().uuid(),
+  posX: gridPos.nullable(),
+  posY: gridPos.nullable(),
+  width: gridSpan,
+  height: gridSpan,
+  shape: tableShapeEnum,
+});
+
+/** Saves the whole floor plan of an outlet in one request. */
+export const saveTableLayoutSchema = z.object({
+  outletId: z.string().uuid(),
+  tables: z.array(tableLayoutSchema).max(500),
 });
 
 export const reservationStatusEnum = z.enum(["ACTIVE", "COMPLETED", "CANCELLED"]);
@@ -429,6 +459,9 @@ export const createDiningTableSchema = z.object({
   capacity: z.number().int().positive("Capacity must be positive"),
   section: z.string().max(100).optional(),
   sortOrder: z.number().int().default(0),
+  width: gridSpan.optional(),
+  height: gridSpan.optional(),
+  shape: tableShapeEnum.optional(),
 });
 
 export const createCustomerSchema = z.object({
@@ -544,6 +577,9 @@ export const updateDiningTableSchema = z.object({
   capacity: z.number().int().positive().optional(),
   section: z.string().max(100).optional().nullable(),
   sortOrder: z.number().int().optional(),
+  width: gridSpan.optional(),
+  height: gridSpan.optional(),
+  shape: tableShapeEnum.optional(),
 });
 
 export const updateTableStatusSchema = z.object({
@@ -638,6 +674,9 @@ export type Order = z.infer<typeof orderSchema>;
 export type KOT = z.infer<typeof kotSchema>;
 export type Invoice = z.infer<typeof invoiceSchema>;
 export type DiningTable = z.infer<typeof diningTableSchema>;
+export type TableShape = z.infer<typeof tableShapeEnum>;
+export type TableLayout = z.infer<typeof tableLayoutSchema>;
+export type SaveTableLayout = z.infer<typeof saveTableLayoutSchema>;
 export type User = z.infer<typeof userSchema>;
 export type Customer = z.infer<typeof customerSchema>;
 export type TableReservation = z.infer<typeof tableReservationSchema>;

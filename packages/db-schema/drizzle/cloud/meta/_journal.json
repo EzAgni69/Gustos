@@ -64,6 +64,13 @@
       "when": 1796625109247,
       "tag": "0008_addon_group_sizes_limits",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797585686310,
+      "tag": "0009_table_floor_plan",
+      "breakpoints": true
     }
   ]
 }

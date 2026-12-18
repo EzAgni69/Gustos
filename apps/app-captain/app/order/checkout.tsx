@@ -12,6 +12,7 @@ import {
   Platform,
   Image,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import * as Haptics from "expo-haptics";
 import {
@@ -45,6 +46,9 @@ const TIP_PRESETS = [0, 50, 100, 200];
 // ─── Component ───
 
 export default function CheckoutScreen() {
+  // Keep the footer above Android's system navigation bar (edge-to-edge).
+  const insets = useSafeAreaInsets();
+  const footerBottomPadding = Math.max(insets.bottom + spacing.lg, 40);
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
 
@@ -527,7 +531,7 @@ export default function CheckoutScreen() {
       </ScrollView>
 
       {/* ─── Settle Footer ─── */}
-      <View style={styles.footer}>
+      <View style={[styles.footer, { paddingBottom: footerBottomPadding }]}>
         <Pressable
           style={({ pressed }) => [
             styles.settleButton,

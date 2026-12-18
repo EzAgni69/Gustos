@@ -419,6 +419,14 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
             .where(eq(schema.diningTables.id, table.id)).get();
 
           const initialStatus = table.preservedStatus || table.status || "AVAILABLE";
+          // Floor-plan layout is owned by the ERP; older cloud builds don't send it.
+          const layout = {
+            posX: typeof table.posX === "number" ? table.posX : null,
+            posY: typeof table.posY === "number" ? table.posY : null,
+            width: typeof table.width === "number" ? table.width : 2,
+            height: typeof table.height === "number" ? table.height : 2,
+            shape: table.shape === "ROUND" ? "ROUND" : "SQUARE",
+          };
           const initialOrderId = table.preservedCurrentOrderId || null;
 
           if (existing) {
@@ -442,7 +450,12 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
               existing.capacity === table.capacity &&
               (existing.section ?? null) === (table.section ?? null) &&
               existing.sortOrder === table.sortOrder &&
-              existing.status === nextStatus
+              existing.status === nextStatus &&
+              existing.posX === layout.posX &&
+              existing.posY === layout.posY &&
+              existing.width === layout.width &&
+              existing.height === layout.height &&
+              existing.shape === layout.shape
             ) {
               continue;
             }
@@ -453,6 +466,7 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
                 status: nextStatus,
                 section: table.section,
                 sortOrder: table.sortOrder,
+                ...layout,
               })
               .where(eq(schema.diningTables.id, table.id))
               .run();
@@ -467,6 +481,7 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
                 currentOrderId: initialOrderId,
                 section: table.section,
                 sortOrder: table.sortOrder,
+                ...layout,
               })
               .run();
           }

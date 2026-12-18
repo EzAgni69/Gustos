@@ -1,6 +1,7 @@
 import React, { useEffect } from "react";
 import { Tabs } from "expo-router";
-import { Platform, Pressable, Text, View, Image } from "react-native";
+import { Pressable, Text, View, Image } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import { useDataStore } from "../../src/stores/data.store";
 import { useCartStore } from "../../src/stores/cart.store";
@@ -13,6 +14,10 @@ export default function TabsLayout() {
   const tableName = useCartStore((s) => s.tableName);
   const existingOrderId = useCartStore((s) => s.existingOrderId);
   const { user, logoutUser } = useAuthStore();
+  // Android draws edge-to-edge, so the system navigation bar sits on top of the app.
+  // Size the tab bar from the real bottom inset so the tabs stay above it.
+  const insets = useSafeAreaInsets();
+  const tabBarBottomPadding = Math.max(insets.bottom, 8);
 
   useEffect(() => {
     // Start listening to real-time events when entering tabs
@@ -57,8 +62,8 @@ export default function TabsLayout() {
           backgroundColor: colors.bgCard,
           borderTopColor: colors.border,
           elevation: 0,
-          height: Platform.OS === "ios" ? 88 : 60,
-          paddingBottom: Platform.OS === "ios" ? 28 : 8,
+          height: 52 + tabBarBottomPadding,
+          paddingBottom: tabBarBottomPadding,
           paddingTop: 8,
         },
         tabBarActiveTintColor: colors.accent,

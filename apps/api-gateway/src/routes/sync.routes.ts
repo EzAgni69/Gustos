@@ -412,6 +412,11 @@ export async function syncRoutes(fastify: FastifyInstance) {
             status: t.status,
             section: t.section,
             sortOrder: t.sortOrder,
+            posX: t.posX,
+            posY: t.posY,
+            width: t.width,
+            height: t.height,
+            shape: t.shape,
           })),
           users: users.map((u) => ({
             id: u.id,

@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { View, Text, StyleSheet, ScrollView, Pressable, Alert, ActivityIndicator } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import {
   getTables,
@@ -28,6 +29,9 @@ const MODES: { key: Mode; label: string; hint: string }[] = [
 ];
 
 export default function TransferTableScreen() {
+  // Keep the footer above Android's system navigation bar (edge-to-edge).
+  const insets = useSafeAreaInsets();
+  const footerBottomPadding = Math.max(insets.bottom + spacing.lg, 40);
   const { id, tableId: currentTableId, mode: initialMode } = useLocalSearchParams<{
     id: string;
     tableId: string;
@@ -265,7 +269,7 @@ export default function TransferTableScreen() {
       </ScrollView>
 
       {/* Footer */}
-      <View style={styles.footer}>
+      <View style={[styles.footer, { paddingBottom: footerBottomPadding }]}>
         <Pressable
           style={({ pressed }) => [
             styles.transferButton,

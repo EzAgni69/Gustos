@@ -266,6 +266,12 @@ export const diningTables = pgTable(
     status: tableStatusEnum("status").default("AVAILABLE").notNull(),
     section: varchar("section", { length: 100 }),
     sortOrder: integer("sort_order").default(0).notNull(),
+    // Floor-plan layout, in grid cells (see @gusto/core-logic floor plan). Null position = auto-placed.
+    posX: integer("pos_x"),
+    posY: integer("pos_y"),
+    width: integer("width").default(2).notNull(),
+    height: integer("height").default(2).notNull(),
+    shape: varchar("shape", { length: 20 }).default("SQUARE").notNull(), // SQUARE | ROUND
   },
   (table) => [index("dining_tables_outlet_idx").on(table.outletId)]
 );

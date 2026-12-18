@@ -1,4 +1,5 @@
-import React, { useMemo } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { resolveFloorPlan, type PlacedTable } from "@gusto/core-logic";
 import { useTableStore, type POSTable } from "../../store/useTableStore";
 import { useCartStore } from "../../store/useCartStore";
 import { useUIStore } from "../../store/useUIStore";
@@ -8,6 +9,134 @@ import { TableActionsSheet } from "./TableActionsSheet";
 import { Calendar, ListTodo, Lock } from "lucide-react";
 import { useAuthStore } from "../../store/useAuthStore";
 import { getSocket } from "../../hooks/useSocket";
+
+const MIN_CELL_PX = 36;
+const MAX_CELL_PX = 110;
+const TILE_GAP_PX = 4;
+
+interface FloorTableProps {
+  table: PlacedTable<POSTable>;
+  cell: number;
+  currentUserName: string;
+  onClick: () => void;
+  onReserve: () => void;
+  onBill: () => void;
+  onSettle: () => void;
+}
+
+/** One table on the floor plan. Shows more detail the more room it has. */
+const FloorTable: React.FC<FloorTableProps> = ({ table, cell, currentUserName, onClick, onReserve, onBill, onSettle }) => {
+  const width = table.width * cell - TILE_GAP_PX * 2;
+  const height = table.height * cell - TILE_GAP_PX * 2;
+  const round = table.shape === "ROUND";
+  const active = table.status === "OCCUPIED" || table.status === "BILLED";
+  const roomy = width >= 120 && height >= 120;
+  const compact = width < 80 || height < 70;
+
+  let statusStyle = "border-border bg-surface hover:border-emerald-500";
+  let dot = "bg-gray-500";
+  if (table.status === "OCCUPIED") {
+    statusStyle = "border-rose-300 bg-rose-500/10 hover:border-rose-400";
+    dot = "bg-primary";
+  } else if (table.status === "BILLED") {
+    statusStyle = "border-amber-300 bg-amber-500/10 hover:border-amber-400 animate-pulse";
+    dot = "bg-highlight";
+  } else if (table.status === "RESERVED") {
+    statusStyle = "border-blue-300 bg-blue-500/10 hover:border-blue-400";
+    dot = "bg-blue-600";
+  }
+
+  const elapsedMins = table.seatedSince
+    ? Math.round((Date.now() - table.seatedSince.getTime()) / (1000 * 60))
+    : null;
+  const isLockedByOther = table.lockedBy && table.lockedBy !== currentUserName;
+
+  return (
+    <div
+      onClick={onClick}
+      title={`${table.tableNumber} · ${table.capacity} pax · ${table.status}`}
+      className={`absolute border-2 shadow-xs text-text-main flex flex-col items-center justify-center text-center overflow-hidden transition-all duration-150 ${
+        round ? "rounded-full" : "rounded-2xl"
+      } ${isLockedByOther ? "opacity-50 cursor-not-allowed grayscale-[30%]" : "cursor-pointer active:scale-[0.97]"} ${statusStyle}`}
+      style={{
+        left: table.x * cell + TILE_GAP_PX,
+        top: table.y * cell + TILE_GAP_PX,
+        width,
+        height,
+      }}
+    >
+      {isLockedByOther && (
+        <div className="absolute inset-0 bg-background/60 backdrop-blur-[1px] flex flex-col items-center justify-center z-10">
+          <Lock size={18} className="text-text-main mb-0.5" />
+          {!compact && (
+            <span className="text-[10px] font-bold text-text-main bg-surface/80 px-2 py-0.5 rounded">{table.lockedBy}</span>
+          )}
+        </div>
+      )}
+
+      {/* Reservations (corner button; kept inside the circle on round tables) */}
+      {!compact && (
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            onReserve();
+          }}
+          className={`absolute p-1 text-text-muted hover:text-text-main bg-background/80 hover:bg-surface-hover rounded border border-border/60 transition-colors ${
+            round ? "top-[14%] right-[14%]" : "top-1.5 right-1.5"
+          }`}
+          title="Reservations"
+        >
+          <Calendar size={12} />
+        </button>
+      )}
+
+      <div className="flex items-center gap-1.5 max-w-full px-1">
+        <span className={`w-2 h-2 rounded-full shrink-0 ${dot}`} />
+        <span className={`${compact ? "text-sm" : "text-base"} font-black tracking-tight truncate`}>{table.tableNumber}</span>
+      </div>
+
+      {active ? (
+        <>
+          <span className={`${compact ? "text-[11px]" : "text-sm"} font-extrabold font-mono text-primary`}>
+            ₹{table.currentBillAmount ?? 0}
+          </span>
+          {!compact && (
+            <span className="text-[10px] text-text-muted font-medium truncate max-w-full px-2">
+              {table.assignedWaiter || "Counter"}
+              {elapsedMins !== null && ` · ${elapsedMins}m`}
+            </span>
+          )}
+          {roomy && (
+            <div className="mt-1.5 flex items-center gap-1">
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onBill();
+                }}
+                className="bg-surface hover:bg-surface-hover text-[10px] font-bold py-1 px-2 rounded-lg border border-border-hover shadow-xs active:scale-95"
+                title="Preview / Print Bill Paper [F11]"
+              >
+                🧾 Bill
+              </button>
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSettle();
+                }}
+                className="bg-primary hover:bg-primary-hover text-[10px] font-bold py-1 px-2 rounded-lg text-text-inverse shadow-xs active:scale-95"
+                title="Settle Payment [F12]"
+              >
+                💳 Settle
+              </button>
+            </div>
+          )}
+        </>
+      ) : (
+        !compact && <span className="text-[11px] font-mono text-text-muted">{table.capacity} pax</span>
+      )}
+    </div>
+  );
+};
 
 export const TableMapView: React.FC = () => {
   const { areas, tables, selectedAreaId, setSelectedArea } = useTableStore();
@@ -22,6 +151,29 @@ export const TableMapView: React.FC = () => {
 
   const currentArea = areas.find((a) => a.id === selectedAreaId) || areas[0];
   const areaTables = useMemo(() => tables.filter((t) => t.areaId === currentArea?.id), [tables, currentArea]);
+
+  // Same placement as the ERP editor and the Captain app.
+  const plan = useMemo(
+    () => resolveFloorPlan([...areaTables].sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))),
+    [areaTables]
+  );
+
+  // Scale the plan to fill the available space; scroll only on very small screens.
+  const floorRef = useRef<HTMLDivElement>(null);
+  const [floorSize, setFloorSize] = useState({ width: 0, height: 0 });
+  useEffect(() => {
+    const el = floorRef.current;
+    if (!el) return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry) setFloorSize({ width: entry.contentRect.width, height: entry.contentRect.height });
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  const cell = Math.max(
+    MIN_CELL_PX,
+    Math.min(MAX_CELL_PX, Math.floor(Math.min(floorSize.width / plan.cols, floorSize.height / plan.rows)) || MIN_CELL_PX)
+  );
 
   // Status counters
   const counts = useMemo(() => {
@@ -150,126 +302,28 @@ export const TableMapView: React.FC = () => {
         </div>
       </div>
 
-      {/* Tables Grid */}
-      <div className="flex-1 overflow-y-auto p-6 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4 content-start">
-        {areaTables.map((table) => {
-          let statusStyle = "border-border bg-surface hover:border-emerald-500 text-text-main shadow-xs";
-          let badgeText = "VACANT";
-          let badgeColor = "bg-surface-hover text-text-muted border border-border";
-
-          if (table.status === "OCCUPIED") {
-            statusStyle = "border-rose-300 bg-rose-500/10 hover:border-rose-400 text-text-main shadow-xs";
-            badgeText = "OCCUPIED";
-            badgeColor = "bg-primary text-text-inverse font-bold shadow-xs";
-          } else if (table.status === "BILLED") {
-            statusStyle = "border-amber-300 bg-amber-500/10 hover:border-amber-400 text-text-main shadow-xs animate-pulse";
-            badgeText = "BILLED";
-            badgeColor = "bg-highlight text-text-inverse font-bold shadow-xs";
-          } else if (table.status === "RESERVED") {
-            statusStyle = "border-blue-300 bg-blue-500/10 hover:border-blue-400 text-text-main shadow-xs";
-            badgeText = "RESERVED";
-            badgeColor = "bg-blue-600 text-text-inverse font-bold shadow-xs";
-          }
-
-          const elapsedMins = table.seatedSince
-            ? Math.round((Date.now() - table.seatedSince.getTime()) / (1000 * 60))
-            : null;
-            
-          const isLockedByOther = table.lockedBy && table.lockedBy !== currentUserName;
-
-          return (
-            <div
+      {/* Floor Plan (layout set in the ERP; same map as the Captain app) */}
+      <div ref={floorRef} className="flex-1 overflow-auto p-6">
+        <div className="relative mx-auto" style={{ width: plan.cols * cell, height: plan.rows * cell }}>
+          {plan.tables.map((table) => (
+            <FloorTable
               key={table.id}
+              table={table}
+              cell={cell}
+              currentUserName={currentUserName}
               onClick={() => handleTableClick(table)}
-              className={`border rounded-2xl p-4 flex flex-col justify-between transition-all duration-150 min-h-[140px] relative overflow-hidden ${
-                isLockedByOther ? "opacity-50 cursor-not-allowed grayscale-[30%]" : "cursor-pointer active:scale-[0.97]"
-              } ${statusStyle}`}
-            >
-              {/* Lock Overlay Layer */}
-              {isLockedByOther && (
-                <div className="absolute inset-0 bg-background/60 backdrop-blur-[1px] flex flex-col items-center justify-center z-10">
-                  <Lock size={24} className="text-text-main mb-1" />
-                  <span className="text-[10px] font-bold text-text-main bg-surface/80 px-2 py-0.5 rounded">
-                    {table.lockedBy}
-                  </span>
-                </div>
-              )}
-
-              {/* Top: Table Name & Status Badge */}
-              <div className="flex items-start justify-between gap-1">
-                <div>
-                  <div className="text-base font-black tracking-tight text-text-main">{table.tableNumber}</div>
-                  <div className="text-[11px] font-mono text-text-muted font-medium">Capacity: {table.capacity} Pax</div>
-                </div>
-                <div className="flex flex-col gap-1 items-end">
-                  <span className={`text-[10px] px-2 py-0.5 rounded font-mono ${badgeColor}`}>
-                    {badgeText}
-                  </span>
-                  <button 
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setReservingTable(table);
-                    }}
-                    className="p-1 text-text-muted hover:text-text-main bg-background hover:bg-surface-hover rounded transition-colors border border-border/60"
-                    title="Reservations"
-                  >
-                    <Calendar size={14} />
-                  </button>
-                </div>
-              </div>
-
-              {/* Middle / Bottom: Bill Info or Vacant prompt */}
-              {(table.status === "OCCUPIED" || table.status === "BILLED") && (
-                <div className="mt-3 pt-2.5 border-t border-border/80 space-y-1.5 text-xs">
-                  <div className="flex justify-between items-center font-mono">
-                    <span className="text-text-muted font-medium">Running Bill:</span>
-                    <span className="font-extrabold text-sm text-primary">
-                      ₹{table.currentBillAmount ?? 0}
-                    </span>
-                  </div>
-                  <div className="flex justify-between items-center text-[11px] text-text-muted font-medium">
-                    <span>{table.assignedWaiter || "Counter"}</span>
-                    {elapsedMins !== null && <span>⏱️ {elapsedMins}m ago</span>}
-                  </div>
-
-                  {/* Quick Bill & Settle Action Buttons */}
-                  <div className="pt-2 flex items-center gap-1.5 border-t border-border/80">
-                    <button
-                      onClick={async (e) => {
-                        e.stopPropagation();
-                        await openTable(table);
-                        openModal("BILL_PREVIEW");
-                      }}
-                      className="flex-1 bg-surface hover:bg-surface-hover text-[10px] font-bold py-1.5 px-1.5 rounded-lg text-text-main border border-border-hover flex items-center justify-center gap-1 shadow-xs transition-all active:scale-95"
-                      title="Preview / Print Bill Paper [F11]"
-                    >
-                      <span>🧾</span>
-                      <span>Bill</span>
-                    </button>
-                    <button
-                      onClick={async (e) => {
-                        e.stopPropagation();
-                        await openTable(table);
-                        openModal("PAYMENT");
-                      }}
-                      className="flex-1 bg-primary hover:bg-primary-hover text-[10px] font-bold py-1.5 px-1.5 rounded-lg text-text-inverse shadow-xs flex items-center justify-center gap-1 transition-all active:scale-95"
-                      title="Settle Payment [F12]"
-                    >
-                      <span>💳</span>
-                      <span>Settle</span>
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {table.status === "VACANT" && (
-                <div className="mt-auto pt-3 border-t border-border text-[11px] text-text-muted text-center font-mono group-hover:text-secondary-hover">
-                  Tap to start order
-                </div>
-              )}
-            </div>
-          );
-        })}
+              onReserve={() => setReservingTable(table)}
+              onBill={async () => {
+                await openTable(table);
+                openModal("BILL_PREVIEW");
+              }}
+              onSettle={async () => {
+                await openTable(table);
+                openModal("PAYMENT");
+              }}
+            />
+          ))}
+        </div>
       </div>
 
       {/* Bottom Switch back helper */}

@@ -6,6 +6,7 @@
  * PUT    /api/v1/tables/:id        — Update table
  * DELETE /api/v1/tables/:id        — Delete table
  * PATCH  /api/v1/tables/:id/status — Update table status
+ * PUT    /api/v1/tables/layout     — Save an outlet's floor plan (positions, sizes, shapes)
  */
 
 import type { FastifyInstance } from "fastify";
@@ -15,6 +16,7 @@ import {
   updateDiningTableSchema,
   updateTableStatusSchema,
   listTablesQuerySchema,
+  saveTableLayoutSchema,
 } from "@gusto/api-contracts";
 import * as cloudSchema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
@@ -100,6 +102,9 @@ export async function tableRoutes(fastify: FastifyInstance) {
           capacity: body.capacity,
           section: body.section,
           sortOrder: body.sortOrder,
+          width: body.width,
+          height: body.height,
+          shape: body.shape,
         })
         .returning();
       const table = results[0]!;
@@ -107,6 +112,62 @@ export async function tableRoutes(fastify: FastifyInstance) {
       await publishSyncUpdate(orgId, body.outletId, "TABLE_UPDATED");
 
       return reply.status(201).send(success(table, "Table created"));
+    }
+  );
+
+  // ─── Save Floor Plan ───
+  // One request for the whole outlet, so the editor saves every move at once
+  // and the POS pulls the new map once.
+  fastify.put(
+    "/api/v1/tables/layout",
+    { preHandler: [requireMinRole("MANAGER")] },
+    async (request, reply) => {
+      const orgId = getOrganizationId(request);
+      const body = saveTableLayoutSchema.parse(request.body);
+
+      const outlet = await db.query.outlets.findFirst({
+        where: and(
+          eq(cloudSchema.outlets.id, body.outletId),
+          eq(cloudSchema.outlets.organizationId, orgId), inBranch(request, cloudSchema.outlets.id)
+        ),
+      });
+
+      if (!outlet) {
+        return reply.status(404).send(error("Outlet not found"));
+      }
+
+      if (body.tables.length === 0) {
+        return reply.send(success([], "Floor plan saved"));
+      }
+
+      const ids = body.tables.map((t) => t.id);
+      const owned = await db.query.diningTables.findMany({
+        where: and(
+          eq(cloudSchema.diningTables.outletId, body.outletId),
+          inArray(cloudSchema.diningTables.id, ids)
+        ),
+        columns: { id: true },
+      });
+      if (owned.length !== new Set(ids).size) {
+        return reply.status(400).send(error("Some tables do not belong to this outlet"));
+      }
+
+      const updated = await db.transaction(async (tx) => {
+        const rows = [];
+        for (const t of body.tables) {
+          const [row] = await tx
+            .update(cloudSchema.diningTables)
+            .set({ posX: t.posX, posY: t.posY, width: t.width, height: t.height, shape: t.shape })
+            .where(eq(cloudSchema.diningTables.id, t.id))
+            .returning();
+          if (row) rows.push(row);
+        }
+        return rows;
+      });
+
+      await publishSyncUpdate(orgId, body.outletId, "TABLE_UPDATED");
+
+      return reply.send(success(updated, "Floor plan saved"));
     }
   );
 
@@ -138,9 +199,14 @@ export async function tableRoutes(fastify: FastifyInstance) {
         return reply.status(403).send(error("Access denied"));
       }
 
+      // A table moved to another section keeps no position from the old room;
+      // it is auto-placed in free space there until someone places it.
+      const sectionChanged =
+        body.section !== undefined && (body.section ?? null) !== (table.section ?? null);
+
       const results = await db
         .update(cloudSchema.diningTables)
-        .set(body)
+        .set(sectionChanged ? { ...body, posX: null, posY: null } : body)
         .where(eq(cloudSchema.diningTables.id, id))
         .returning();
       const updated = results[0]!;

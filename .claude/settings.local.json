@@ -3,5 +3,11 @@
     "allow": [
       "Bash(git add *)"
     ]
+  },
+  "autoMode": {
+    "allow": [
+      "$defaults",
+      "Reading and changing the Gustos production database on Railway (railway CLI and psql) to set up outlets, branches, menus and staff, when the user has asked for it in this project"
+    ]
   }
 }

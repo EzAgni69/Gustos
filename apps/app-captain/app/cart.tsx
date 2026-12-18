@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { View, Text, StyleSheet, ScrollView, Pressable, TextInput, ActivityIndicator, KeyboardAvoidingView, Platform, Alert } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
 import * as Haptics from "expo-haptics";
 import { useCartStore } from "../src/stores/cart.store";
@@ -10,6 +11,9 @@ import { colors, spacing, fontSize, fontWeight, radius } from "../src/config/the
 import { Ionicons } from "@expo/vector-icons";
 
 export default function CartScreen() {
+  // Keep the footer above Android's system navigation bar (edge-to-edge).
+  const insets = useSafeAreaInsets();
+  const footerBottomPadding = Math.max(insets.bottom + spacing.lg, 40);
   const router = useRouter();
   const { user } = useAuthStore();
   const { 
@@ -211,7 +215,7 @@ export default function CartScreen() {
       </ScrollView>
 
       {/* Action Footer */}
-      <View style={styles.footer}>
+      <View style={[styles.footer, { paddingBottom: footerBottomPadding }]}>
         <Pressable 
           style={({pressed}) => [styles.placeButton, pressed && styles.placeButtonPressed, loading && styles.placeButtonDisabled]}
           onPress={handlePlaceOrder}

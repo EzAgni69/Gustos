@@ -10,8 +10,11 @@ import {
   type CreateDiningTable,
   type DiningTable,
   type Outlet,
+  type TableLayout,
   type TableStatus,
 } from "@gusto/api-contracts";
+import { resolveFloorPlan } from "@gusto/core-logic";
+import { SectionFloorPlan } from "@/components/tables/SectionFloorPlan";
 import { getPersistedOutletId, setPersistedOutletId } from "@/lib/outlet-context";
 import { OutletSwitcher } from "@/components/shared/OutletSwitcher";
 import { EmptyState } from "@/components/shared/EmptyState";
@@ -32,26 +35,11 @@ import {
   DialogTrigger,
   DialogFooter,
 } from "@/components/ui/dialog";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import {
-  LayoutGrid,
-  Plus,
-  Users,
-  Loader2,
-  Armchair,
-  MoreVertical,
-  Edit,
-  Trash2,
-} from "lucide-react";
+import { LayoutGrid, Plus, Loader2, Move, Save, X } from "lucide-react";
 import { apiFetch } from "@/lib/api-client";
 import { useRealtimeEvent } from "@/lib/socket-context";
 
@@ -101,6 +89,13 @@ export default function TablesPage() {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [editingTable, setEditingTable] = useState<DiningTable | null>(null);
+
+  // Floor-plan editing: unsaved positions per table, applied on top of `tables`
+  // (which keeps refreshing statuses every few seconds underneath).
+  const [layoutEditing, setLayoutEditing] = useState(false);
+  const [layoutDraft, setLayoutDraft] = useState<Record<string, TableLayout>>({});
+  const [layoutDirty, setLayoutDirty] = useState(false);
+  const [layoutSaving, setLayoutSaving] = useState(false);
 
   const form = useForm<any>({
     resolver: zodResolver(createDiningTableSchema),
@@ -327,6 +322,58 @@ export default function TablesPage() {
     }
   };
 
+  const startLayoutEditing = () => {
+    // Pin every table where it is drawn now, auto-placed ones included, so
+    // moving one table never makes the others jump.
+    const draft: Record<string, TableLayout> = {};
+    for (const sectionTables of sections.values()) {
+      for (const t of resolveFloorPlan(sectionTables).tables) {
+        draft[t.id] = { id: t.id, posX: t.x, posY: t.y, width: t.width, height: t.height, shape: t.shape };
+      }
+    }
+    setLayoutDraft(draft);
+    setLayoutDirty(false);
+    setLayoutEditing(true);
+  };
+
+  const cancelLayoutEditing = () => {
+    if (layoutDirty && !confirm("Discard your floor plan changes?")) return;
+    setLayoutEditing(false);
+    setLayoutDraft({});
+    setLayoutDirty(false);
+  };
+
+  const saveLayout = async () => {
+    setLayoutSaving(true);
+    const res = await apiFetch<DiningTable[]>("/tables/layout", {
+      method: "PUT",
+      body: JSON.stringify({
+        outletId: currentOutletId,
+        // Tables added while editing have no draft yet; they stay auto-placed.
+        tables: tables.filter((t) => layoutDraft[t.id]).map((t) => layoutDraft[t.id]),
+      }),
+    });
+    setLayoutSaving(false);
+    if (res.success && res.data) {
+      const saved = new Map(res.data.map((t) => [t.id, t]));
+      setTables((prev) => prev.map((t) => {
+        const s = saved.get(t.id);
+        return s ? { ...t, posX: s.posX, posY: s.posY, width: s.width, height: s.height, shape: s.shape } : t;
+      }));
+      setLayoutEditing(false);
+      setLayoutDraft({});
+      setLayoutDirty(false);
+      toast({ title: "Floor plan saved", description: "The POS and Captain apps will show the new layout shortly." });
+    } else {
+      toast({ title: "Save failed", description: res.message || "Could not save the floor plan", variant: "error" });
+    }
+  };
+
+  const handleLayoutChange = (layout: TableLayout) => {
+    setLayoutDraft((prev) => ({ ...prev, [layout.id]: layout }));
+    setLayoutDirty(true);
+  };
+
   // Group tables by section
   const sections = new Map<string, DiningTable[]>();
   for (const table of tables) {
@@ -371,11 +418,33 @@ export default function TablesPage() {
           </p>
         </div>
 
+        <div className="flex items-center gap-2">
+          {layoutEditing ? (
+            <>
+              <Button variant="outline" onClick={cancelLayoutEditing} disabled={layoutSaving}>
+                <X className="w-4 h-4 mr-2" />
+                Cancel
+              </Button>
+              <Button onClick={saveLayout} disabled={layoutSaving || !layoutDirty} className="bg-blue-600 hover:bg-blue-700">
+                {layoutSaving ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Save className="w-4 h-4 mr-2" />}
+                Save Layout
+              </Button>
+            </>
+          ) : (
+            tables.length > 0 && (
+              <Button variant="outline" onClick={startLayoutEditing}>
+                <Move className="w-4 h-4 mr-2" />
+                Edit Layout
+              </Button>
+            )
+          )}
         <Dialog open={isModalOpen} onOpenChange={setIsModalOpen}>
-          <Button onClick={openCreateTableModal} className="bg-blue-600 hover:bg-blue-700">
-            <Plus className="w-4 h-4 mr-2" />
-            Add Table
-          </Button>
+          {!layoutEditing && (
+            <Button onClick={openCreateTableModal} className="bg-blue-600 hover:bg-blue-700">
+              <Plus className="w-4 h-4 mr-2" />
+              Add Table
+            </Button>
+          )}
           <DialogContent className="sm:max-w-[425px]">
             <form onSubmit={form.handleSubmit(handleSaveTable)}>
               <DialogHeader>
@@ -474,7 +543,15 @@ export default function TablesPage() {
             </form>
           </DialogContent>
         </Dialog>
+        </div>
       </div>
+
+      {layoutEditing && (
+        <div className="p-3 rounded-lg bg-blue-50 border border-blue-200 text-blue-800 text-sm">
+          Drag tables to match your restaurant. Drag the blue corner to resize, and use the circle/square button to change shape.
+          Each section is its own room. Save to update the POS and Captain apps.
+        </div>
+      )}
 
       {error && (
         <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm font-medium flex items-center gap-2">
@@ -529,59 +606,14 @@ export default function TablesPage() {
               </div>
             </CardHeader>
             <CardContent className="p-4">
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
-                {sectionTables.map((table) => {
-                  const config = TABLE_STATUS_CONFIG[table.status];
-                  return (
-                    <div
-                      key={table.id}
-                      className={`relative rounded-xl p-4 ring-1 transition-all ${config.bg} ${config.ring} group`}
-                    >
-                      <div className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity">
-                        <DropdownMenu>
-                          <DropdownMenuTrigger>
-                            <Button variant="ghost" size="icon" className="h-6 w-6">
-                              <MoreVertical className="w-3 h-3" />
-                            </Button>
-                          </DropdownMenuTrigger>
-                          <DropdownMenuContent align="end">
-                            <DropdownMenuItem onClick={() => openEditTableModal(table)}>
-                              <Edit className="w-4 h-4 mr-2" />
-                              Edit
-                            </DropdownMenuItem>
-                            <DropdownMenuItem className="text-red-600" onClick={() => handleDeleteTable(table.id)}>
-                              <Trash2 className="w-4 h-4 mr-2" />
-                              Delete
-                            </DropdownMenuItem>
-                          </DropdownMenuContent>
-                        </DropdownMenu>
-                      </div>
-                      
-                      {/* Table Name */}
-                      <div className="text-center mt-2">
-                        <div className="w-10 h-10 mx-auto rounded-lg bg-white/70 flex items-center justify-center mb-2 shadow-xs cursor-pointer">
-                          <Armchair className="w-5 h-5 text-gray-600" />
-                        </div>
-                        <p className="text-sm font-bold text-gray-900 cursor-pointer">
-                          {table.name}
-                        </p>
-                        <div className="flex items-center justify-center gap-1 mt-1 text-gray-500">
-                          <Users className="w-3 h-3" />
-                          <span className="text-xs font-medium">
-                            {table.capacity}
-                          </span>
-                        </div>
-                        <Badge
-                          variant={config.variant}
-                          className="mt-2 text-[10px] px-2 py-0"
-                        >
-                          {config.label}
-                        </Badge>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+              <SectionFloorPlan
+                tables={sectionTables}
+                editing={layoutEditing}
+                draft={layoutDraft}
+                onLayoutChange={handleLayoutChange}
+                onEdit={openEditTableModal}
+                onDelete={handleDeleteTable}
+              />
             </CardContent>
           </Card>
         ))

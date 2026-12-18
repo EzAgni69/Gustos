@@ -8,6 +8,7 @@ import {
   ActivityIndicator,
   Alert,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter, useNavigation } from "expo-router";
 import * as Haptics from "expo-haptics";
 import {
@@ -31,6 +32,9 @@ import { colors, spacing, fontSize, fontWeight, radius } from "../../src/config/
 import { Ionicons } from "@expo/vector-icons";
 
 export default function OrderDetailScreen() {
+  // Keep the footer above Android's system navigation bar (edge-to-edge).
+  const insets = useSafeAreaInsets();
+  const footerBottomPadding = Math.max(insets.bottom + spacing.lg, 40);
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
   const navigation = useNavigation();
@@ -686,7 +690,7 @@ export default function OrderDetailScreen() {
 
       {/* Floating Add Items Button — hidden for completed/cancelled orders */}
       {isOrderActive && (
-        <View style={styles.floatingAction}>
+        <View style={[styles.floatingAction, { paddingBottom: footerBottomPadding }]}>
           <Pressable
             style={({ pressed }) => [
               styles.addButton,

@@ -81,6 +81,12 @@ export const diningTables = sqliteTable("dining_tables", {
   status: text("status").default("AVAILABLE").notNull(),
   section: text("section"),
   sortOrder: integer("sort_order").default(0).notNull(),
+  // Floor-plan layout, in grid cells (see @gusto/core-logic floor plan). Null position = auto-placed.
+  posX: integer("pos_x"),
+  posY: integer("pos_y"),
+  width: integer("width").default(2).notNull(),
+  height: integer("height").default(2).notNull(),
+  shape: text("shape").default("SQUARE").notNull(), // SQUARE | ROUND
   currentOrderId: text("current_order_id"),
 });
 

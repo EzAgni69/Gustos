@@ -275,6 +275,12 @@ export interface TableResponse {
   status: "AVAILABLE" | "OCCUPIED" | "RESERVED" | "CLEANING";
   section: string | null;
   sortOrder: number;
+  // Floor plan, set in the ERP (see @gusto/core-logic resolveFloorPlan).
+  posX?: number | null;
+  posY?: number | null;
+  width?: number;
+  height?: number;
+  shape?: string;
   currentOrderId: string | null;
   currentOrder: {
     id: string;

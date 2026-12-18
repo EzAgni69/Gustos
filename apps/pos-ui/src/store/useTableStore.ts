@@ -21,6 +21,13 @@ export interface POSTable {
   seatedSince?: Date;
   orderNumber?: string;
   lockedBy?: string;
+  // Floor plan, set in the ERP (see @gusto/core-logic resolveFloorPlan).
+  sortOrder: number;
+  posX: number | null;
+  posY: number | null;
+  width: number;
+  height: number;
+  shape: string;
 }
 
 export interface TableStoreState {
@@ -142,6 +149,12 @@ export const useTableStore = create<TableStoreState>((set, get) => ({
           assignedWaiter: t.currentOrder?.waiterName,
           seatedSince: t.currentOrder ? new Date(t.currentOrder.createdAt) : undefined,
           orderNumber: t.currentOrder?.orderNumber,
+          sortOrder: t.sortOrder ?? 0,
+          posX: t.posX ?? null,
+          posY: t.posY ?? null,
+          width: t.width ?? 2,
+          height: t.height ?? 2,
+          shape: t.shape ?? "SQUARE",
         }));
 
         // Deduce areas from tables
