@@ -5,7 +5,8 @@
  * the captain walks back into Wi-Fi range. Actions include:
  * CREATE_ORDER, ADD_ITEMS, FIRE_KOT, CHECKOUT, and HOLD_ORDER.
  *
- * The queue is auto-drained on socket reconnect (see socket.ts), in order.
+ * The queue is auto-drained on socket reconnect and every few seconds while
+ * something is pending (see socket.ts), in order.
  * See drainOfflineQueue for the retry / failure rules.
  */
 
@@ -192,31 +193,28 @@ export async function drainOfflineQueue(
 
     let synced = 0;
     let failed = 0;
-    let stopped = false;
-    const updatedQueue: OfflineAction[] = [];
     /** Temporary order ids whose creation failed for good */
     const deadLocalIds = new Set<string>();
 
-    for (const action of queue) {
-      if (action.status !== "PENDING" || stopped) {
-        updatedQueue.push(action); // Keep failed items for user review
-        continue;
-      }
+    // Each result is saved before the next action starts: if the phone dies
+    // half-way, nothing already sent is sent again. Re-reading the queue every
+    // round also picks up actions added or removed meanwhile.
+    for (;;) {
+      const action = (await loadQueue()).find((a) => a.status === "PENDING");
+      if (!action) break;
+
+      const fail = async (reason: string) => {
+        action.status = "FAILED";
+        action.lastError = reason;
+        failed++;
+        if (action.type === "CREATE_ORDER" && action.localId) deadLocalIds.add(action.localId);
+        await saveQueue(await loadQueue());
+      };
 
       // Its order was never created — it cannot succeed either
-      const deadParent = [...deadLocalIds].find((id) => action.path.includes(id));
-      if (deadParent) {
-        action.status = "FAILED";
-        action.lastError = "The order this belongs to could not be created";
-        failed++;
-        updatedQueue.push(action);
-        continue;
-      }
-
-      // Waiting on an order that has not synced yet (should not happen in order, but be safe)
       const path = resolveLocalIds(action.path);
-      if (path.includes("local-")) {
-        updatedQueue.push(action);
+      if (path.includes("local-") || [...deadLocalIds].some((id) => action.path.includes(id))) {
+        await fail("The order this belongs to could not be created");
         continue;
       }
 
@@ -228,75 +226,87 @@ export async function drainOfflineQueue(
 
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 15_000);
+      let response: Response;
+      let body: any = null;
       try {
-        const response = await fetch(`${baseUrl}${path}`, {
+        response = await fetch(`${baseUrl}${path}`, {
           method: action.method,
           headers,
           body: JSON.stringify(action.payload),
           signal: controller.signal,
         });
-
-        if (response.ok) {
-          if (action.type === "CREATE_ORDER" && action.localId) {
-            const body = await response.json().catch(() => null);
-            const realId = body?.data?.id;
-            if (typeof realId === "string") await rememberId(action.localId, realId);
-          }
-          synced++;
-          // Not kept — it has been processed
-          continue;
-        }
-
-        const body = await response.json().catch(() => null);
-        const message = body?.message || `HTTP ${response.status}`;
-
-        // A locked branch: the POS filed an approval request instead — that
-        // is the expected outcome, so the action is done, not failed
-        if (body?.code === "APPROVAL_REQUESTED") {
-          synced++;
-          continue;
-        }
-
-        if (response.status === 401) {
-          stopped = true; // session expired — resume after sign-in
-          updatedQueue.push(action);
-        } else if (response.status >= 500 || response.status === 429 || response.status === 408) {
-          action.retryCount++;
-          action.lastError = message;
-          if (action.retryCount >= MAX_RETRIES) {
-            action.status = "FAILED";
-            failed++;
-            if (action.type === "CREATE_ORDER" && action.localId) deadLocalIds.add(action.localId);
-          } else {
-            stopped = true;
-          }
-          updatedQueue.push(action);
-        } else {
-          // The server understood and refused — retrying will not help
-          action.status = "FAILED";
-          action.lastError = message;
-          failed++;
-          if (action.type === "CREATE_ORDER" && action.localId) deadLocalIds.add(action.localId);
-          updatedQueue.push(action);
-        }
+        body = await response.json().catch(() => null);
       } catch {
-        // Still offline — keep everything, in order, for the next reconnect
-        stopped = true;
-        updatedQueue.push(action);
+        break; // Still offline — keep everything, in order, for the next attempt
       } finally {
         clearTimeout(timer);
       }
+
+      // A locked branch: the POS filed an approval request instead — that
+      // is the expected outcome, so the action is done, not failed
+      if (response.ok || body?.code === "APPROVAL_REQUESTED") {
+        const realId = body?.data?.id;
+        if (action.type === "CREATE_ORDER" && action.localId && typeof realId === "string") {
+          await rememberId(action.localId, realId);
+        }
+        synced++;
+        await removeAction(action.id);
+        continue;
+      }
+
+      const message = body?.message || `HTTP ${response.status}`;
+      if (response.status === 401) break; // session expired — resume after sign-in
+      if (response.status >= 500 || response.status === 429 || response.status === 408) {
+        action.retryCount++;
+        action.lastError = message;
+        if (action.retryCount < MAX_RETRIES) {
+          await saveQueue(await loadQueue());
+          break;
+        }
+      }
+      // The server understood and refused (or kept failing) — retrying will not help
+      await fail(message);
     }
 
-    await saveQueue(updatedQueue);
-
-    const remaining = updatedQueue.filter((a) => a.status === "PENDING").length;
+    const remaining = await getOfflineQueueCount();
     console.log(`[OfflineQueue] Done: ${synced} synced, ${failed} failed, ${remaining} remaining`);
 
     return { synced, failed, remaining };
   } finally {
     isDraining = false;
   }
+}
+
+/**
+ * Whether an action on this order has to line up behind queued ones: its order
+ * has not been created on the server yet, or earlier actions are still pending.
+ */
+export async function mustWaitForQueue(path: string): Promise<boolean> {
+  await loadIdMap();
+  const resolved = resolveLocalIds(path);
+  if (resolved.includes("local-")) return true;
+  const orderPath = resolved.match(/^\/api\/orders\/[^/]+/)?.[0];
+  if (!orderPath) return false;
+  return (await loadQueue()).some(
+    (a) => a.status === "PENDING" && `${resolveLocalIds(a.path)}/`.startsWith(`${orderPath}/`)
+  );
+}
+
+/** Actions the server refused. The waiter must be told: the kitchen never got them. */
+export async function getFailedActions(): Promise<OfflineAction[]> {
+  return (await loadQueue()).filter((a) => a.status === "FAILED");
+}
+
+/** Put refused actions back in the queue for another try. */
+export async function retryFailedActions(): Promise<void> {
+  const queue = await loadQueue();
+  for (const a of queue) {
+    if (a.status === "FAILED") {
+      a.status = "PENDING";
+      a.retryCount = 0;
+    }
+  }
+  await saveQueue(queue);
 }
 
 /**

@@ -11,6 +11,8 @@ export default defineConfig(({ mode }) => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
+        // The kitchen screen, API and sockets share this address but are not the POS page
+        workbox: { navigateFallbackDenylist: [/^\/kds/, /^\/api/, /^\/socket\.io/] },
         manifest: {
           name: "Gusto's POS",
           short_name: "Gusto's POS",

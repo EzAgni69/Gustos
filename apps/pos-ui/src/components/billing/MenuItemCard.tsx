@@ -147,7 +147,7 @@ export const MenuItemCard: React.FC<MenuItemCardProps> = React.memo(({ item }) =
       </div>
 
       {/* Item Name */}
-      <div className="text-xs font-bold text-text-main group-hover:text-primary-hover line-clamp-2 leading-snug flex-1 mb-2">
+      <div className="text-xs font-bold text-text-main group-hover:text-primary-hover line-clamp-2 leading-snug shrink-0 mb-1">
         {item.name}
       </div>
 
@@ -158,7 +158,7 @@ export const MenuItemCard: React.FC<MenuItemCardProps> = React.memo(({ item }) =
         </div>
 
         {needsCustomizer ? (
-          <span className="text-[10px] text-primary-hover font-mono group-hover:text-text-muted">
+          <span className="hidden 2xl:inline whitespace-nowrap text-[10px] text-primary-hover font-mono group-hover:text-text-muted">
             Tap to customize
           </span>
         ) : !soldOut && item.availableModifiers && item.availableModifiers.length > 0 ? (
@@ -180,7 +180,7 @@ export const MenuItemCard: React.FC<MenuItemCardProps> = React.memo(({ item }) =
             +Mods
           </button>
         ) : (
-          <span className="text-[10px] text-gray-600 font-mono group-hover:text-text-muted">
+          <span className="hidden 2xl:inline whitespace-nowrap text-[10px] text-gray-600 font-mono group-hover:text-text-muted">
             Tap to add
           </span>
         )}

@@ -559,6 +559,57 @@ describe("transactions", () => {
   });
 });
 
+describe("repeated and late requests", () => {
+  const clientOrderId = "11111111-2222-4333-8444-555555555555";
+
+  it("returns the same order when a create is repeated after its answer was lost", () => {
+    const first = orders.createOrder({ orderMode: "TAKEAWAY", clientOrderId })!;
+    const again = orders.createOrder({ orderMode: "TAKEAWAY", clientOrderId })!;
+    expect(again.id).toBe(first.id);
+    expect(db.select().from(schema.orders).all()).toHaveLength(1);
+  });
+
+  it("closes an online order the cloud rejected, but never one already accepted", () => {
+    const webhook = (id: string) => ({
+      onlineOrderId: id,
+      order_id: `Z-${id}`,
+      items: [{ item_name: "Margherita", quantity: 2, unit_price: 200 }],
+    });
+    const late = orders.createOnlineOrderFromWebhook(webhook("late")).order!;
+    const accepted = orders.createOnlineOrderFromWebhook(webhook("accepted")).order!;
+    expect(late.totalAmount).toBeGreaterThan(0);
+    orders.acceptOnlineOrder(accepted.id, "system");
+
+    expect(orders.expireOnlineOrder("late")?.status).toBe("CANCELLED");
+    expect(orders.expireOnlineOrder("accepted")).toBeNull();
+    expect(orders.expireOnlineOrder("unknown")).toBeNull();
+  });
+});
+
+describe("changing a note after the item was fired", () => {
+  it("updates the kitchen ticket and tells the kitchen", () => {
+    const order = dineIn();
+    orders.addItemsToOrder(order.id, [pizza()]);
+    generateKOT(order.id);
+    const item = orders.getOrderById(order.id)!.items[0]!;
+    emitted.events.length = 0;
+
+    orders.updateItemDetails(order.id, item.id, { modifiers: ["No Onion"], notes: "NUT ALLERGY" });
+
+    const saved = orders.getOrderById(order.id)!.items[0]!;
+    expect(saved.notes).toBe("NUT ALLERGY");
+    const ticket = db.select().from(schema.kotItems).where(eq(schema.kotItems.orderItemId, item.id)).get()!;
+    expect(ticket.modifiers).toContain("No Onion");
+    const sent = emitted.events.find((e) => e.name === "kot:modification");
+    expect(JSON.stringify(sent?.data)).toContain("NUT ALLERGY");
+  });
+
+  it("refuses modifiers that are not texts", () => {
+    const order = dineIn();
+    expect(() => orders.addItemsToOrder(order.id, [pizza(1, { modifiers: [{ a: 1 }] })])).toThrow(/list of texts/);
+  });
+});
+
 describe("session tokens", () => {
   it("round-trips, and rejects tampered or expired tokens", () => {
     const { token } = session.issueSessionToken("user-1");

@@ -22,11 +22,11 @@ export const MenuItemGrid: React.FC = () => {
       <div
         {...props}
         ref={ref}
-        className="p-3 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5 content-start"
+        className="p-3 grid grid-cols-[repeat(auto-fill,minmax(130px,1fr))] 2xl:grid-cols-5 gap-2.5 content-start"
       />
     )),
     Item: ({ children, ...props }: any) => (
-      <div {...props} className="h-[105px]">
+      <div {...props} className="h-[120px]">
         {children}
       </div>
     )

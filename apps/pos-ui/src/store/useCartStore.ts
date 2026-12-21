@@ -2,7 +2,6 @@ import { create } from "zustand";
 import { calculateCartTotals, type CartItem, type CartItemAddOn, type CartTotals, type DiscountConfig, type GSTRate } from "@gusto/core-logic";
 import { useMenuStore, type POSMenuItem } from "./useMenuStore";
 import { apiClient } from "../api/client";
-import { db } from "../lib/db";
 import { useUIStore, setModalGuard, type POSModal } from "./useUIStore";
 
 export type OrderMode = "DINE_IN" | "TAKEAWAY" | "DELIVERY" | "QUICK_BILL";
@@ -49,6 +48,8 @@ export interface CartStoreState {
   customer: CustomerInfo | null;
   items: POSCartItem[];
   discount: DiscountConfig | undefined;
+  /** The server already has `discount`, so saving the order need not send it again */
+  discountSaved: boolean;
   isProcessingPayment: boolean;
   isFiringKOT: boolean;
   isSyncingOrder: boolean;
@@ -57,7 +58,8 @@ export interface CartStoreState {
   heldBills: HeldBill[];
 
   // Actions
-  setOrderMode: (mode: OrderMode, tableId?: string | null, tableNumber?: string | null) => void;
+  /** False when the mode could not be changed (the reason is shown to the cashier). */
+  setOrderMode: (mode: OrderMode, tableId?: string | null, tableNumber?: string | null) => Promise<boolean>;
   switchOrderMode: (mode: OrderMode) => void;
   setPaxCount: (count: number) => void;
   setAssignedWaiter: (waiter: string) => void;
@@ -74,7 +76,8 @@ export interface CartStoreState {
   }) => void;
   updateQuantity: (cartItemId: string, delta: number) => void;
   removeItem: (cartItemId: string) => void;
-  setItemModifiers: (cartItemId: string, modifiers: string[], notes?: string) => void;
+  /** False when the server did not take the change (the reason is shown to the cashier). */
+  setItemModifiers: (cartItemId: string, modifiers: string[], notes?: string) => Promise<boolean>;
   setDiscount: (discount: DiscountConfig | undefined) => void;
   clearCart: () => void;
   
@@ -85,9 +88,10 @@ export interface CartStoreState {
   
   // Async Actions
   syncOrderToBackend: (reason?: string) => Promise<string | null>;
-  holdCurrentBill: (reason?: string) => Promise<void>;
+  /** True once the server holds the bill and the cart is cleared; false leaves the cart as it was. */
+  holdCurrentBill: (reason?: string) => Promise<boolean>;
   fetchHeldBills: () => Promise<void>;
-  retrieveHeldBill: (heldBillId: string) => Promise<void>;
+  retrieveHeldBill: (heldBillId: string) => Promise<boolean>;
   loadTableOrder: (tableId: string, tableNumber?: string, orderId?: string) => Promise<boolean>;
   /** Resolves false when nothing was sent (already firing, or Dine-In without a table). */
   fireKOT: () => Promise<boolean>;
@@ -170,6 +174,21 @@ export function blockIfTableMissing(): boolean {
   return true;
 }
 
+/**
+ * Tells the cashier an action did not reach the POS server. Nothing is queued
+ * for later: the bill stays on screen as it was, so they can simply retry.
+ */
+function reportFailure(action: string, err: unknown): void {
+  const reason = err instanceof Error ? err.message : String(err);
+  console.error(`[POS] ${action} failed:`, err);
+  useUIStore.getState().showNotification(`⚠️ ${action} failed: ${reason}`);
+}
+
+/** "Quick Bill" is a counter shortcut: the server and the kitchen treat it as a takeaway. */
+function serverOrderMode(mode: OrderMode): Exclude<OrderMode, "QUICK_BILL"> {
+  return mode === "QUICK_BILL" ? "TAKEAWAY" : mode;
+}
+
 export const useCartStore = create<CartStoreState>((set, get) => ({
   activeOrderId: null,
   orderNumber: null,
@@ -181,6 +200,7 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
   customer: null,
   items: [],
   discount: undefined,
+  discountSaved: false,
   isProcessingPayment: false,
   isFiringKOT: false,
   isSyncingOrder: false,
@@ -209,8 +229,29 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
     });
   },
 
-  setOrderMode: (mode, tableId = null, tableNumber = null) => {
+  setOrderMode: async (mode, tableId = null, tableNumber = null) => {
     const state = get();
+    if (mode === state.orderMode) return true;
+
+    // An order the server already has must change there too, or it stays on its
+    // table and the kitchen plates a parcel.
+    if (state.activeOrderId && !tableId) {
+      if (mode === "DINE_IN") {
+        useUIStore.getState().showNotification("🍽️ This order is already saved. Open a table to start a Dine-In order.");
+        return false;
+      }
+      try {
+        await apiClient(`/orders/${state.activeOrderId}/mode`, {
+          method: "PATCH",
+          body: JSON.stringify({ mode: serverOrderMode(mode) }),
+        });
+      } catch (e) {
+        reportFailure("Changing the order type", e);
+        return false;
+      }
+      return get().retrieveHeldBill(state.activeOrderId);
+    }
+
     const oldTableId = state.tableId;
     const newTableId = mode === "DINE_IN" ? (tableId ?? state.tableId) : null;
     
@@ -226,6 +267,7 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
       tableId: newTableId,
       tableNumber: mode === "DINE_IN" ? (tableNumber ?? state.tableNumber) : null,
     });
+    return true;
   },
 
   setPaxCount: (count) => set({ paxCount: Math.max(1, count) }),
@@ -237,7 +279,7 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
       apiClient(`/orders/${activeOrderId}/customer`, {
         method: "PATCH",
         body: JSON.stringify(customer)
-      }).catch(console.error);
+      }).catch((e) => reportFailure("Saving the customer", e));
     }
   },
 
@@ -350,16 +392,18 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
       // Saved in backend database, but not yet fired to kitchen
       const newQty = item.quantity + delta;
       if (newQty <= 0) {
-        apiClient(`/orders/${activeOrderId}/items/${item.cartItemId}`, { method: "DELETE" })
-          .then(() => get().retrieveHeldBill(activeOrderId))
-          .catch(console.error);
+        get().removeItem(cartItemId);
+        return;
       } else {
         apiClient(`/orders/${activeOrderId}/items/${item.cartItemId}`, {
           method: "PATCH",
           body: JSON.stringify({ quantity: newQty }),
         })
           .then(() => get().retrieveHeldBill(activeOrderId))
-          .catch(console.error);
+          .catch((e) => {
+            set({ items: get().items.map((i) => (i.cartItemId === cartItemId ? { ...i, quantity: item.quantity } : i)) });
+            reportFailure("Changing the quantity", e);
+          });
       }
       const updated = items.map((i) => {
         if (i.cartItemId === cartItemId) {
@@ -401,28 +445,63 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
     if (item.isSaved && activeOrderId) {
       apiClient(`/orders/${activeOrderId}/items/${item.cartItemId}`, { method: "DELETE" })
         .then(() => get().retrieveHeldBill(activeOrderId))
-        .catch(console.error);
+        .catch((e) => {
+          // Still on the server's bill, so it must stay on the screen
+          if (get().activeOrderId === activeOrderId && !get().items.some((i) => i.cartItemId === cartItemId)) {
+            set({ items: [...get().items, item] });
+          }
+          reportFailure("Removing the item", e);
+        });
     }
     
     set({ items: get().items.filter((item) => item.cartItemId !== cartItemId) });
   },
 
-  setItemModifiers: (cartItemId, modifiers, notes) => {
+  setItemModifiers: async (cartItemId, modifiers, notes) => {
+    const { items, activeOrderId } = get();
+    const item = items.find((i) => i.cartItemId === cartItemId);
+    if (!item) return false;
+
+    // The server (and maybe the kitchen) already has this line: change it there,
+    // otherwise an allergy note would only ever exist on this screen.
+    if (item.isSaved && activeOrderId) {
+      try {
+        await apiClient(`/orders/${activeOrderId}/items/${cartItemId}`, {
+          method: "PATCH",
+          body: JSON.stringify({ modifiers, notes: notes ?? "" }),
+        });
+      } catch (e) {
+        reportFailure("Updating the item", e);
+        return false;
+      }
+      await get().retrieveHeldBill(activeOrderId);
+      return true;
+    }
+
     set({
       items: get().items.map((item) =>
         item.cartItemId === cartItemId ? { ...item, modifiers, notes } : item
       ),
     });
+    return true;
   },
 
   setDiscount: (discount) => {
-    set({ discount });
-    const { activeOrderId } = get();
+    const { activeOrderId, discount: previous, discountSaved } = get();
+    set({ discount, discountSaved: false });
     if (activeOrderId) {
       apiClient(`/orders/${activeOrderId}/discount`, {
         method: "PATCH",
         body: JSON.stringify({ discount })
-      }).catch(console.error);
+      })
+        .then(() => {
+          if (get().activeOrderId === activeOrderId && get().discount === discount) set({ discountSaved: true });
+        })
+        .catch((e) => {
+          // The bill would print a different total than the one on screen
+          if (get().activeOrderId === activeOrderId && get().discount === discount) set({ discount: previous, discountSaved });
+          reportFailure("Changing the discount", e);
+        });
     }
   },
 
@@ -451,8 +530,10 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
 
   syncOrderToBackend: async (reason = "Customer parked") => {
     if (blockIfTableMissing()) return null;
-    if (get().isSyncingOrder) {
-      return get().activeOrderId;
+    // A save is already running (KOT then Pay in quick succession): wait for it,
+    // so nobody bills or fires an order whose last items are still on their way.
+    while (get().isSyncingOrder) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
     }
     set({ isSyncingOrder: true });
 
@@ -478,7 +559,7 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
 
       if (!orderId) {
         const payload = {
-          orderMode,
+          orderMode: serverOrderMode(orderMode),
           tableId,
           waiterName: assignedWaiter,
           paxCount,
@@ -499,16 +580,8 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
             return null;
           }
         } catch (err) {
-          console.error("Failed to create order, queuing offline", err);
-          orderId = `local-order-${Date.now()}`;
-          set({ activeOrderId: orderId, orderNumber: `OFFLINE-${orderId.slice(-4)}` });
-          await db.syncQueue.add({
-            action: "CREATE_ORDER",
-            payload: { ...payload, localId: orderId },
-            status: "PENDING",
-            createdAt: new Date().toISOString(),
-            retryCount: 0,
-          });
+          reportFailure("Saving the order", err);
+          return null;
         }
       }
 
@@ -552,27 +625,29 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
               body: JSON.stringify({ items: payload })
             });
           } catch (err) {
-            console.error("Failed to add items to order, queuing offline", err);
-            await db.syncQueue.add({
-              action: "UPDATE_ITEMS",
-              orderId: orderId,
-              payload: { items: payload },
-              status: "PENDING",
-              createdAt: new Date().toISOString(),
-              retryCount: 0,
+            // Put the items back to unsaved so the next attempt sends them again
+            // (the server ignores any it already received, by clientItemId).
+            set({
+              items: get().items.map(i =>
+                unsavedCartIds.has(i.cartItemId) ? { ...i, isSaved: false } : i
+              ),
             });
+            reportFailure("Saving the items", err);
+            return null;
           }
         }
 
         // 3. Sync discount if needed
-        if (discount) {
+        if (discount && !get().discountSaved) {
           try {
             await apiClient(`/orders/${orderId}/discount`, {
               method: "PATCH",
               body: JSON.stringify({ discount })
             });
+            set({ discountSaved: true });
           } catch (e) {
-            console.error("Discount sync failed", e);
+            reportFailure("Saving the discount", e);
+            return null;
           }
         }
 
@@ -587,28 +662,22 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
 
   holdCurrentBill: async (reason = "Customer parked") => {
     const { items } = get();
-    if (items.length === 0) return;
-    if (blockIfTableMissing()) return;
+    if (items.length === 0) return false;
+    if (blockIfTableMissing()) return false;
 
     const orderId = await get().syncOrderToBackend(reason);
-    if (orderId) {
-      try {
-        await apiClient(`/orders/${orderId}/hold`, { method: "POST" });
-      } catch (e) {
-        console.error("Hold order failed, queuing offline", e);
-        await db.syncQueue.add({
-          action: "HOLD_ORDER",
-          orderId: orderId,
-          payload: { reason },
-          status: "PENDING",
-          createdAt: new Date().toISOString(),
-          retryCount: 0,
-        });
-      }
+    // Keep the bill on screen unless the server really holds it.
+    if (!orderId) return false;
+    try {
+      await apiClient(`/orders/${orderId}/hold`, { method: "POST" });
+    } catch (e) {
+      reportFailure("Holding the bill", e);
+      return false;
     }
-    
+
     get().clearCart();
     get().fetchHeldBills(); // Refresh hold list
+    return true;
   },
 
   fetchHeldBills: async () => {
@@ -672,8 +741,11 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
   retrieveHeldBill: async (heldBillId) => {
     // If current cart has unsaved items, hold it first automatically
     if (get().items.length > 0 && get().activeOrderId !== heldBillId && get().items.some(i => !i.isSaved)) {
-      await get().holdCurrentBill("Auto-held during retrieval");
+      if (!(await get().holdCurrentBill("Auto-held during retrieval"))) return false;
     }
+
+    // Refreshing the bill on screen (e.g. the server announced a change to it)
+    const isRefresh = get().activeOrderId === heldBillId;
 
     try {
       const res = await apiClient<{ success: boolean; data: any }>(`/orders/${heldBillId}`);
@@ -701,6 +773,10 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
         const foundTable = tables.find(t => t.id === order.tableId);
         const resolvedTableNumber = foundTable?.tableNumber || order.tableNumber || (order.tableId ? `Table ${order.tableId}` : null);
 
+        // Held or settled while we were asking: bringing it back would put the
+        // next customer's items on this bill.
+        if (isRefresh && get().activeOrderId !== heldBillId) return false;
+
         // Preserve any local unsaved items that haven't been synced to backend yet
         const localUnsavedItems = get().activeOrderId === order.id || !get().activeOrderId
           ? get().items.filter((i) => !i.isSaved)
@@ -717,11 +793,14 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
           customer: order.customerName ? { name: order.customerName, phone: order.customerPhone || "" } : null,
           items: [...mappedItems, ...localUnsavedItems],
           discount: order.discountType ? { type: order.discountType, value: order.discountValue } : undefined,
+          discountSaved: true,
         });
+        return true;
       }
     } catch (e) {
       console.error("Failed to retrieve order", e);
     }
+    return false;
   },
 
   loadTableOrder: async (tableId: string, tableNumber?: string, orderId?: string) => {
@@ -740,7 +819,8 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
     if (items.length > 0 && (isDifferentTable || isDifferentOrder || hasCartWithoutTable)) {
       if (items.some(i => !i.isSaved)) {
         // Has unsaved items — auto-hold/save current bill before switching
-        await get().holdCurrentBill("Auto-held during table switch");
+        // and stay on it if that fails: its items exist nowhere else.
+        if (!(await get().holdCurrentBill("Auto-held during table switch"))) return false;
       }
       if (currentTableId) {
         import("../hooks/useSocket").then(({ getSocket }) => {
@@ -822,21 +902,8 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
         await apiClient(`/orders/${orderId}/kot`, { method: "POST", body: JSON.stringify({}) });
         await get().retrieveHeldBill(orderId);
       } catch (e) {
-        const errMsg = e instanceof Error ? e.message : String(e);
-        // Only queue offline if it is a network failure, not a 400 validation error like "No items to send to kitchen"
-        if (!errMsg.includes("No items to send") && !errMsg.includes("HTTP Error:")) {
-          console.error("Failed to fire KOT, queuing offline", e);
-          await db.syncQueue.add({
-            action: "FIRE_KOT",
-            orderId: orderId,
-            payload: {},
-            status: "PENDING",
-            createdAt: new Date().toISOString(),
-            retryCount: 0,
-          });
-        } else {
-          await get().retrieveHeldBill(orderId);
-        }
+        reportFailure("Sending the KOT", e);
+        return false;
       }
       return true;
     } finally {
@@ -913,6 +980,41 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
     const preCheckoutTableId = get().tableId;
     const preCheckoutOrderMode = get().orderMode;
 
+    // Print, free the table and clear the screen once the bill is really paid
+    const finishPaid = async (paidOrderId: string, invoiceNumber?: string) => {
+      let printed = false;
+      try {
+        await apiClient(`/print/bill/${paidOrderId}`, {
+          method: "POST",
+          body: JSON.stringify({ source: "pos" }),
+        });
+        printed = true;
+      } catch (printError) {
+        console.error("Failed to print bill", printError);
+      }
+      
+      // Release table BEFORE clearing cart (using captured pre-checkout values)
+      if (preCheckoutOrderMode === "DINE_IN" && preCheckoutTableId) {
+        try {
+          const { useTableStore } = await import("./useTableStore");
+          useTableStore.getState().setTableStatus(preCheckoutTableId, "VACANT");
+        } catch {} // Table store update is best-effort
+        import("../hooks/useSocket").then(({ getSocket }) => {
+          getSocket().emit("table:unlock", { tableId: preCheckoutTableId });
+        }).catch(() => {});
+      }
+      
+      set({ isProcessingPayment: false });
+      get().clearCart();
+      
+      // Fetch fresh table data from server to ensure sync
+      import("./useTableStore").then(({ useTableStore }) => {
+        useTableStore.getState().fetchTables();
+      }).catch(() => {});
+      
+      return { success: true, printed, invoiceNumber };
+    };
+
     const orderId = await get().syncOrderToBackend("Checkout");
     if (!orderId) {
       set({ isProcessingPayment: false });
@@ -928,62 +1030,21 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
         body: JSON.stringify(payload)
       });
       
-      if (res.success) {
-        let printed = false;
-        try {
-          await apiClient(`/print/bill/${res.data?.orderId || orderId}`, {
-            method: "POST",
-            body: JSON.stringify({ source: "pos" }),
-          });
-          printed = true;
-        } catch (printError) {
-          console.error("Failed to print bill", printError);
-        }
-        
-        // Release table BEFORE clearing cart (using captured pre-checkout values)
-        if (preCheckoutOrderMode === "DINE_IN" && preCheckoutTableId) {
-          try {
-            const { useTableStore } = await import("./useTableStore");
-            useTableStore.getState().setTableStatus(preCheckoutTableId, "VACANT");
-          } catch {} // Table store update is best-effort
-          import("../hooks/useSocket").then(({ getSocket }) => {
-            getSocket().emit("table:unlock", { tableId: preCheckoutTableId });
-          }).catch(() => {});
-        }
-        
-        set({ isProcessingPayment: false });
-        get().clearCart();
-        
-        // Fetch fresh table data from server to ensure sync
-        import("./useTableStore").then(({ useTableStore }) => {
-          useTableStore.getState().fetchTables();
-        }).catch(() => {});
-        
-        return { success: true, printed, invoiceNumber: res.data?.invoiceNumber };
-      }
+      if (res.success) return await finishPaid(res.data?.orderId || orderId, res.data?.invoiceNumber);
       set({ isProcessingPayment: false });
       return { success: false, printed: false, error: "Checkout was not accepted by the server." };
     } catch (e) {
-      console.error("Failed to checkout, queuing offline", e);
-      
-      // Release table even in offline mode
-      if (preCheckoutOrderMode === "DINE_IN" && preCheckoutTableId) {
-        import("./useTableStore").then(({ useTableStore }) => {
-          useTableStore.getState().setTableStatus(preCheckoutTableId, "VACANT");
-        }).catch(() => {});
-      }
-      
-      await db.syncQueue.add({
-        action: "CHECKOUT",
-        orderId: orderId,
-        payload,
-        status: "PENDING",
-        createdAt: new Date().toISOString(),
-        retryCount: 0,
-      });
+      // The payment may have gone through and only the answer got lost. Ask before
+      // telling the cashier to take the money again.
+      const settled = await apiClient<{ success: boolean; data: { invoiceNumber?: string; isPaid?: boolean } }>(
+        `/orders/${orderId}/invoice`
+      ).catch(() => null);
+      if (settled?.data?.isPaid) return finishPaid(orderId, settled.data.invoiceNumber);
+
+      // Not paid: the table stays occupied and the bill stays open for a retry.
+      console.error("[POS] Checkout failed:", e);
       set({ isProcessingPayment: false });
-      get().clearCart();
-      return { success: true, printed: false, invoiceNumber: `OFFLINE-${orderId.slice(-4)}` };
+      return { success: false, printed: false, error: e instanceof Error ? e.message : String(e) };
     }
   },
 

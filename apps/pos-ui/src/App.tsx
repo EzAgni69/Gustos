@@ -29,7 +29,6 @@ import { DayHistoryModal } from "./components/modals/DayHistoryModal";
 import { PastOrdersModal } from "./components/modals/PastOrdersModal";
 import { LoginScreen } from "./components/auth/LoginScreen";
 import { useSocket } from "./hooks/useSocket";
-import { useOfflineSync } from "./hooks/useOfflineSync";
 
 export function App() {
   const { isAuthenticated } = useAuthStore();
@@ -37,7 +36,6 @@ export function App() {
   // Activate global Petpooja F-Key shortcuts listener
   useKeyboardShortcuts();
   useSocket();
-  useOfflineSync();
 
   const { activeView, setOnlineStatus } = useUIStore();
   const { fetchMenu } = useMenuStore();

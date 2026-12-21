@@ -190,14 +190,13 @@ export function queueOrderSnapshot(orderId: string, force = false): boolean {
   if (pending) {
     const pendingHash = parseJson<{ snapshotHash?: string }>(pending.payload)?.snapshotHash;
     if (pendingHash === snapshotHash && !force) return false;
-    db.update(schema.syncOutbox)
-      .set({ payload, status: "PENDING", retryCount: 0, lastError: null })
-      .where(eq(schema.syncOutbox.id, pending.id))
-      .run();
-    return true;
+    // Replace it with a new event instead of changing it in place: it may be on
+    // its way right now, or have arrived with its answer lost. The cloud ignores
+    // an event id it has already seen, so the newer state needs its own.
+    db.delete(schema.syncOutbox).where(eq(schema.syncOutbox.id, pending.id)).run();
+  } else if (getPushedHash(orderId) === snapshotHash && !force) {
+    return false;
   }
-
-  if (getPushedHash(orderId) === snapshotHash && !force) return false;
 
   db.insert(schema.syncOutbox)
     .values({

@@ -13,10 +13,12 @@ export const LoginScreen: React.FC = () => {
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
 
   // Staff list for the "who is signing in" chips. If it cannot be loaded the
-  // screen still works with PIN-only sign-in.
+  // screen still works with PIN-only sign-in. On a new computer the staff arrive
+  // from the cloud a few seconds after this screen, so an empty list is retried.
   useEffect(() => {
+    if (staff.length > 0) return;
     let cancelled = false;
-    apiClient<{ success: boolean; data: { id: string; name: string; role: string }[] }>("/auth/users", {
+    const load = () => apiClient<{ success: boolean; data: { id: string; name: string; role: string }[] }>("/auth/users", {
       requireAuth: false,
     })
       .then((res) => {
@@ -31,10 +33,13 @@ export const LoginScreen: React.FC = () => {
         if (last && list.some((u) => u.id === last)) setSelectedUserId(last);
       })
       .catch(() => {});
+    void load();
+    const retry = setInterval(load, 5_000);
     return () => {
       cancelled = true;
+      clearInterval(retry);
     };
-  }, []);
+  }, [staff.length]);
 
   const handleKeyPress = (key: string) => {
     if (error) setError("");

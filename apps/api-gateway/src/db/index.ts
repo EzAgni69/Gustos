@@ -28,6 +28,10 @@ const client = postgres(DATABASE_URL, {
   max: 10, // Connection pool size
   idle_timeout: 20,
   connect_timeout: 10,
+  // Queries wait while a lost connection is retried. The driver's own pauses grow
+  // to 20 s each, which leaves people watching a spinner long after the database
+  // went away, and again after it came back.
+  backoff: (attempt) => Math.min(0.1 * 2 ** attempt, 1),
   types: {
     numeric: {
       to: 1700,

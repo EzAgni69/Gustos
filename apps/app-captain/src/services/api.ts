@@ -6,7 +6,7 @@
  */
 
 import { API } from "../config/constants";
-import { enqueueOfflineAction, resolveLocalIds } from "../lib/offlineQueue";
+import { enqueueOfflineAction, mustWaitForQueue, resolveLocalIds } from "../lib/offlineQueue";
 import type { MenuAddOn } from "@gusto/core-logic";
 
 let baseUrl = "";
@@ -113,10 +113,11 @@ async function request<T = unknown>(
       headers,
       signal: controller.signal,
     });
-  } catch (err) {
-    // Timed out or unreachable — both mean "offline" to the caller
-    if ((err as Error)?.name === "AbortError") throw new NetworkError("Network request failed (timeout)");
-    throw err;
+  } catch {
+    // fetch only rejects when no answer came back: unreachable or timed out.
+    // Don't look at the error itself — its type and wording differ between
+    // React Native's fetch and Expo's, and change between SDK versions.
+    throw new NetworkError();
   } finally {
     clearTimeout(timer);
   }
@@ -150,17 +151,17 @@ async function request<T = unknown>(
  * Check if an error is a network error (device offline / Wi-Fi dead zone).
  */
 function isNetworkError(err: unknown): boolean {
-  if (err instanceof NetworkError) return true;
-  if (err instanceof TypeError) {
-    const msg = err.message.toLowerCase();
-    return (
-      msg.includes("network request failed") ||
-      msg.includes("failed to fetch") ||
-      msg.includes("network error") ||
-      msg.includes("load failed")
-    );
-  }
-  return false;
+  return err instanceof NetworkError;
+}
+
+/**
+ * Like request(), for actions on an order that can be queued. If earlier actions
+ * on the same order are still queued, this one must line up behind them: sent
+ * now it would reach the server before its items, or before the order exists.
+ */
+async function requestInOrder<T = unknown>(path: string, options: RequestInit = {}): Promise<ApiResponse<T>> {
+  if (await mustWaitForQueue(path)) throw new NetworkError("Waiting for earlier actions to sync");
+  return request<T>(path, options);
 }
 
 // ─── Health Check ───
@@ -180,7 +181,7 @@ export async function checkHealth(): Promise<HealthResponse> {
     if (!res.ok) throw new Error(`POS server responded with ${res.status}`);
     return await res.json();
   } catch (err) {
-    if ((err as Error)?.name === "AbortError") {
+    if (controller.signal.aborted) {
       throw new Error("POS server did not respond. Check the IP address and Wi-Fi.");
     }
     throw err;
@@ -442,6 +443,8 @@ export interface CreateOrderInput {
   waiterName?: string;
   paxCount?: number;
   notes?: string;
+  /** Client-generated UUID for the order; makes a repeated create return the same order */
+  clientOrderId?: string;
 }
 
 export interface AddItemAddOn {
@@ -466,8 +469,11 @@ export interface AddItemInput {
 }
 
 export async function createOrder(
-  input: CreateOrderInput
+  rawInput: CreateOrderInput
 ): Promise<OrderResponse> {
+  // If the server saves the order but its answer is lost, the retry carries the
+  // same id and gets that order back instead of creating a second one
+  const input = { ...rawInput, clientOrderId: rawInput.clientOrderId ?? generateClientId() };
   try {
     const res = await request<OrderResponse>(API.ORDERS.CREATE, {
       method: "POST",
@@ -541,7 +547,7 @@ export async function addItemsToOrder(
     clientItemId: (item as AddItemInput & { clientItemId?: string }).clientItemId ?? generateClientId(),
   }));
   try {
-    const res = await request<OrderResponse>(API.ORDERS.ADD_ITEMS(orderId), {
+    const res = await requestInOrder<OrderResponse>(API.ORDERS.ADD_ITEMS(orderId), {
       method: "POST",
       body: JSON.stringify({ items }),
     });
@@ -621,7 +627,7 @@ export async function fireKOT(
   station?: string
 ): Promise<FireKOTResponse> {
   try {
-    const res = await request<FireKOTResponse>(API.KOT.FIRE(orderId), {
+    const res = await requestInOrder<FireKOTResponse>(API.KOT.FIRE(orderId), {
       method: "POST",
       body: JSON.stringify({ itemIds, station }),
     });
@@ -637,7 +643,7 @@ export async function fireKOT(
 
 export async function holdOrder(orderId: string): Promise<OrderResponse> {
   try {
-    const res = await request<OrderResponse>(API.ORDERS.HOLD(orderId), {
+    const res = await requestInOrder<OrderResponse>(API.ORDERS.HOLD(orderId), {
       method: "POST",
     });
     return res.data;
@@ -759,7 +765,7 @@ export async function checkoutOrder(
   input: CheckoutInput
 ): Promise<CheckoutResponse> {
   try {
-    const res = await request<CheckoutResponse>(API.ORDERS.CHECKOUT(orderId), {
+    const res = await requestInOrder<CheckoutResponse>(API.ORDERS.CHECKOUT(orderId), {
       method: "POST",
       body: JSON.stringify(input),
     });

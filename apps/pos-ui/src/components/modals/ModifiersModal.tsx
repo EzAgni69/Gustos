@@ -39,8 +39,9 @@ export const ModifiersModal: React.FC = () => {
     }
   };
 
-  const handleSave = () => {
-    setItemModifiers(cartItem.cartItemId, selectedMods, customNotes);
+  const handleSave = async () => {
+    // Keep the dialog (and what was typed) open if it could not be saved
+    if (!(await setItemModifiers(cartItem.cartItemId, selectedMods, customNotes))) return;
     closeModal();
     showNotification(`🏷️ Modifiers updated for ${cartItem.menuItemName}`);
   };

@@ -135,10 +135,8 @@ router.get("/users", (_req, res) => {
     .where(eq(schema.localUsers.isActive, true))
     .all();
 
-  // Deduplicate by user name to avoid duplicate chips in login screen
-  const uniqueUsers = Array.from(new Map(users.map((u) => [u.name, u])).values());
-
-  res.json({ success: true, data: uniqueUsers });
+  // Two people can share a name: every account is listed, or one could not sign in
+  res.json({ success: true, data: users });
 });
 
 export { router as authRoutes };

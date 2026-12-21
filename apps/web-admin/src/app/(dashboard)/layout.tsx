@@ -33,6 +33,7 @@ import { PageErrorBoundary } from "@/components/shared/PageErrorBoundary";
 import { SocketProvider } from "@/lib/socket-context";
 import { QuickNav, AlertsBell } from "@/components/shared/HeaderTools";
 import { UplinkIndicator } from "@/components/shared/UplinkIndicator";
+import { ServerStatusBanner } from "@/components/shared/ServerStatusBanner";
 
 const sidebarNavItems = [
   {
@@ -276,6 +277,8 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
               </div>
             </div>
           </header>
+
+          <ServerStatusBanner />
 
           {/* Page Content */}
           <div className="flex-1 p-4 sm:p-6 lg:p-8 overflow-auto">

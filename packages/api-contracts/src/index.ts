@@ -1007,6 +1007,8 @@ export const zomatoWebhookOrderSchema = z.object({
     address: z.string().optional(),
   }).optional(),
   items: z.array(z.object({
+    /** The aggregator's own item id — matched against the outlet's menu mappings */
+    item_id: z.union([z.string(), z.number()]).transform(String).optional(),
     name: z.string(),
     quantity: z.number().int().positive(),
     price: z.number(),

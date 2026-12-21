@@ -52,6 +52,8 @@ interface CloudCommand {
 }
 
 let isPulling = false;
+/** A command was announced while we were already fetching: that fetch may have missed it */
+let pullAgain = false;
 
 function headers(): Record<string, string> {
   const h: Record<string, string> = { "Content-Type": "application/json" };
@@ -142,7 +144,11 @@ export const applyCloudCommand = atomicFn(function applyCloudCommand(cmd: CloudC
  * Fetch pending ERP commands for this outlet, apply them and acknowledge.
  */
 export async function pullCloudCommands(): Promise<number> {
-  if (!CLOUD_SYNC_ENABLED || !OUTLET_ID || isPulling) return 0;
+  if (!CLOUD_SYNC_ENABLED || !OUTLET_ID) return 0;
+  if (isPulling) {
+    pullAgain = true;
+    return 0;
+  }
   isPulling = true;
   try {
     const res = await fetch(
@@ -183,5 +189,9 @@ export async function pullCloudCommands(): Promise<number> {
     return 0; // cloud unreachable — retried on the next poll
   } finally {
     isPulling = false;
+    if (pullAgain) {
+      pullAgain = false;
+      void pullCloudCommands();
+    }
   }
 }

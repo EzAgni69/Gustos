@@ -4,16 +4,18 @@ import { useUIStore } from "../store/useUIStore";
 import { useTableStore, type TableStatus } from "../store/useTableStore";
 import { useCartStore } from "../store/useCartStore";
 import { useMenuStore } from "../store/useMenuStore";
+import { useAuthStore } from "../store/useAuthStore";
+import { useOnlineOrderStore } from "../store/useOnlineOrderStore";
+import { SERVER_URL } from "../lib/server-url";
 
-const socketUrl = (import.meta as any).env?.VITE_API_URL?.replace("/api", "") || "http://localhost:8080";
-const socket: Socket = io(socketUrl, {
+const socket: Socket = io(SERVER_URL, {
   autoConnect: false,
 });
 
 export const getSocket = (): Socket => socket;
 
 export const useSocket = (): Socket => {
-  const { setOnlineStatus, openOnlineOrderModal } = useUIStore();
+  const { setOnlineStatus } = useUIStore();
   const { fetchTables, setTableStatus, setTableLock } = useTableStore();
   const { activeOrderId, retrieveHeldBill } = useCartStore();
 
@@ -23,6 +25,12 @@ export const useSocket = (): Socket => {
     socket.on("connect", () => {
       setOnlineStatus(true);
       socket.emit("join:pos");
+      // Anything that changed while we were disconnected was never announced to us
+      if (useAuthStore.getState().isAuthenticated) {
+        fetchTables();
+        useMenuStore.getState().fetchMenu();
+        useOnlineOrderStore.getState().fetchPending();
+      }
     });
 
     socket.on("disconnect", () => {
@@ -78,7 +86,7 @@ export const useSocket = (): Socket => {
     });
 
     socket.on("online-order:received", (data: any) => {
-      openOnlineOrderModal(data);
+      useOnlineOrderStore.getState().add(data);
     });
 
     socket.on("order:updated", (data: any) => {
@@ -99,14 +107,25 @@ export const useSocket = (): Socket => {
           );
       }
       const updatedOrderId = data?.orderId || data?.order?.id;
+      // Answered on another counter, or timed out in the cloud
+      if (updatedOrderId && (data.type === "ONLINE_ORDER_ACCEPTED" || data.type === "ONLINE_ORDER_REJECTED")) {
+        useOnlineOrderStore.getState().remove(updatedOrderId);
+      }
       const currentCart = useCartStore.getState();
       if (
         updatedOrderId &&
         currentCart.activeOrderId === updatedOrderId &&
         !currentCart.isSyncingOrder &&
-        !currentCart.isFiringKOT
+        !currentCart.isFiringKOT &&
+        !currentCart.isProcessingPayment // our own payment clears the screen itself
       ) {
-        currentCart.retrieveHeldBill(updatedOrderId);
+        const closed: Record<string, string> = { ORDER_COMPLETED: "paid", ORDER_CANCELLED: "cancelled" };
+        if (closed[data.type] && !currentCart.items.some((i) => !i.isSaved)) {
+          currentCart.clearCart();
+          useUIStore.getState().showNotification(`ℹ️ Order ${data.orderNumber ?? ""} was ${closed[data.type]} on another device.`);
+        } else {
+          currentCart.retrieveHeldBill(updatedOrderId);
+        }
       }
       fetchTables();
     });
@@ -174,7 +193,7 @@ export const useSocket = (): Socket => {
       socket.off("sync:tables-updated");
       socket.disconnect();
     };
-  }, [setOnlineStatus, fetchTables, setTableLock, openOnlineOrderModal]);
+  }, [setOnlineStatus, fetchTables, setTableLock]);
 
   return socket;
 };

@@ -267,29 +267,37 @@ export const PaymentModal: React.FC = () => {
 
   // ── Keyboard handler ──
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    // Don't intercept typing in inputs
-    const target = e.target as HTMLElement;
-    if (target.tagName === "INPUT" || target.tagName === "TEXTAREA") {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        handleSettle();
-      }
-      return;
-    }
-
     if (e.key === "Enter") {
       e.preventDefault();
       handleSettle();
+      return;
     }
+    // Don't intercept typing in text boxes. Amount boxes only take digits, and the
+    // cursor starts in one, so the C / R / U / S keys must work from there.
+    const target = e.target as HTMLElement;
+    const isTextBox = target.tagName === "TEXTAREA" || (target.tagName === "INPUT" && (target as HTMLInputElement).type !== "number");
+    if (isTextBox || e.metaKey) return;
+
     if (e.key === "Escape") {
       e.preventDefault();
       closeModal();
     }
-    // Mode switching only when not in input
-    if (e.key.toLowerCase() === "c" && !e.ctrlKey && !e.altKey) setTenderMode("CASH");
-    if (e.key.toLowerCase() === "r" && !e.ctrlKey && !e.altKey) setTenderMode("CARD");
-    if (e.key.toLowerCase() === "u" && !e.ctrlKey && !e.altKey) setTenderMode("UPI");
-    if (e.key.toLowerCase() === "s" && !e.ctrlKey && !e.altKey) setTenderMode("SPLIT");
+    if (e.key.toLowerCase() === "c" && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      setTenderMode("CASH");
+    }
+    if (e.key.toLowerCase() === "r" && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      setTenderMode("CARD");
+    }
+    if (e.key.toLowerCase() === "u" && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      setTenderMode("UPI");
+    }
+    if (e.key.toLowerCase() === "s" && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      setTenderMode("SPLIT");
+    }
   };
 
   if (activeModal !== "PAYMENT") return null;
@@ -354,7 +362,7 @@ export const PaymentModal: React.FC = () => {
         )}
 
         {/* ═══ Grand Total Banner ═══ */}
-        <div className="bg-gradient-to-r from-orange-900/40 via-gray-900 to-gray-900 border-b border-border px-6 py-4 flex items-center justify-between shrink-0">
+        <div className="bg-primary/10 border-b border-border px-6 py-4 flex items-center justify-between shrink-0">
           <div>
             <div className="text-xs font-bold text-text-muted tracking-wider uppercase">
               Total Payable

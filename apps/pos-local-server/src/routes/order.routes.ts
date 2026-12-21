@@ -11,6 +11,7 @@ import {
   listOrders,
   addItemsToOrder,
   updateItemQuantity,
+  updateItemDetails,
   removeItem,
   applyDiscount,
   attachCustomer,
@@ -168,17 +169,18 @@ router.post("/:id/items", (req, res) => {
 
 /**
  * PATCH /api/orders/:id/items/:itemId
- * Update an item's quantity.
+ * Update an item's quantity, or its kitchen modifiers / note.
  */
 router.patch("/:id/items/:itemId", (req, res) => {
   try {
-    const { quantity } = req.body as { quantity: number };
-    const order = updateItemQuantity(
-      req.params.id!,
-      req.params.itemId!,
-      quantity,
-      req.currentUser?.id
-    );
+    const { quantity, modifiers, notes } = req.body as { quantity?: number; modifiers?: unknown; notes?: unknown };
+    const { id, itemId } = req.params as { id: string; itemId: string };
+    const order = atomic(() => {
+      const detailsOnly = quantity === undefined && (modifiers !== undefined || notes !== undefined);
+      const changed = detailsOnly ? null : updateItemQuantity(id, itemId, quantity as number, req.currentUser?.id);
+      if (modifiers === undefined && notes === undefined) return changed;
+      return updateItemDetails(id, itemId, { modifiers, notes }, req.currentUser?.id);
+    });
     res.json({ success: true, data: order, message: "Item updated" });
   } catch (err: unknown) {
     if (respondIfApprovalRequired(err, req, res, { reason: "Quantity reduced after the KOT was sent" })) return;

@@ -14,9 +14,12 @@ export const HoldBillsModal: React.FC = () => {
 
   if (activeModal !== "HOLD_BILLS") return null;
 
-  const handleRetrieve = (id: string, orderNumber?: string) => {
-    retrieveHeldBill(id);
+  const handleRetrieve = async (id: string, orderNumber?: string) => {
     closeModal();
+    if (!(await retrieveHeldBill(id))) {
+      showNotification("⚠️ Could not open that bill. Please try again.");
+      return;
+    }
     showNotification(`▶️ Retrieved bill #${orderNumber || id.slice(-6)} back into active cart.`);
   };
 

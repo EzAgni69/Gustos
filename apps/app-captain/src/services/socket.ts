@@ -11,6 +11,13 @@ import { drainOfflineQueue } from "../lib/offlineQueue";
 import { getAuthToken } from "./api";
 
 let socket: Socket | null = null;
+let drainTimer: ReturnType<typeof setInterval> | null = null;
+
+/**
+ * A request can time out while the socket stays connected, so a reconnect alone
+ * is not enough to get the queue moving. Costs nothing while it is empty.
+ */
+const DRAIN_INTERVAL_MS = 5_000;
 
 /** Payload of the app-local KOT_READY_FOR_PICKUP event. */
 export interface KotReadyForPickup {
@@ -31,13 +38,19 @@ const listeners = new Map<string, Set<EventCallback>>();
  * Connect to the POS server.
  */
 export function connectSocket(serverUrl: string, userId?: string | null): void {
-  if (socket?.connected) {
-    socket.disconnect();
-  }
+  // Also when not connected: the old one would keep trying in the background
+  disconnectSocket();
 
   const url = serverUrl.startsWith("http")
     ? serverUrl
     : `http://${serverUrl}`;
+
+  const drain = () => {
+    drainOfflineQueue(url, { userId, token: getAuthToken() }).catch(err => {
+      console.error("[Socket.IO] Error draining offline queue:", err);
+    });
+  };
+  drainTimer = setInterval(drain, DRAIN_INTERVAL_MS);
 
   socket = io(url, {
     reconnection: true,
@@ -53,9 +66,7 @@ export function connectSocket(serverUrl: string, userId?: string | null): void {
     socket?.emit(SOCKET_EVENTS.JOIN_CAPTAIN);
     
     // Drain offline queue on connect/reconnect
-    drainOfflineQueue(url, { userId, token: getAuthToken() }).catch(err => {
-      console.error("[Socket.IO] Error draining offline queue:", err);
-    });
+    drain();
   });
 
   socket.on("disconnect", (reason) => {
@@ -126,6 +137,8 @@ export function connectSocket(serverUrl: string, userId?: string | null): void {
  * Disconnect from the POS server.
  */
 export function disconnectSocket(): void {
+  if (drainTimer) clearInterval(drainTimer);
+  drainTimer = null;
   socket?.disconnect();
   socket = null;
 }

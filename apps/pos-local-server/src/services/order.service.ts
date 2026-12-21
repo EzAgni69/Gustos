@@ -28,7 +28,7 @@ import {
   emitOrderItemsMoved,
   emitOnlineOrderReceived,
 } from "../socket/events.js";
-import { cancelKOT, generateModificationKOT } from "./kot.service.js";
+import { cancelKOT, generateModificationKOT, kitchenModifiers } from "./kot.service.js";
 import { captureUndoSnapshot, clearUndoStack } from "./undo.service.js";
 import { assertDeletionAllowed, orderHasReachedKitchen, withDeletionApproval } from "./deletion-approval.service.js";
 import { platformMarkerLabel } from "./order-channel.js";
@@ -36,6 +36,8 @@ import { platformMarkerLabel } from "./order-channel.js";
 // ─── Types ───
 
 export interface CreateOrderInput {
+  /** Client-generated UUID for the order; a repeat with the same id returns that order */
+  clientOrderId?: string;
   orderMode: "DINE_IN" | "TAKEAWAY" | "DELIVERY" | "ONLINE";
   tableId?: string;
   waiterId?: string;
@@ -249,6 +251,13 @@ export const createOrder = atomicFn(function createOrder(input: CreateOrderInput
     throw new Error("tokenNumbers must be an array");
   }
 
+  // A create repeated after its answer was lost: hand back the order it made
+  const clientOrderId =
+    typeof input.clientOrderId === "string" && CLIENT_ITEM_ID_RE.test(input.clientOrderId) ? input.clientOrderId : undefined;
+  if (clientOrderId && db.select({ id: schema.orders.id }).from(schema.orders).where(eq(schema.orders.id, clientOrderId)).get()) {
+    return getOrderById(clientOrderId);
+  }
+
   // If dine-in, check if there is already an active order on this table to prevent duplicates
   if (input.orderMode === "DINE_IN" && input.tableId) {
     const existingOrder = db
@@ -273,7 +282,7 @@ export const createOrder = atomicFn(function createOrder(input: CreateOrderInput
     }
   }
 
-  const id = uuid();
+  const id = clientOrderId ?? uuid();
   const orderNumber = getNextOrderNumber();
   const now = new Date().toISOString();
 
@@ -542,6 +551,21 @@ export const rejectOnlineOrder = atomicFn(function rejectOnlineOrder(orderId: st
 });
 
 /**
+ * The cloud gave up waiting for this outlet to answer and rejected the order.
+ * Close the local draft so nobody accepts and cooks an order that is gone.
+ * Returns null when it was already answered here.
+ */
+export function expireOnlineOrder(onlineOrderId: string) {
+  const draft = db
+    .select({ id: schema.orders.id, notes: schema.orders.notes })
+    .from(schema.orders)
+    .where(and(eq(schema.orders.orderMode, "ONLINE"), eq(schema.orders.status, "DRAFT")))
+    .all()
+    .find((o) => getOnlineOrderId(o.notes) === onlineOrderId);
+  return draft ? rejectOnlineOrder(draft.id, "Not answered in time — rejected by the cloud", "system") : null;
+}
+
+/**
  * List orders with optional filters.
  */
 export function listOrders(filters?: {
@@ -649,6 +673,9 @@ export const addItemsToOrder = atomicFn(function addItemsToOrder(
     }
     if (item.modifiers !== undefined && item.modifiers !== null && !Array.isArray(item.modifiers)) {
       throw new Error(`${label}: modifiers must be an array`);
+    }
+    if (item.modifiers?.some((m) => typeof m !== "string")) {
+      throw new Error(`${label}: modifiers must be a list of texts`);
     }
     if (item.addOns !== undefined && item.addOns !== null) {
       if (!Array.isArray(item.addOns)) throw new Error(`${label}: addOns must be an array`);
@@ -825,6 +852,78 @@ export const updateItemQuantity = atomicFn(function updateItemQuantity(
   recalculateOrderTotals(orderId);
 
   logEvent(orderId, "ITEM_QUANTITY_UPDATED", { itemId, oldQuantity: oldQty, quantity }, userId);
+
+  const updated = getOrderById(orderId);
+  emitOrderUpdated({ type: "ITEM_UPDATED", order: updated });
+  return updated;
+});
+
+/**
+ * Change an item's kitchen modifiers and note. If it was already fired, the
+ * kitchen gets a correction slip and the ticket on the KDS is updated.
+ */
+export const updateItemDetails = atomicFn(function updateItemDetails(
+  orderId: string,
+  itemId: string,
+  details: { modifiers?: unknown; notes?: unknown },
+  userId?: string
+) {
+  requireOpenOrder(orderId, "change items");
+  const item = requireOrderItem(orderId, itemId);
+  if (item.status === "VOIDED") throw new Error("Cannot update a voided item");
+
+  const oldModifiers = safeJsonArray<string>(item.modifiers) ?? [];
+  let modifiers = oldModifiers;
+  if (details.modifiers !== undefined) {
+    if (!Array.isArray(details.modifiers) || details.modifiers.some((m) => typeof m !== "string")) {
+      throw new Error("modifiers must be a list of texts");
+    }
+    modifiers = [...new Set((details.modifiers as string[]).map((m) => m.trim().slice(0, 100)).filter(Boolean))].slice(0, 50);
+  }
+  let notes = item.notes;
+  if (details.notes !== undefined) {
+    if (details.notes !== null && typeof details.notes !== "string") throw new Error("notes must be text");
+    notes = (details.notes as string | null)?.trim().slice(0, 500) || null;
+  }
+
+  const modifiersChanged = JSON.stringify(modifiers) !== JSON.stringify(oldModifiers);
+  const notesChanged = notes !== (item.notes ?? null);
+  if (!modifiersChanged && !notesChanged) return getOrderById(orderId);
+
+  const modifiersJson = modifiers.length > 0 ? JSON.stringify(modifiers) : null;
+  db.update(schema.orderItems)
+    .set({ modifiers: modifiersJson, notes })
+    .where(eq(schema.orderItems.id, itemId))
+    .run();
+
+  if (item.kotId) {
+    const forKitchen = kitchenModifiers({ modifiers: modifiersJson, addOns: item.addOns });
+    db.update(schema.kotItems)
+      .set({ modifiers: forKitchen.length > 0 ? JSON.stringify(forKitchen) : null })
+      .where(and(eq(schema.kotItems.kotId, item.kotId), eq(schema.kotItems.orderItemId, itemId)))
+      .run();
+    generateModificationKOT(
+      orderId,
+      [
+        ...(modifiersChanged
+          ? [{
+              orderItemId: itemId,
+              changeType: "MODIFIER_CHANGE" as const,
+              oldValue: oldModifiers.join(", ") || "none",
+              newValue: modifiers.join(", ") || "none",
+            }]
+          : []),
+        ...(notesChanged
+          ? [{ orderItemId: itemId, changeType: "NOTE_CHANGE" as const, oldValue: item.notes ?? "none", newValue: notes ?? "none" }]
+          : []),
+      ],
+      undefined,
+      userId
+    );
+  }
+
+  db.update(schema.orders).set({ updatedAt: new Date().toISOString() }).where(eq(schema.orders.id, orderId)).run();
+  logEvent(orderId, "ITEM_DETAILS_UPDATED", { itemId, menuItemName: item.menuItemName, modifiers, notes }, userId);
 
   const updated = getOrderById(orderId);
   emitOrderUpdated({ type: "ITEM_UPDATED", order: updated });

@@ -351,10 +351,11 @@ export const OrderCart: React.FC = () => {
       {/* ─── Bottom Action Bar (Hold F3, Fire KOT, Split, Settle F12) ─── */}
       <div className="bg-surface border-t border-border p-3 grid grid-cols-3 gap-2">
         <button
-          onClick={() => {
+          onClick={async () => {
             if (items.length > 0) {
-              holdCurrentBill("Customer parked bill (F3)");
-              showNotification("⏸️ Order parked on hold. Screen cleared.");
+              if (await holdCurrentBill("Customer parked bill (F3)")) {
+                showNotification("⏸️ Order parked on hold. Screen cleared.");
+              }
             } else {
               openModal("HOLD_BILLS");
             }

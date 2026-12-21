@@ -1,3 +1,4 @@
+import { API_BASE_URL } from "../lib/server-url";
 import { create } from "zustand";
 
 export type POSView = "BILLING" | "TABLES";
@@ -23,7 +24,6 @@ export type POSModal =
   | "PRINTER"
   | "SYNC_QUEUE"
   | "BILL_PREVIEW"
-  | "ONLINE_ORDER"
   | "ITEM_CUSTOMIZER"
   | "VOID_ITEM"
   | "DAY_HISTORY"
@@ -69,7 +69,6 @@ export interface UIStoreState {
   voidItemTarget: VoidTargetData | null;
   customizerItemId: string | null; // menuItem.id currently open in the customizer
   billPreviewData: BillPreviewData | null;
-  incomingOnlineOrder: any | null;
   notification: string | null;
   isOnline: boolean;
   serverIp: string | null;
@@ -80,7 +79,6 @@ export interface UIStoreState {
   openVoidModal: (target: VoidTargetData) => void;
   openItemCustomizer: (menuItemId: string) => void;
   openBillPreview: (data?: BillPreviewData | null) => void;
-  openOnlineOrderModal: (order: any) => void;
   closeModal: () => void;
   showNotification: (message: string) => void;
   setOnlineStatus: (online: boolean) => void;
@@ -94,7 +92,6 @@ export const useUIStore = create<UIStoreState>((set) => ({
   voidItemTarget: null,
   customizerItemId: null,
   billPreviewData: null,
-  incomingOnlineOrder: null,
   notification: null,
   serverIp: null,
   isOnline: false, // Default: Local server offline mode active
@@ -129,12 +126,6 @@ export const useUIStore = create<UIStoreState>((set) => ({
       billPreviewData: data,
     }),
 
-  openOnlineOrderModal: (order) =>
-    set({
-      activeModal: "ONLINE_ORDER",
-      incomingOnlineOrder: order,
-    }),
-
   closeModal: () =>
     set({
       activeModal: "NONE",
@@ -142,7 +133,6 @@ export const useUIStore = create<UIStoreState>((set) => ({
       voidItemTarget: null,
       customizerItemId: null,
       billPreviewData: null,
-      incomingOnlineOrder: null,
     }),
 
   showNotification: (message) => {
@@ -156,8 +146,7 @@ export const useUIStore = create<UIStoreState>((set) => ({
 
   fetchServerIp: async () => {
     try {
-      // Assuming pos-local-server runs on port 8080 or is accessible via relative path in production
-      const res = await fetch("http://localhost:8080/api/system/network");
+      const res = await fetch(`${API_BASE_URL}/system/network`);
       if (res.ok) {
         const data = await res.json();
         if (data.ipAddresses && data.ipAddresses.length > 0) {

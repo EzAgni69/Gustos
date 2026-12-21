@@ -223,13 +223,23 @@ export const TableMapView: React.FC = () => {
     // Lock the table for us
     getSocket().emit("table:lock", { tableId: table.id, lockedBy: currentUserName });
 
+    // The previous bill could not be saved, so the cart stayed on it
+    const stayedOnOldBill = () => {
+      if (useCartStore.getState().tableId === table.id) return false;
+      getSocket().emit("table:unlock", { tableId: table.id });
+      setActiveView("BILLING");
+      return true;
+    };
+
     if (table.status === "VACANT") {
       await loadTableOrder(table.id, table.tableNumber);
+      if (stayedOnOldBill()) return;
       setActiveView("BILLING");
       showNotification(`🍽️ Seating table: ${table.tableNumber}. Ready for order taking.`);
     } else {
       showNotification(`⏳ Loading bill for table ${table.tableNumber}...`);
       const hasOrder = await loadTableOrder(table.id, table.tableNumber, table.currentOrderId);
+      if (stayedOnOldBill()) return;
       setActiveView("BILLING");
       if (hasOrder) {
         showNotification(`📍 Loaded active bill for table ${table.tableNumber} (#${table.orderNumber || "Active"}).`);

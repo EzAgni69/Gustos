@@ -1,0 +1,27 @@
+{
+  "name": "@gusto/pos-desktop",
+  "productName": "Gusto POS",
+  "version": "1.1.0",
+  "private": true,
+  "description": "Gusto POS desktop app",
+  "author": "Gusto",
+  "main": "dist/main.cjs",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "start": "node scripts/build.mjs && electron .",
+    "prepare-resources": "node scripts/prepare-resources.mjs",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src/",
+    "clean": "rm -rf dist .turbo"
+  },
+  "devDependencies": {
+    "@gusto/eslint-config": "workspace:*",
+    "@gusto/tsconfig": "workspace:*",
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.8.0",
+    "vitest": "^5.0.5"
+  }
+}

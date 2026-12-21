@@ -1,7 +1,7 @@
 import { io, Socket } from "socket.io-client";
 import { getUnsyncedEvents, pushToCloud } from "./sync.service.js";
 import { emitOrderUpdated } from "../socket/events.js";
-import { createOnlineOrderFromWebhook, acceptOnlineOrder } from "./order.service.js";
+import { createOnlineOrderFromWebhook, acceptOnlineOrder, expireOnlineOrder } from "./order.service.js";
 import { pullFromCloud } from "./cloud-sync.service.js";
 import { generateKOT } from "./kot.service.js";
 import { pullCloudCommands } from "./cloud-commands.service.js";
@@ -110,6 +110,14 @@ export function initRealtimeUplink() {
         console.error(`[Realtime Uplink] Error processing online order:`, err);
       }
     }
+    else if (data.eventType === "ONLINE_ORDER_AUTO_REJECTED" && typeof data.payload?.onlineOrderId === "string") {
+      try {
+        const expired = expireOnlineOrder(data.payload.onlineOrderId);
+        if (expired) console.warn(`[Realtime Uplink] Online order ${expired.orderNumber} was not answered in time — closed`);
+      } catch (err) {
+        console.error(`[Realtime Uplink] Error closing expired online order:`, err);
+      }
+    }
   });
 
   socket.on("disconnect", () => {
@@ -142,7 +150,7 @@ async function sendHeartbeat(): Promise<void> {
         latencyMs: lastLatencyMs,
         pendingUploads: counts.pending + counts.failed,
         deadUploads: counts.dead,
-        posVersion: process.env.npm_package_version ?? "0.1.0",
+        posVersion: process.env.GUSTO_POS_VERSION || "dev",
       }),
       signal: AbortSignal.timeout(10_000),
     });

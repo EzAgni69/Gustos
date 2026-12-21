@@ -34,6 +34,13 @@ export function useKeyboardShortcuts() {
         }
       }
 
+      // A table sheet, booking form or online order is on top: keys must not act on
+      // the bill behind it. (Dialogs opened through openModal handle their own keys.)
+      if (activeModal === "NONE" && document.querySelector('[aria-modal="true"]')) {
+        if (/^F\d+$/.test(e.key)) e.preventDefault();
+        return;
+      }
+
       // If typing inside an input and no Alt/F-key pressed, let standard typing work
       if (isInputFocused && !e.altKey && !e.ctrlKey && !e.key.startsWith("F")) {
         return;
@@ -80,8 +87,9 @@ export function useKeyboardShortcuts() {
         }
         const currentCart = useCartStore.getState();
         if (currentCart.items.length > 0) {
-          currentCart.holdCurrentBill("Customer parked bill (F3)");
-          showNotification("⏸️ Order parked on hold. Screen cleared for next customer.");
+          if (await currentCart.holdCurrentBill("Customer parked bill (F3)")) {
+            showNotification("⏸️ Order parked on hold. Screen cleared for next customer.");
+          }
         } else {
           openModal("HOLD_BILLS");
         }
@@ -108,7 +116,8 @@ export function useKeyboardShortcuts() {
       if (e.key === "F4" || (e.altKey && e.key.toLowerCase() === "z")) {
         e.preventDefault();
         if (activeModal === "DISCOUNT") closeModal();
-        else openModal("DISCOUNT");
+        else if (items.length > 0) openModal("DISCOUNT");
+        else showNotification("⚠️ Add items to the bill before giving a discount.");
         return;
       }
 
@@ -227,18 +236,15 @@ export function useKeyboardShortcuts() {
       // ─── Alt+D / Alt+X / Alt+V : Order Mode Switching ───
       if (e.altKey && e.key.toLowerCase() === "d") {
         e.preventDefault();
-        useCartStore.getState().setOrderMode("DINE_IN");
-        showNotification("🍽️ Mode switched: Dine-In");
+        if (await useCartStore.getState().setOrderMode("DINE_IN")) showNotification("🍽️ Mode switched: Dine-In");
       }
       if (e.altKey && e.key.toLowerCase() === "x") {
         e.preventDefault();
-        useCartStore.getState().setOrderMode("TAKEAWAY");
-        showNotification("🛍️ Mode switched: Takeaway / Pick-up");
+        if (await useCartStore.getState().setOrderMode("TAKEAWAY")) showNotification("🛍️ Mode switched: Takeaway / Pick-up");
       }
       if (e.altKey && e.key.toLowerCase() === "v") {
         e.preventDefault();
-        useCartStore.getState().setOrderMode("DELIVERY");
-        showNotification("🛵 Mode switched: Online Delivery");
+        if (await useCartStore.getState().setOrderMode("DELIVERY")) showNotification("🛵 Mode switched: Online Delivery");
       }
     };
 

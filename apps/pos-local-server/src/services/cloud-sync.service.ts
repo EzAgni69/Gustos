@@ -31,6 +31,8 @@ const CLOUD_SYNC_ENABLED =
 
 let syncIntervalHandle: ReturnType<typeof setInterval> | null = null;
 let isSyncing = false;
+/** The ERP changed something while we were already fetching: that fetch may have missed it */
+let syncAgain = false;
 let consecutiveFailures = 0;
 const MAX_SILENT_FAILURES = 3; // After this many failures, go silent
 let hasLoggedOfflineMode = false;
@@ -161,7 +163,7 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
   }
 
   if (isSyncing) {
-    console.log("[CloudSync] Sync already in progress, skipping...");
+    if (fullSync) syncAgain = true;
     return null;
   }
 
@@ -670,6 +672,10 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
     return null;
   } finally {
     isSyncing = false;
+    if (syncAgain) {
+      syncAgain = false;
+      void pullFromCloud(true);
+    }
   }
 }
 

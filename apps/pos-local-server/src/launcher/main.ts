@@ -1,5 +1,5 @@
 /**
- * Gusto POS — Launcher (start-pos.bat / start-pos.sh run this)
+ * Gusto POS — Launcher (the desktop app, start-pos.bat and start-pos.sh run this)
  *
  *   1. Asks the cloud which POS version this branch should run and, if it is
  *      newer, downloads it (checked against its SHA-256) and installs it —
@@ -219,7 +219,10 @@ function startServer(state: LauncherState): void {
 
   child = spawn(process.execPath, [path.join(ROOT, "server", "dist", "index.js")], {
     cwd: ROOT,
-    stdio: "inherit",
+    // The extra channel carries "shutdown": Windows has no signals, so kill()
+    // there would end the server without closing the database
+    stdio: ["inherit", "inherit", "inherit", "ipc"],
+    windowsHide: true,
     env: { ...process.env, GUSTO_POS_ROOT: ROOT, GUSTO_POS_VERSION: version ?? "", GUSTO_POS_LAUNCHER: "1" },
   });
   log(`POS ${version ?? ""} started (pid ${child.pid})`);
@@ -282,13 +285,26 @@ function startServer(state: LauncherState): void {
 }
 
 function stop(): void {
+  if (stopping) return;
   stopping = true;
-  if (child) child.kill("SIGINT");
-  else process.exit(0);
-  setTimeout(() => process.exit(0), 10_000).unref();
+  if (!child) process.exit(0);
+  if (process.platform === "win32" && child.connected) child.send("shutdown", () => undefined);
+  else child.kill("SIGINT");
+  // Never leave a server behind holding the port
+  setTimeout(() => {
+    child?.kill("SIGKILL");
+    process.exit(0);
+  }, 10_000).unref();
 }
 process.on("SIGINT", stop);
 process.on("SIGTERM", stop);
+// Started by the desktop app: stop when it asks, or when it is gone
+if (process.send) {
+  process.on("message", (message) => {
+    if (message === "shutdown") stop();
+  });
+  process.on("disconnect", stop);
+}
 
 // ─── Main ───
 async function main(): Promise<void> {
@@ -299,6 +315,7 @@ async function main(): Promise<void> {
     // Opening time: get anything new before the POS starts (bounded so a slow
     // connection never keeps the restaurant waiting)
     await Promise.race([checkAndStage(state), new Promise((r) => setTimeout(r, 60_000))]);
+    if (stopping) return;
     installIfStaged(state);
   } else {
     log("Automatic updates are off (POS_AUTO_UPDATE=false)");

@@ -56,10 +56,11 @@ export const BottomToolbar: React.FC = () => {
       label: "Hold / Retrieve",
       icon: "⏸️",
       color: "bg-highlight hover:bg-highlight-hover border-highlight text-text-inverse font-bold",
-      action: () => {
+      action: async () => {
         if (items.length > 0) {
-          holdCurrentBill("Customer parked bill (F3)");
-          showNotification("⏸️ Order parked on hold. Screen cleared for next customer.");
+          if (await holdCurrentBill("Customer parked bill (F3)")) {
+            showNotification("⏸️ Order parked on hold. Screen cleared for next customer.");
+          }
         } else {
           openModal("HOLD_BILLS");
         }
@@ -71,7 +72,10 @@ export const BottomToolbar: React.FC = () => {
       label: "Discount",
       icon: "🏷️",
       color: "bg-surface-hover hover:bg-surface-hover border-border-hover text-text-main",
-      action: () => openModal("DISCOUNT"),
+      action: () =>
+        items.length > 0
+          ? openModal("DISCOUNT")
+          : showNotification("⚠️ Add items to the bill before giving a discount."),
     },
     {
       key: "F5",
@@ -200,7 +204,7 @@ export const BottomToolbar: React.FC = () => {
         <button
           key={btn.key}
           onClick={btn.action}
-          className={`flex flex-col md:flex-row items-center justify-center gap-1 md:gap-2 px-2.5 py-1.5 rounded-lg border text-[11px] font-medium transition-all shrink-0 active:scale-95 ${btn.color}`}
+          className={`flex flex-1 min-[1880px]:flex-none flex-col min-[1880px]:flex-row items-center justify-center gap-0.5 min-[1880px]:gap-2 px-1 min-[1880px]:px-2.5 py-1 min-[1880px]:py-1.5 rounded-lg border text-[11px] font-medium transition-all min-w-[68px] active:scale-95 ${btn.color}`}
           title={`${btn.label} [Key: ${btn.key} or ${btn.alt}]`}
         >
           <div className="flex items-center gap-1">
@@ -209,7 +213,7 @@ export const BottomToolbar: React.FC = () => {
             </span>
             <span>{btn.icon}</span>
           </div>
-          <span className="whitespace-nowrap tracking-tight">{btn.label}</span>
+          <span className="text-center leading-tight min-[1880px]:whitespace-nowrap tracking-tight">{btn.label}</span>
         </button>
       ))}
     </footer>

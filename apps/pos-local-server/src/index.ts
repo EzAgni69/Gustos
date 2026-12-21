@@ -62,7 +62,7 @@ const io = new SocketIOServer(httpServer, {
 });
 
 const PORT = Number(process.env.PORT ?? process.env.POS_LOCAL_PORT ?? 8080);
-const SERVER_VERSION = "0.1.0";
+const SERVER_VERSION = process.env.GUSTO_POS_VERSION || "dev";
 
 // ─── Middleware ───
 app.disable("x-powered-by");
@@ -390,6 +390,14 @@ setRestartForUpdate(() => shutdown("INSTALL_UPDATE", INSTALL_UPDATE_EXIT_CODE));
 
 process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));
+// The launcher asks this way on Windows, which has no signals. Losing the
+// launcher also stops the server, so none is left behind holding the port.
+if (process.env.GUSTO_POS_LAUNCHER === "1" && process.send) {
+  process.on("message", (message) => {
+    if (message === "shutdown") shutdown("launcher request");
+  });
+  process.on("disconnect", () => shutdown("launcher gone"));
+}
 process.on("unhandledRejection", (reason) => {
   console.error("[Server] Unhandled promise rejection:", reason);
 });

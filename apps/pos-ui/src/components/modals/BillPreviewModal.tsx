@@ -3,6 +3,15 @@ import { useCartStore } from "../../store/useCartStore";
 import { useUIStore } from "../../store/useUIStore";
 import { apiClient } from "../../api/client";
 
+interface OutletDetails {
+  outletName: string;
+  address: string | null;
+  phone: string | null;
+  gstNumber: string | null;
+  fssaiLicenseNo: string | null;
+  greetingMessage: string | null;
+}
+
 export const BillPreviewModal: React.FC = () => {
   const { activeModal, closeModal, openModal, billPreviewData, showNotification } = useUIStore();
   const {
@@ -19,6 +28,15 @@ export const BillPreviewModal: React.FC = () => {
 
   const [isPrinting, setIsPrinting] = useState(false);
   const modalRef = useRef<HTMLDivElement>(null);
+  const [outlet, setOutlet] = useState<OutletDetails | null>(null);
+
+  // Read each time: the owner may have changed the branch's details in the ERP
+  useEffect(() => {
+    if (activeModal !== "BILL_PREVIEW") return;
+    apiClient<{ data: OutletDetails }>("/print/outlet")
+      .then((res) => setOutlet(res.data))
+      .catch(() => undefined);
+  }, [activeModal]);
 
   // Focus modal on open for keyboard navigation
   useEffect(() => {
@@ -169,11 +187,11 @@ export const BillPreviewModal: React.FC = () => {
                 </div>
 
                 <div className="font-extrabold text-base tracking-tight text-black pt-1">
-                  Gusto's Pizzeria
+                  {outlet?.outletName ?? "Gusto's Pizzeria"}
                 </div>
                 <div className="text-[11px] text-neutral-600 leading-tight">
-                  Shop 4, Ground Floor, Food Street, City Center<br />
-                  Phone: +91 98765 43210
+                  {outlet?.address && <div>{outlet.address}</div>}
+                  {outlet?.phone && <div>Phone: {outlet.phone}</div>}
                 </div>
               </div>
 
@@ -296,10 +314,10 @@ export const BillPreviewModal: React.FC = () => {
                 <div className="font-bold text-neutral-800">
                   {isPaid ? "Paid via Cash / UPI" : "Payment Pending"}
                 </div>
-                <div>GSTIN: 27AABCG1234F1Z5</div>
-                <div>FSSAI Lic No: 11521000000123</div>
+                {outlet?.gstNumber && <div>GSTIN: {outlet.gstNumber}</div>}
+                {outlet?.fssaiLicenseNo && <div>FSSAI Lic No: {outlet.fssaiLicenseNo}</div>}
                 <div className="font-semibold text-neutral-800 pt-1">
-                  Thank You! Visit Again!
+                  {outlet?.greetingMessage || "Thank You! Visit Again!"}
                 </div>
                 <div className="text-[9px] text-neutral-400 pt-0.5">
                   *** Powered by Gusto's ERP ***

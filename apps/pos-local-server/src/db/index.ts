@@ -43,6 +43,8 @@ export function initializeDatabase(): void {
 
   const candidates = [
     path.resolve(__dirname, "../../../../packages/db-schema/drizzle/local"),
+    // Built server started from the repo (apps/pos-local-server/dist/index.js)
+    path.resolve(__dirname, "../../../packages/db-schema/drizzle/local"),
     path.resolve(__dirname, "../../packages/db-schema/drizzle/local"),
     path.resolve(__dirname, "../packages/db-schema/drizzle/local"),
     path.resolve(__dirname, "../server/db-schema/drizzle/local"),

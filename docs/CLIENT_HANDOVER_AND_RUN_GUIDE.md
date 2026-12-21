@@ -86,6 +86,24 @@ Clients receive **four self-contained packages**:
 
 ## 3. Step-by-Step Setup & How to Run All Services
 
+### Gusto POS for Windows (`gusto-pos-setup-<version>.exe`, same file for every branch)
+
+One app that replaces `start-pos.bat` and the browser. Node.js is not needed. Windows 10 or 11, 64-bit.
+
+1. If the POS already runs on this computer, close its black window. Remove any Startup shortcut to `start-pos.bat`.
+2. Run the installer and allow it to make changes. Windows may say "Windows protected your PC" because the
+   installer is not code-signed: choose **More info → Run anyway**.
+3. On the first start choose:
+   - **Gusto POS already runs here:** pick the folder with `start-pos.bat`. Settings, orders and bills are copied;
+     the old folder is left as it was. **Never start the old one again**: two POS programs would then be selling separately.
+   - **This is a new POS computer:** enter the outlet ID and POS key from ERP → Outlets.
+
+- **Menu:** press **Alt**. It has full screen (Ctrl+Shift+F), kitchen display, start with the computer, log and POS folder.
+- **Updates** install themselves as before. The installer is only needed again when we say so.
+- **Data and settings** are in `%LOCALAPPDATA%\Gusto POS\pos` (`data`, `.env`) and stay there if the app is uninstalled.
+  Always use the same Windows account.
+- **Printers** are set in that `.env`, as before. Restart the POS after changing it.
+
 ### Package 1: Gusto POS Desktop & Local Server (`gusto-pos-<branch>.zip`, one per branch)
 
 This package is the central nerve center for local restaurant operations. It runs the local server and hosts both the Cashier Billing UI and the Kitchen KDS UI.

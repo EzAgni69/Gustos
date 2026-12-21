@@ -147,6 +147,15 @@ function buildOrderBill(orderId: string, duplicate = false) {
 }
 
 /**
+ * GET /api/print/outlet
+ * What this branch prints at the top and bottom of its bills, for the on-screen preview.
+ */
+router.get("/outlet", (_req, res) => {
+  const { outletName, address, phone, gstNumber, fssaiLicenseNo, greetingMessage } = getOutletConfig();
+  res.json({ success: true, data: { outletName, address, phone, gstNumber, fssaiLicenseNo, greetingMessage } });
+});
+
+/**
  * POST /api/print/bill/:orderId
  * Print a bill for POS or captain app.
  * Body: { source?: "pos" | "captain" }

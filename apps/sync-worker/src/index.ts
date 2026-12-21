@@ -887,16 +887,23 @@ const webhookWorker = new Worker(
       // Phase 2: Menu Mapping Engine
       const mappedItems = [];
       for (const item of Array.isArray(payload?.items) ? payload.items : []) {
-        const mapping = await db.query.aggregatorMenuMappings.findFirst({
-          where: and(
-            eq(schema.aggregatorMenuMappings.provider, "ZOMATO"),
-            eq(schema.aggregatorMenuMappings.aggregatorItemId, String(item.item_id)),
-            eq(schema.aggregatorMenuMappings.outletId, outletId)
-          ),
-        });
+        const mapping = item.item_id
+          ? await db.query.aggregatorMenuMappings.findFirst({
+              where: and(
+                eq(schema.aggregatorMenuMappings.provider, "ZOMATO"),
+                eq(schema.aggregatorMenuMappings.aggregatorItemId, String(item.item_id)),
+                eq(schema.aggregatorMenuMappings.outletId, outletId)
+              ),
+            })
+          : undefined;
 
+        // The webhook names these name / price / instructions; the POS reads
+        // item_name / unit_price / special_instructions.
         mappedItems.push({
           ...item,
+          item_name: item.name,
+          unit_price: item.price,
+          special_instructions: item.instructions,
           pos_mapped_id: mapping?.posMenuItemId || null,
         });
       }

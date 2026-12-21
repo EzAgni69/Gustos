@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; script-src 'self'" />
+    <title>Set up Gusto POS</title>
+    <style>
+      * { box-sizing: border-box; }
+      body { margin: 0; padding: 28px 36px; font: 15px "Segoe UI", system-ui, sans-serif; color: #1c1917; background: #fff; }
+      header { display: flex; align-items: center; gap: 14px; margin-bottom: 20px; }
+      header img { width: 48px; height: 48px; }
+      h1 { font-size: 22px; margin: 0; }
+      fieldset { border: 0; padding: 0; margin: 0 0 18px; }
+      legend { font-weight: 600; padding: 0; margin-bottom: 8px; }
+      .choice { display: flex; gap: 10px; padding: 12px; border: 1px solid #d6d3d1; border-radius: 8px; margin-bottom: 8px; }
+      .choice:has(input:checked) { border-color: #b91c1c; background: #fef2f2; }
+      .choice small, .hint { display: block; color: #57534e; font-size: 13px; }
+      .field { display: block; margin-bottom: 14px; font-weight: 600; }
+      .field input { display: block; width: 100%; margin-top: 6px; padding: 10px; font: inherit; font-weight: 400; border: 1px solid #a8a29e; border-radius: 6px; }
+      .check { display: block; margin-bottom: 8px; }
+      button { font: inherit; padding: 10px 18px; border-radius: 6px; border: 1px solid #a8a29e; background: #fff; }
+      button[type="submit"] { width: 100%; padding: 13px; font-weight: 600; color: #fff; background: #b91c1c; border-color: #b91c1c; margin-top: 10px; }
+      button:disabled { opacity: 0.6; }
+      :focus-visible { outline: 2px solid #1d4ed8; outline-offset: 2px; }
+      #folder { margin: 8px 0 0; overflow-wrap: anywhere; font-size: 13px; }
+      #error { color: #b91c1c; margin: 12px 0 0; min-height: 1.4em; }
+      [hidden] { display: none; }
+    </style>
+  </head>
+  <body>
+    <header><img src="icon.png" alt="" /><h1>Set up Gusto POS</h1></header>
+    <form id="form">
+      <fieldset>
+        <legend>What is on this computer now?</legend>
+        <label class="choice"><input type="radio" name="mode" value="import" checked />
+          <span>Gusto POS already runs here<small>Moves its settings, orders and bills into this app.</small></span></label>
+        <label class="choice"><input type="radio" name="mode" value="new" />
+          <span>This is a new POS computer<small>Downloads the branch's menu, tables and staff. Needs internet.</small></span></label>
+      </fieldset>
+      <div id="import">
+        <p class="hint" style="margin-top: 0">Close the old POS window first, then choose the folder that contains start-pos.bat.</p>
+        <button type="button" id="choose">Choose folder…</button>
+        <p id="folder"></p>
+      </div>
+      <div id="new" hidden>
+        <label class="field">Outlet ID <span class="hint">ERP → Outlets</span><input id="outletId" autocomplete="off" spellcheck="false" /></label>
+        <label class="field">POS key <span class="hint">ERP → Outlets → POS key</span><input id="posKey" type="password" autocomplete="off" /></label>
+      </div>
+      <div style="margin-top: 18px">
+        <label class="check"><input type="checkbox" id="startWithComputer" checked /> Open when the computer starts</label>
+        <label class="check"><input type="checkbox" id="fullScreen" checked /> Use the full screen</label>
+      </div>
+      <button type="submit" id="submit">Start Gusto POS</button>
+      <p id="error" role="alert"></p>
+    </form>
+    <script src="setup.js"></script>
+  </body>
+</html>

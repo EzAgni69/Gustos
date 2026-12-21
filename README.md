@@ -94,6 +94,15 @@ pnpm clean        # Clean all build artifacts
 - The outlet keeps billing with no internet. Sales queue locally and upload in order when the link returns;
   the ERP's **Outlets → Edge Sync Monitor** shows each outlet's connection and backlog.
 
+**POS desktop app (`apps/pos-desktop`)**
+
+- Electron window around the same launcher and server as the `start-pos.bat` package, on its own bundled Node.js.
+- `./scripts/build-pos-desktop.sh` builds the Windows installer into `dist-packages/desktop/out` (add `mac` for a test build).
+- The "POS desktop installer" GitHub workflow builds it on Windows, installs it and checks it starts. Run it by hand to
+  test a branch; a `pos-v*` tag also adds the installer to that release.
+- POS updates reach the app through the normal releases. A new installer is needed only when `apps/pos-desktop` or the
+  bundled Node.js / better-sqlite3 (`scripts/prepare-resources.mjs`) changes.
+
 ## Database Migration Strategy (CI/CD)
 
 For consistent and safe database schemas across environments:

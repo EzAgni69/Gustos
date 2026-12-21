@@ -1,3 +1,5 @@
+import { reportServerDown } from "./server-status";
+
 export function getApiBaseUrl(): string {
   const envUrl = process.env.NEXT_PUBLIC_API_URL;
   if (envUrl && envUrl.trim() !== "") {
@@ -71,7 +73,9 @@ export async function apiFetch<T>(
     });
     clearTimeout(timeoutId);
 
-    const data = await res.json();
+    // A proxy in front of a dead server answers with an HTML error page
+    const data = await res.json().catch(() => null);
+    if (res.status >= 500 || data === null) reportServerDown();
 
     if (res.status === 401 && typeof window !== "undefined" && !endpoint.includes("/auth/")) {
       // Clear cookie and redirect to login if unauthenticated
@@ -82,13 +86,14 @@ export async function apiFetch<T>(
     if (!res.ok) {
       return {
         success: false,
-        message: data.message || `Request failed with status ${res.status}`,
+        message: data?.message || `Request failed with status ${res.status}`,
       };
     }
 
-    return data as ApiResponse<T>;
+    return data ?? { success: false, message: "Unexpected response from the server" };
   } catch (err) {
     clearTimeout(timeoutId);
+    reportServerDown();
     if (err instanceof DOMException && err.name === "AbortError") {
       return {
         success: false,
@@ -97,7 +102,7 @@ export async function apiFetch<T>(
     }
     return {
       success: false,
-      message: err instanceof Error ? err.message : "Network error occurred",
+      message: "Can't reach the server. Check your internet connection and try again.",
     };
   }
 }

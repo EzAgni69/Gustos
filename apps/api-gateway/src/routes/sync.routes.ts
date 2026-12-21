@@ -313,6 +313,10 @@ export async function syncRoutes(fastify: FastifyInstance) {
     const parsedSince = since ? new Date(since) : null;
     const sinceDate = parsedSince && !Number.isNaN(parsedSince.getTime()) ? parsedSince : null;
 
+    // Taken before reading: an edit saved while we read is then sent again next
+    // time instead of falling between two pulls and never reaching the POS.
+    const now = new Date().toISOString();
+
     // 1. Menu Categories (modified since)
     const menuCategories = await db
       .select()
@@ -375,8 +379,6 @@ export async function syncRoutes(fastify: FastifyInstance) {
       requireDeletionApproval: outlet.requireDeletionApproval,
       billPrefix: outlet.billPrefix ?? null,
     };
-
-    const now = new Date().toISOString();
 
     return reply.send(
       success(
