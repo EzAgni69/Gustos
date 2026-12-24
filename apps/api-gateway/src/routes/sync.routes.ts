@@ -15,15 +15,24 @@ import type { OutletSyncStatus } from "@gusto/api-contracts";
 import { getOrganizationId, requireMinRole } from "../middleware/auth.js";
 import { inBranch } from "../utils/branch-scope.js";
 import { success, error } from "../utils/response.js";
-import { posSyncQueue } from "../config/queue.js";
+import { posSyncQueue, queued } from "../config/queue.js";
 import { db } from "../db/index.js";
 import { loadAddOnGroups } from "../services/addon.service.js";
 import * as schema from "@gusto/db-schema/cloud";
 import { HEAD_OFFICE_POS_ROLES, countBranches } from "../utils/branch-staff.js";
+import { saveTillJobs, tillJob, type TillJob } from "../services/till-inbox.js";
+import { lockFor } from "../utils/locks.js";
 import { authenticatePos, header, isUuid } from "../utils/pos-auth.js";
 
 const MAX_EVENTS_PER_PUSH = 200;
 const KNOWN_EVENT_TYPE = /^[A-Z][A-Z0-9_]{2,63}$/;
+
+/** A till's time stamp. One the database cannot store would make it send the same event for ever. */
+function tillTime(value: unknown): string {
+  const time = typeof value === "string" ? new Date(value) : null;
+  const year = time?.getUTCFullYear() ?? NaN;
+  return year >= 2000 && year < 2100 ? time!.toISOString() : new Date().toISOString();
+}
 
 function safeJson(text: string): unknown {
   try {
@@ -62,7 +71,8 @@ export async function syncRoutes(fastify: FastifyInstance) {
     const ctx = await authenticatePos(request, reply, claimedOutletId);
     if (!ctx) return reply;
 
-    const jobs = [];
+    const jobs: TillJob[] = [];
+    const arrivedAt = Date.now();
     for (const raw of events) {
       const event = raw as { id?: unknown; eventType?: unknown; payload?: unknown; localTimestamp?: unknown };
       if (
@@ -82,27 +92,25 @@ export async function syncRoutes(fastify: FastifyInstance) {
         return reply.status(403).send(error("Event outlet does not match the authenticated outlet"));
       }
 
-      const localTimestamp =
-        typeof event.localTimestamp === "string" && !Number.isNaN(Date.parse(event.localTimestamp))
-          ? event.localTimestamp
-          : new Date().toISOString();
-
-      jobs.push({
-        name: event.eventType,
-        data: {
-          eventType: event.eventType,
-          // Tenant identity is always the server-verified one, never the client's claim
-          payload: { ...payload, outletId: ctx.outletId, organizationId: ctx.organizationId },
-          localTimestamp,
-          ctx,
-        },
-        // The POS outbox id makes a re-sent event (lost response, retry) a no-op
-        opts: typeof event.id === "string" && event.id.length <= 64 ? { jobId: `pos-${event.id}` } : undefined,
-      });
+      jobs.push(
+        tillJob(
+          ctx.outletId,
+          typeof event.id === "string" && event.id.length > 0 && event.id.length <= 64 ? event.id : undefined,
+          {
+            eventType: event.eventType,
+            // Tenant identity is always the server-verified one, never the client's claim
+            payload: { ...payload, outletId: ctx.outletId, organizationId: ctx.organizationId },
+            localTimestamp: tillTime(event.localTimestamp),
+            ctx,
+          },
+          arrivedAt
+        )
+      );
     }
 
     if (jobs.length > 0) {
-      await posSyncQueue.addBulk(jobs);
+      await saveTillJobs(ctx.outletId, jobs);
+      await queued(posSyncQueue.addBulk(jobs));
     }
 
     return reply.send(
@@ -222,7 +230,11 @@ export async function syncRoutes(fastify: FastifyInstance) {
       .where(eq(schema.posHeartbeats.outletId, ctx.outletId))
       .returning({ id: schema.posHeartbeats.id });
     if (updated.length === 0) {
-      await db.insert(schema.posHeartbeats).values({ outletId: ctx.outletId, ...values });
+      await db.transaction(async (tx) => {
+        await lockFor(tx, "heartbeat", ctx.outletId);
+        const known = await tx.$count(schema.posHeartbeats, eq(schema.posHeartbeats.outletId, ctx.outletId));
+        if (known === 0) await tx.insert(schema.posHeartbeats).values({ outletId: ctx.outletId, ...values });
+      });
     }
 
     return reply.send(success({ serverTime: now.toISOString() }));

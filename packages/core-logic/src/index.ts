@@ -258,15 +258,63 @@ export interface CartTotals {
   totalQuantity: number;
 }
 
-/** Gross value of one cart line: (unit price × quantity) + add-ons. */
+/**
+ * Gross value of one cart line: (unit price + add-ons) × quantity.
+ * An add-on's quantity is per unit of the item ("2 pizzas, each with 1 extra
+ * cheese"), which is what the customizer prices and what the kitchen is told.
+ */
 export function calculateLineGross(item: Pick<CartItem, "unitPrice" | "quantity" | "addOns">): number {
   let total = roundCurrency(item.unitPrice * item.quantity);
   if (item.addOns) {
     for (const addOn of item.addOns) {
-      total += roundCurrency(addOn.unitPrice * addOn.quantity);
+      total += roundCurrency(addOn.unitPrice * addOn.quantity * item.quantity);
     }
   }
   return roundCurrency(total);
+}
+
+/** What one line of a bill comes to on a screen; add-ons may still be the saved JSON text. */
+export function lineAmount(item: { unitPrice: number; quantity: number; addOns?: unknown }): number {
+  let addOns: unknown = item.addOns;
+  if (typeof addOns === "string") {
+    try {
+      addOns = JSON.parse(addOns);
+    } catch {
+      addOns = null;
+    }
+  }
+  return calculateLineGross({
+    unitPrice: Number(item.unitPrice) || 0,
+    quantity: item.quantity,
+    addOns: (Array.isArray(addOns) ? addOns : []).map((a) => ({
+      name: String(a?.name ?? ""),
+      quantity: Number(a?.quantity ?? 1) || 0,
+      unitPrice: Number(a?.unitPrice) || 0,
+    })),
+  });
+}
+
+/** The rule older POS versions used: add-ons charged once per line, not per unit. */
+export function calculateLineGrossOldRule(item: Pick<CartItem, "unitPrice" | "quantity" | "addOns">): number {
+  return roundCurrency(
+    (item.addOns ?? []).reduce(
+      (sum, a) => sum + roundCurrency(a.unitPrice * a.quantity),
+      roundCurrency(item.unitPrice * item.quantity)
+    )
+  );
+}
+
+/**
+ * True for a bill made under the old add-on rule. Its saved subtotal is what
+ * the guest paid, so a reprint or an accounts export must follow it.
+ */
+export function billedWithOldAddOnRule(
+  items: Pick<CartItem, "unitPrice" | "quantity" | "addOns">[],
+  billedSubtotal: number
+): boolean {
+  const matches = (rule: typeof calculateLineGross) =>
+    Math.abs(items.reduce((sum, i) => sum + rule(i), 0) - billedSubtotal) <= 0.011;
+  return !matches(calculateLineGross) && matches(calculateLineGrossOldRule);
 }
 
 /**
@@ -560,6 +608,20 @@ export function buildReceiptFromOrder(params: {
     }
   }
 
+  const parseAddOns = (raw?: string | null): ReceiptAddOn[] | undefined => {
+    if (!raw) return undefined;
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const oldRule = billedWithOldAddOnRule(
+    items.map((i) => ({ unitPrice: i.unitPrice, quantity: i.quantity, addOns: parseAddOns(i.addOns) })),
+    invoice.subtotal
+  );
+
   // Build receipt items
   const receiptItems: ReceiptItem[] = items.map((item) => {
     // Parse modifiers
@@ -572,15 +634,13 @@ export function buildReceiptFromOrder(params: {
       }
     }
 
-    // Parse add-ons
-    let addOns: ReceiptAddOn[] | undefined;
-    if (item.addOns) {
-      try {
-        addOns = JSON.parse(item.addOns);
-      } catch {
-        addOns = undefined;
-      }
-    }
+    // Add-ons are per unit of the item: print how many were served in all
+    const units = oldRule ? 1 : item.quantity;
+    const addOns = parseAddOns(item.addOns)?.map((a) => ({
+      ...a,
+      quantity: a.quantity * units,
+      amount: roundCurrency(a.unitPrice * a.quantity * units),
+    }));
 
     return {
       name: item.menuItemName,

@@ -121,19 +121,16 @@ export function FranchiseDeleteDialog({
   onDeleted: (franchise: Franchise) => void;
 }) {
   const { toast } = useToast();
-  const [typed, setTyped] = useState("");
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    setTyped("");
     setError(null);
   }, [franchise]);
 
   if (!franchise) return null;
-  // A franchise with outlets takes their menus, tables and order history with it — make that deliberate
-  const needsTyping = outletCount > 0;
-  const confirmed = !needsTyping || typed.trim() === franchise.name;
+  // The server refuses it too: branches and their history never disappear along with a franchise
+  const blocked = outletCount > 0;
 
   const remove = async () => {
     setDeleting(true);
@@ -152,22 +149,14 @@ export function FranchiseDeleteDialog({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <AlertTriangle className="w-5 h-5 text-rose-600" />
-            Delete “{franchise.name}”?
+            {blocked ? `“${franchise.name}” still has branches` : `Delete “${franchise.name}”?`}
           </DialogTitle>
           <DialogDescription>
             {outletCount === 0
               ? "This franchise has no outlets. It will be removed permanently."
-              : `This permanently deletes the franchise and its ${outletCount} outlet${outletCount === 1 ? "" : "s"} — including their menus, tables, staff assignments and order history. This cannot be undone.`}
+              : `It has ${outletCount} outlet${outletCount === 1 ? "" : "s"}. Only a franchise without outlets can be deleted. To stop using a branch and keep its history, close it.`}
           </DialogDescription>
         </DialogHeader>
-        {needsTyping && (
-          <div className="space-y-1.5 py-2">
-            <Label htmlFor="franchise-confirm">
-              Type <span className="font-semibold">{franchise.name}</span> to confirm
-            </Label>
-            <Input id="franchise-confirm" value={typed} disabled={deleting} onChange={(e) => setTyped(e.target.value)} autoComplete="off" />
-          </div>
-        )}
         {error && (
           <p role="alert" className="text-sm text-rose-600">
             {error}
@@ -175,12 +164,14 @@ export function FranchiseDeleteDialog({
         )}
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={deleting}>
-            Keep franchise
+            {blocked ? "OK" : "Keep franchise"}
           </Button>
-          <Button className="bg-rose-600 hover:bg-rose-700" onClick={remove} disabled={!confirmed || deleting}>
+          {!blocked && (
+          <Button className="bg-rose-600 hover:bg-rose-700" onClick={remove} disabled={deleting}>
             {deleting && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
             Delete franchise
           </Button>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>

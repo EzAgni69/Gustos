@@ -36,10 +36,15 @@ export async function getOrgTimeZone(organizationId: string): Promise<string> {
     });
     if (org?.timezone && isValidTimeZone(org.timezone)) tz = org.timezone;
   } catch {
-    // keep default
+    return cached?.tz ?? DEFAULT_TZ; // don't remember a guess
   }
   tzCache.set(organizationId, { tz, at: Date.now() });
   return tz;
+}
+
+/** Call after the organization's time zone was changed, so reports use it at once. */
+export function forgetOrgTimeZone(organizationId: string): void {
+  tzCache.delete(organizationId);
 }
 
 /** Offset (ms) of `tz` from UTC at the given instant. */
@@ -89,9 +94,8 @@ export function localToday(tz: string): string {
   return localDateKey(new Date(), tz);
 }
 
-/** Local date (YYYY-MM-DD) of the Sunday starting the week containing `date`. */
-export function localWeekStartKey(date: Date, tz: string): string {
-  const ymd = localDateKey(date, tz);
+/** The Sunday (YYYY-MM-DD) starting the week that contains `ymd`. */
+export function weekStartKey(ymd: string): string {
   const [y, m, d] = ymd.split("-").map(Number) as [number, number, number];
   const dow = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
   return addDays(ymd, -dow);

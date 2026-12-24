@@ -99,7 +99,12 @@ interface GithubRelease {
   assets: GithubAsset[];
 }
 
+/** After a failed look-up GitHub is left alone for this long. */
+const RETRY_MS = 60_000;
+
 let cache: { at: number; releases: PosRelease[] } | null = null;
+let failedAt = 0;
+let looking: Promise<PosRelease[]> | null = null;
 const shaCache = new Map<string, string>();
 
 async function githubJson<T>(url: string): Promise<T> {
@@ -121,38 +126,50 @@ async function readSha256(asset: GithubAsset): Promise<string | null> {
   return hash;
 }
 
+/** Every till asks at opening time: one look-up serves them all, and a slow GitHub never keeps them waiting twice. */
 export async function loadReleases(): Promise<PosRelease[]> {
   if (cache && Date.now() - cache.at < CACHE_MS) return cache.releases;
-  const repo = process.env.POS_UPDATE_REPO || DEFAULT_REPO;
-  try {
-    const apiBase = (process.env.POS_UPDATE_GITHUB_API || "https://api.github.com").replace(/\/+$/, "");
-    const list = await githubJson<GithubRelease[]>(`${apiBase}/repos/${repo}/releases?per_page=50`);
-    const releases: PosRelease[] = [];
-    for (const r of list) {
-      if (r.draft || r.prerelease || !r.tag_name.startsWith(TAG_PREFIX)) continue;
-      const version = r.tag_name.slice(TAG_PREFIX.length);
-      if (!VERSION_RE.test(version)) continue;
-      const bundle = r.assets.find((a) => a.name === `gusto-pos-update-${version}.tar.gz`);
-      const shaAsset = r.assets.find((a) => a.name === `gusto-pos-update-${version}.tar.gz.sha256`);
-      if (!bundle || !shaAsset) continue;
-      const sha256 = await readSha256(shaAsset);
-      if (!sha256) continue;
-      releases.push({
-        version,
-        url: bundle.browser_download_url,
-        sha256,
-        size: bundle.size,
-        notes: (r.body ?? "").slice(0, 2000),
-        publishedAt: r.published_at ?? "",
-      });
-    }
-    cache = { at: Date.now(), releases };
-    return releases;
-  } catch (err) {
-    // GitHub unreachable: keep answering from the last good list
-    if (cache) return cache.releases;
-    throw err;
+  if (Date.now() - failedAt >= RETRY_MS) {
+    looking ??= fetchReleases()
+      .catch((err) => {
+        failedAt = Date.now();
+        throw err;
+      })
+      .finally(() => { looking = null; });
   }
+  if (cache) {
+    looking?.catch(() => undefined);
+    return cache.releases; // the last good list, while a new one is on its way
+  }
+  if (!looking) throw new Error("GitHub did not answer a moment ago");
+  return looking;
+}
+
+async function fetchReleases(): Promise<PosRelease[]> {
+  const repo = process.env.POS_UPDATE_REPO || DEFAULT_REPO;
+  const apiBase = (process.env.POS_UPDATE_GITHUB_API || "https://api.github.com").replace(/\/+$/, "");
+  const list = await githubJson<GithubRelease[]>(`${apiBase}/repos/${repo}/releases?per_page=50`);
+  const releases: PosRelease[] = [];
+  for (const r of list) {
+    if (r.draft || r.prerelease || !r.tag_name.startsWith(TAG_PREFIX)) continue;
+    const version = r.tag_name.slice(TAG_PREFIX.length);
+    if (!VERSION_RE.test(version)) continue;
+    const bundle = r.assets.find((a) => a.name === `gusto-pos-update-${version}.tar.gz`);
+    const shaAsset = r.assets.find((a) => a.name === `gusto-pos-update-${version}.tar.gz.sha256`);
+    if (!bundle || !shaAsset) continue;
+    const sha256 = await readSha256(shaAsset);
+    if (!sha256) continue;
+    releases.push({
+      version,
+      url: bundle.browser_download_url,
+      sha256,
+      size: bundle.size,
+      notes: (r.body ?? "").slice(0, 2000),
+      publishedAt: r.published_at ?? "",
+    });
+  }
+  cache = { at: Date.now(), releases };
+  return releases;
 }
 
 export async function posUpdateRoutes(fastify: FastifyInstance) {

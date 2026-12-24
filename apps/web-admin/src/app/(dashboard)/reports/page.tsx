@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useState, useMemo, useRef } from "react";
 import {
   Card,
   CardContent,
@@ -38,6 +38,10 @@ import {
   FileDown,
 } from "lucide-react";
 import type { Outlet } from "@gusto/api-contracts";
+import { useCurrentUser } from "@/lib/use-current-user";
+import { localDay } from "@/lib/day";
+import { downloadCsv } from "@/lib/csv";
+import { placeOfSupply, singleGstRate } from "@/lib/gst";
 import { apiFetch, getApiBaseUrl } from "@/lib/api-client";
 import { useToast } from "@/lib/toast";
 
@@ -58,19 +62,12 @@ function getDateRangeStart(range: DateRange): Date {
     case "today":
       return new Date(now.getFullYear(), now.getMonth(), now.getDate());
     case "7d":
-      return new Date(now.getTime() - 7 * 86400000);
+      return new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6); // today counts
     case "30d":
-      return new Date(now.getTime() - 30 * 86400000);
+      return new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29); // today counts
     case "90d":
-      return new Date(now.getTime() - 90 * 86400000);
+      return new Date(now.getFullYear(), now.getMonth(), now.getDate() - 89); // today counts
   }
-}
-
-function localDateString(d: Date = new Date()): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
 }
 
 // ─── Report data types ───
@@ -78,6 +75,7 @@ type SalesReport = {
   summary: { totalOrders: number; totalRevenue: number; totalTax: number; totalDiscount: number; avgOrderValue: number; totalItemsSold: number };
   breakdown: { period: string; orderCount: number; totalRevenue: number; totalTax: number; totalDiscount: number; avgOrderValue: number; itemsSold: number }[];
   byOutlet?: { outletId: string; outletName: string; orderCount: number; totalRevenue: number; avgOrderValue: number; itemsSold: number }[];
+  topSellingItems?: { name: string; quantity: number; revenue: number }[];
 };
 
 type ProfitReport = {
@@ -96,6 +94,9 @@ type InventoryReport = {
 
 export default function ReportsPage() {
   const { toast } = useToast();
+  const { user, isOwner } = useCurrentUser();
+  const requestNo = useRef(0);
+  const [loadError, setLoadError] = useState("");
   const [outlets, setOutlets] = useState<Outlet[]>([]);
   const [loading, setLoading] = useState(true);
   const [dateRange, setDateRange] = useState<DateRange>("30d");
@@ -104,25 +105,31 @@ export default function ReportsPage() {
   const [salesReport, setSalesReport] = useState<SalesReport | null>(null);
   const [profitReport, setProfitReport] = useState<ProfitReport | null>(null);
   const [inventoryReport, setInventoryReport] = useState<InventoryReport | null>(null);
-  const [tallyDate, setTallyDate] = useState<string>(() => localDateString());
+  const [tallyDate, setTallyDate] = useState<string>(() => localDay());
   const [tallyExporting, setTallyExporting] = useState(false);
 
   const loadReports = async (currentOutlets: Outlet[], outletId: string, range: DateRange) => {
     const rangeStart = getDateRangeStart(range);
-    const startDate = rangeStart.toISOString().split("T")[0]!;
-    const endDate = new Date().toISOString().split("T")[0]!;
+    const startDate = localDay(rangeStart);
+    const endDate = localDay();
+    const mine = ++requestNo.current;
 
     const outletQuery = outletId && outletId !== "all" ? `outletId=${outletId}&` : "";
 
     const [salesRes, profitRes, inventoryRes] = await Promise.all([
       apiFetch<SalesReport>(`/reports/sales?${outletQuery}startDate=${startDate}&endDate=${endDate}&groupBy=day`),
-      apiFetch<ProfitReport>(`/reports/profitability?${outletQuery}startDate=${startDate}&endDate=${endDate}`),
+      // Salaries and profit are for the owner only
+      !isOwner ? null : apiFetch<ProfitReport>(`/reports/profitability?${outletQuery}startDate=${startDate}&endDate=${endDate}`),
       apiFetch<InventoryReport>(`/reports/inventory${outletId && outletId !== "all" ? `?outletId=${outletId}` : ""}`),
     ]);
 
-    if (salesRes.success && salesRes.data) setSalesReport(salesRes.data);
-    if (profitRes.success && profitRes.data) setProfitReport(profitRes.data);
-    if (inventoryRes.success && inventoryRes.data) setInventoryReport(inventoryRes.data);
+    if (mine !== requestNo.current) return; // another branch or period was picked meanwhile
+    // Never leave the previous branch's figures under the new branch's name
+    setSalesReport(salesRes.success && salesRes.data ? salesRes.data : null);
+    setProfitReport(profitRes?.success && profitRes.data ? profitRes.data : null);
+    setInventoryReport(inventoryRes.success && inventoryRes.data ? inventoryRes.data : null);
+    const failed = [salesRes, inventoryRes, profitRes].find((r) => r && !r.success);
+    setLoadError(failed ? failed.message || "Could not load the reports." : "");
   };
 
   const loadData = async () => {
@@ -135,9 +142,11 @@ export default function ReportsPage() {
     setLoading(false);
   };
 
+  // Waits until it is known whether the owner is looking
   useEffect(() => {
-    loadData();
-  }, []);
+    if (user) loadData();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user]);
 
   useEffect(() => {
     if (outlets.length > 0) {
@@ -149,7 +158,7 @@ export default function ReportsPage() {
   const totalRevenue = salesReport?.summary.totalRevenue ?? 0;
   const totalOrders = salesReport?.summary.totalOrders ?? 0;
   const avgOrderValue = salesReport?.summary.avgOrderValue ?? 0;
-  const topItems = profitReport?.topSellingItems ?? [];
+  const topItems = salesReport?.topSellingItems ?? [];
   const maxItemQty = Math.max(...topItems.map((i) => i.quantity), 1);
 
   const revenueByDay = useMemo(() => {
@@ -160,25 +169,33 @@ export default function ReportsPage() {
   const maxDayRevenue = Math.max(...revenueByDay.map((d) => d.value), 1);
 
   // ─── Export functions ───
-  const exportGSTR1CSV = () => {
+  const exportGSTR1CSV = async () => {
     const summary = salesReport?.summary;
-    if (!summary) return;
+    if (!summary) {
+      toast({ title: "Nothing to export", description: "The sales of this period are not loaded.", variant: "error" });
+      return;
+    }
+    const chosen = selectedOutletId === "all" ? outlets : outlets.filter((o) => o.id === selectedOutletId);
+    const company = await apiFetch<{ gstNumber?: string | null }>("/organizations/me");
+    const supply = placeOfSupply(chosen.map((o) => o.gstNumber), company.data?.gstNumber);
+    if ("problem" in supply) {
+      toast({ title: "GSTR-1 not exported", description: supply.problem, variant: "error" });
+      return;
+    }
     const totalTax = summary.totalTax;
     const totalTaxable = summary.totalRevenue - totalTax;
     const cgst = totalTax / 2;
     const sgst = totalTax / 2;
+    const rate = singleGstRate(totalTaxable, totalTax);
+    if (!rate) {
+      toast({ title: "Different GST rates in this period", description: "The file holds the total only. Your accountant has to split it by rate.", variant: "warning" });
+    }
     const rows: string[][] = [
       ["Summary For Table 7 (B2CS) - Gusto's ERP"],
       ["Type", "Place Of Supply", "Rate (%)", "Taxable Value (INR)", "CGST (INR)", "SGST (INR)", "Gross Value (INR)"],
-      ["OE", "27-Maharashtra", "5.00", totalTaxable.toFixed(2), cgst.toFixed(2), sgst.toFixed(2), summary.totalRevenue.toFixed(2)],
+      ["OE", supply.place, rate ?? "Mixed", totalTaxable.toFixed(2), cgst.toFixed(2), sgst.toFixed(2), summary.totalRevenue.toFixed(2)],
     ];
-    const csvContent = "data:text/csv;charset=utf-8," + rows.map((e) => e.join(",")).join("\n");
-    const link = document.createElement("a");
-    link.setAttribute("href", encodeURI(csvContent));
-    link.setAttribute("download", `GSTR-1_B2CS_${dateRange}_${new Date().toISOString().split("T")[0]}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    downloadCsv(rows, `GSTR-1_B2CS_${dateRange}_${localDay()}.csv`);
   };
 
   const exportGeneralCSV = () => {
@@ -187,13 +204,7 @@ export default function ReportsPage() {
       ["Period", "Order Count", "Total Revenue", "Total Tax", "Total Discount", "Avg Order Value"],
       ...breakdown.map(b => [b.period, String(b.orderCount), b.totalRevenue.toFixed(2), b.totalTax.toFixed(2), b.totalDiscount.toFixed(2), b.avgOrderValue.toFixed(2)]),
     ];
-    const csvContent = "data:text/csv;charset=utf-8," + rows.map((e) => e.join(",")).join("\n");
-    const link = document.createElement("a");
-    link.setAttribute("href", encodeURI(csvContent));
-    link.setAttribute("download", `Sales_Report_${dateRange}_${new Date().toISOString().split("T")[0]}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    downloadCsv(rows, `Sales_Report_${dateRange}_${localDay()}.csv`);
   };
 
   const exportToTally = async () => {
@@ -277,7 +288,7 @@ export default function ReportsPage() {
               aria-label="Tally export date"
               className="h-full bg-transparent text-sm font-medium text-gray-700 focus:outline-none"
               value={tallyDate}
-              max={localDateString()}
+              max={localDay()}
               onChange={(e) => setTallyDate(e.target.value)}
             />
             <Button
@@ -320,6 +331,12 @@ export default function ReportsPage() {
         </div>
       </div>
 
+      {loadError && (
+        <div role="alert" className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm font-medium">
+          {loadError} The figures below are not complete.
+        </div>
+      )}
+
       {/* KPI Cards */}
       <div className="grid gap-4 grid-cols-2 lg:grid-cols-4">
         <Card className="shadow-xs border-gray-100 overflow-hidden">
@@ -327,7 +344,7 @@ export default function ReportsPage() {
             <div className="flex items-center justify-between">
               <div>
                 <p className="text-xs font-medium text-gray-500 uppercase tracking-wider">Total Revenue</p>
-                <p className="text-2xl font-bold text-gray-900 mt-1">
+                <p className="text-lg font-bold break-all text-gray-900 mt-1 sm:text-2xl">
                   ₹{totalRevenue.toLocaleString("en-IN", { maximumFractionDigits: 0 })}
                 </p>
               </div>

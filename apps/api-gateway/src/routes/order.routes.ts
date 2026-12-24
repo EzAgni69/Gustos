@@ -5,9 +5,10 @@
  * is handled by the pos-local-server; this is for cloud sync and admin.
  */
 
-import type { FastifyInstance } from "fastify";
+import { Readable } from "node:stream";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { randomBytes } from "node:crypto";
-import { eq, and, count, ilike, sql, gte, lt, inArray } from "drizzle-orm";
+import { eq, and, count, desc, asc, ilike, sql, gte, lt, inArray, isNotNull, or, type SQL } from "drizzle-orm";
 import { calculateCartTotals, type CartItem, type GSTRate } from "@gusto/core-logic";
 import { queueInventoryReconcile } from "../config/queue.js";
 import {
@@ -15,18 +16,26 @@ import {
   updateOrderSchema,
   listOrdersQuerySchema,
   orderHistoryQuerySchema,
+  type OrderHistoryQuery,
 } from "@gusto/api-contracts";
 import * as cloudSchema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
 import { getOrganizationId, requireMinRole } from "../middleware/auth.js";
 import { inBranch } from "../utils/branch-scope.js";
 import { success, paginated, error } from "../utils/response.js";
+import { addOnsOf, lineGrossAmounts } from "../services/bill-lines.js";
 import { generateInvoicePdf, type InvoicePdfData } from "../services/pdf-generator.js";
-import { isPosOrder, queueOrderCommand } from "../utils/order-commands.js";
+import { isPosOrder, nudgePos, queueOrderCommand } from "../utils/order-commands.js";
 import { isOutletLocked, isOwner, recordOwnerRemoval } from "../utils/deletion-lock.js";
 import { getOrgTimeZone, localDayRange, startOfLocalDay } from "../utils/business-time.js";
-
-
+import { OUTLET_COLUMNS } from "../utils/columns.js";
+import { csvLine } from "../utils/csv.js";
+import { heavyReport } from "../utils/heavy.js";
+import { HttpError } from "../utils/http-error.js";
+import { lockFor } from "../utils/locks.js";
+import { requireOpenOutlet } from "../utils/outlets.js";
+import { contains } from "../utils/search.js";
+import { lockStock, moveStock } from "../utils/stock.js";
 
 function parseJsonArray(value: unknown): unknown[] {
   if (Array.isArray(value)) return value;
@@ -53,6 +62,130 @@ function formatOrder<T extends { subtotal: unknown; discountAmount: unknown; tax
       modifiers: parseJsonArray(item.modifiers),
     })),
   };
+}
+
+type InvoiceRow = typeof cloudSchema.invoices.$inferSelect;
+
+function formatInvoice(invoice: InvoiceRow | null) {
+  if (!invoice) return null;
+  return {
+    ...invoice,
+    subtotal: Number(invoice.subtotal),
+    discountAmount: Number(invoice.discountAmount),
+    cgstRate: Number(invoice.cgstRate),
+    cgstAmount: Number(invoice.cgstAmount),
+    sgstRate: Number(invoice.sgstRate),
+    sgstAmount: Number(invoice.sgstAmount),
+    totalAmount: Number(invoice.totalAmount),
+  };
+}
+
+/** Everything a bill shows: the order, its invoice, branch, organization and the table's name. */
+async function loadBill(request: FastifyRequest, id: string) {
+  const orgId = getOrganizationId(request);
+  const order = await db.query.orders.findFirst({
+    where: and(
+      eq(cloudSchema.orders.id, id),
+      eq(cloudSchema.orders.organizationId, orgId), inBranch(request, cloudSchema.orders.outletId)
+    ),
+    with: { items: true, invoice: true, outlet: { columns: OUTLET_COLUMNS } },
+  });
+  if (!order) return null;
+  const [org, table] = await Promise.all([
+    db.query.organizations.findFirst({
+      where: eq(cloudSchema.organizations.id, orgId),
+      columns: { id: true, name: true, gstNumber: true },
+    }),
+    order.tableId
+      ? db.query.diningTables.findFirst({ where: eq(cloudSchema.diningTables.id, order.tableId), columns: { name: true } })
+      : null,
+  ]);
+  return { order, org: org ?? null, tableName: table?.name ?? null };
+}
+
+/** The filters of the order history screen; the CSV export applies exactly the same ones. */
+async function historyConditions(request: FastifyRequest, query: OrderHistoryQuery): Promise<SQL | undefined> {
+  const { orders } = cloudSchema;
+  const orgId = getOrganizationId(request);
+  // Business-local calendar days (not the server's time zone)
+  const tz = await getOrgTimeZone(orgId);
+  return and(
+    eq(orders.organizationId, orgId),
+    inBranch(request, orders.outletId),
+    query.outletId && query.outletId !== "all" ? eq(orders.outletId, query.outletId) : undefined,
+    query.startDate ? gte(orders.createdAt, startOfLocalDay(query.startDate, tz)) : undefined,
+    query.endDate ? lt(orders.createdAt, localDayRange(query.endDate, query.endDate, tz).endExclusive) : undefined,
+    query.status ? eq(orders.status, query.status) : undefined,
+    query.paymentMode ? eq(orders.paymentMode, query.paymentMode) : undefined,
+    query.orderMode ? eq(orders.orderMode, query.orderMode) : undefined,
+    query.minAmount !== undefined ? gte(orders.totalAmount, String(query.minAmount)) : undefined,
+    query.maxAmount !== undefined ? sql`${orders.totalAmount} <= ${String(query.maxAmount)}` : undefined,
+    query.search
+      ? or(
+          ilike(orders.orderNumber, contains(query.search)),
+          ilike(orders.customerName, contains(query.search)),
+          ilike(orders.customerPhone, contains(query.search))
+        )
+      : undefined
+  );
+}
+
+const EXPORT_CHUNK = 2_000;
+const EXPORT_HEADERS = [
+  "Order Number", "Date", "Time", "Type", "Status", "Items", "Subtotal", "Discount", "Tax", "Total",
+  "Payment Mode", "Customer Name", "Customer Phone", "Waiter", "Branch",
+];
+
+/** The export, a few thousand orders at a time, so a whole year never sits in memory. */
+async function* exportOrders(where: SQL | undefined, tz: string): AsyncGenerator<string> {
+  const { orders, orderItems, outlets } = cloudSchema;
+  const date = new Intl.DateTimeFormat("en-IN", { timeZone: tz });
+  const time = new Intl.DateTimeFormat("en-IN", { timeZone: tz, hour: "2-digit", minute: "2-digit" });
+  // Lets Excel read ₹ and Indian names correctly
+  yield "\uFEFF" + EXPORT_HEADERS.join(",") + "\n";
+
+  let after: { at: string; id: string } | null = null;
+  for (;;) {
+    const page: { o: typeof orders.$inferSelect; branch: string; at: string }[] = await db
+      .select({ o: orders, branch: outlets.name, at: sql<string>`${orders.createdAt}::text` })
+      .from(orders)
+      .innerJoin(outlets, eq(outlets.id, orders.outletId))
+      .where(and(where, after ? sql`(${orders.createdAt}, ${orders.id}) < (${after.at}::timestamp, ${after.id}::uuid)` : undefined))
+      .orderBy(desc(orders.createdAt), desc(orders.id))
+      .limit(EXPORT_CHUNK);
+    if (page.length === 0) return;
+    const counts = await db
+      .select({ orderId: orderItems.orderId, quantity: sql<string>`sum(${orderItems.quantity})` })
+      .from(orderItems)
+      .where(inArray(orderItems.orderId, page.map((p) => p.o.id)))
+      .groupBy(orderItems.orderId);
+    const quantity = new Map(counts.map((c) => [c.orderId, c.quantity]));
+
+    yield page
+      .map(({ o, branch }) =>
+        csvLine([
+          o.orderNumber,
+          date.format(o.createdAt),
+          time.format(o.createdAt),
+          o.orderMode,
+          o.status,
+          quantity.get(o.id) ?? 0,
+          Number(o.subtotal).toFixed(2),
+          Number(o.discountAmount).toFixed(2),
+          Number(o.taxAmount).toFixed(2),
+          Number(o.totalAmount).toFixed(2),
+          o.paymentMode,
+          o.customerName,
+          o.customerPhone,
+          o.waiterName,
+          branch,
+        ])
+      )
+      .join("");
+    if (page.length < EXPORT_CHUNK) return;
+    const last = page[page.length - 1]!;
+    after = { at: last.at, id: last.o.id };
+  }
 }
 
 /** ORD-YYMMDD-XXXXXX. The ORD- prefix marks an order as created in the ERP (see isPosOrder). */
@@ -204,7 +337,7 @@ export async function orderRoutes(fastify: FastifyInstance) {
     }
 
     if (query.search) {
-      const searchCondition = ilike(cloudSchema.orders.orderNumber, `%${query.search}%`);
+      const searchCondition = ilike(cloudSchema.orders.orderNumber, contains(query.search));
       if (searchCondition) {
         conditions.push(searchCondition);
       }
@@ -217,7 +350,7 @@ export async function orderRoutes(fastify: FastifyInstance) {
         where,
         limit: query.limit,
         offset: (query.page - 1) * query.limit,
-        orderBy: (o, { desc }) => [desc(o.createdAt)],
+        orderBy: [desc(cloudSchema.orders.createdAt), desc(cloudSchema.orders.id)],
         with: {
           items: true
         }
@@ -235,6 +368,7 @@ export async function orderRoutes(fastify: FastifyInstance) {
   fastify.post("/api/v1/orders", { preHandler: [requireMinRole("MANAGER")] }, async (request, reply) => {
     const orgId = getOrganizationId(request);
     const body = createOrderSchema.parse(request.body);
+    await requireOpenOutlet(orgId, body.outletId);
 
     const refError = await validateOrderReferences(orgId, body.outletId, body);
     if (refError) return reply.status(400).send(error(refError));
@@ -376,6 +510,7 @@ export async function orderRoutes(fastify: FastifyInstance) {
       updateData.totalAmount = String(built.totals.grandTotal);
     }
 
+    const tellPos = fromPos && (body.status !== undefined || body.notes !== undefined);
     const updated = await db.transaction(async (tx) => {
       const rows = Object.keys(updateData).length === 0
         ? [existing]
@@ -396,6 +531,16 @@ export async function orderRoutes(fastify: FastifyInstance) {
           await tx.insert(cloudSchema.orderItems).values(built.rows.map((row) => ({ ...row, orderId: id })));
         }
       }
+      if (rows[0] && lockedOutlet) await recordOwnerRemoval(tx, request, existing, "Cancelled from the ERP");
+      if (rows[0] && tellPos) {
+        await queueOrderCommand(tx, existing.outletId, {
+          action: "UPDATE",
+          orderId: id,
+          orderNumber: existing.orderNumber,
+          ...(body.status !== undefined && body.status !== existing.status ? { status: body.status } : {}),
+          ...(body.notes !== undefined ? { notes: body.notes } : {}),
+        });
+      }
       return rows[0];
     });
 
@@ -403,19 +548,7 @@ export async function orderRoutes(fastify: FastifyInstance) {
       return reply.status(404).send(error("Order not found"));
     }
 
-    if (lockedOutlet) {
-      await recordOwnerRemoval(request, existing, "Cancelled from the ERP");
-    }
-
-    if (fromPos && (body.status !== undefined || body.notes !== undefined)) {
-      await queueOrderCommand(orgId, existing.outletId, {
-        action: "UPDATE",
-        orderId: id,
-        orderNumber: existing.orderNumber,
-        ...(body.status !== undefined && body.status !== existing.status ? { status: body.status } : {}),
-        ...(body.notes !== undefined ? { notes: body.notes } : {}),
-      });
-    }
+    if (tellPos) await nudgePos(orgId, existing.outletId);
 
     // Status or items changed on an ERP order → bring stock in line
     // (POS orders are reconciled when their snapshot arrives)
@@ -453,102 +586,76 @@ export async function orderRoutes(fastify: FastifyInstance) {
         .status(403)
         .send(error("This branch needs the owner's approval to delete orders."));
     }
-    if (lockedOutlet) {
+    const deleted = await db.transaction(async (tx) => {
+      // Shared with the sync-worker: it must not book stock for this order meanwhile
+      await lockFor(tx, "inventory", id);
+
+      // The ingredients the order used go back on the shelf
+      const { stockTransactions } = cloudSchema;
+      const used = await tx
+        .select({
+          outletId: stockTransactions.outletId,
+          inventoryItemId: stockTransactions.inventoryItemId,
+          total: sql<string>`sum(${stockTransactions.quantityChange})`,
+        })
+        .from(stockTransactions)
+        .where(and(eq(stockTransactions.orderId, id), isNotNull(stockTransactions.outletId)))
+        .groupBy(stockTransactions.outletId, stockTransactions.inventoryItemId)
+        .having(sql`sum(${stockTransactions.quantityChange}) <> 0`)
+        .orderBy(asc(stockTransactions.outletId), asc(stockTransactions.inventoryItemId));
+      await lockStock(tx, orgId, used.map((u) => ({ outletId: u.outletId!, inventoryItemId: u.inventoryItemId })));
+      for (const u of used) {
+        await moveStock(tx, {
+          organizationId: orgId,
+          outletId: u.outletId!,
+          inventoryItemId: u.inventoryItemId,
+          delta: -Number(u.total),
+          type: "ADJUSTMENT",
+          notes: `Order ${target.orderNumber} deleted`,
+        });
+      }
+
       // Kept even though the order row goes: the audit trail of who removed it
-      await recordOwnerRemoval(request, target, "Deleted from the ERP");
-    }
+      if (lockedOutlet) await recordOwnerRemoval(tx, request, target, "Deleted from the ERP");
 
-    const results = await db
-      .delete(cloudSchema.orders)
-      .where(
-        and(
-          eq(cloudSchema.orders.id, id),
-          eq(cloudSchema.orders.organizationId, orgId), inBranch(request, cloudSchema.orders.outletId)
-        )
-      )
-      .returning();
+      const [row] = await tx
+        .delete(cloudSchema.orders)
+        .where(and(eq(cloudSchema.orders.id, id), eq(cloudSchema.orders.organizationId, orgId)))
+        .returning();
+      // Someone else deleted it a moment ago: undo the above
+      if (!row) throw new HttpError(404, "Order not found");
+      // The POS cancels the order if still open and stops re-sending it
+      if (isPosOrder(row)) await queueOrderCommand(tx, row.outletId, { action: "DELETE", orderId: id, orderNumber: row.orderNumber });
+      return row;
+    });
 
-    const deleted = results[0];
-    if (!deleted) {
-      return reply.status(404).send(error("Order not found"));
-    }
-
-    // Tell the POS: it cancels the order if still open and stops re-sending it.
-    if (isPosOrder(deleted)) {
-      await queueOrderCommand(orgId, deleted.outletId, {
-        action: "DELETE",
-        orderId: id,
-        orderNumber: deleted.orderNumber,
-      });
-    }
+    if (isPosOrder(deleted)) await nudgePos(orgId, deleted.outletId);
 
     return reply.send(success(null, "Order deleted"));
   });
 
+  // ─── How many orders per status, and the money taken (same filters as the history) ───
+  fastify.get("/api/v1/orders/summary", { preHandler: [requireMinRole("MANAGER")] }, async (request, reply) => {
+    // The status picked on the screen does not count: the screen shows every status next to it
+    const query = { ...orderHistoryQuerySchema.parse(request.query), status: undefined };
+    const rows = await db
+      .select({ status: cloudSchema.orders.status, orders: count(), amount: sql<string>`coalesce(sum(${cloudSchema.orders.totalAmount}), 0)` })
+      .from(cloudSchema.orders)
+      .where(await historyConditions(request, query))
+      .groupBy(cloudSchema.orders.status);
+    return reply.send(
+      success({
+        total: rows.reduce((sum, r) => sum + r.orders, 0),
+        revenue: Number(rows.find((r) => r.status === "COMPLETED")?.amount ?? 0),
+        byStatus: Object.fromEntries(rows.map((r) => [r.status, r.orders])),
+      })
+    );
+  });
+
   // ─── Order History (Enhanced filters) ───
   fastify.get("/api/v1/orders/history", { preHandler: [requireMinRole("MANAGER")] }, async (request, reply) => {
-    const orgId = getOrganizationId(request);
     const query = orderHistoryQuerySchema.parse(request.query);
-
-    const conditions: any[] = [
-      eq(cloudSchema.orders.organizationId, orgId), inBranch(request, cloudSchema.orders.outletId),
-    ];
-    if (query.outletId && query.outletId !== "all") {
-      conditions.push(eq(cloudSchema.orders.outletId, query.outletId));
-    }
-
-    // Date range filter
-    if (query.startDate || query.endDate) {
-      // Business-local calendar days (not the server's time zone)
-      const tz = await getOrgTimeZone(orgId);
-      if (query.startDate) {
-        conditions.push(gte(cloudSchema.orders.createdAt, startOfLocalDay(query.startDate, tz)));
-      }
-      if (query.endDate) {
-        conditions.push(lt(cloudSchema.orders.createdAt, localDayRange(query.endDate, query.endDate, tz).endExclusive));
-      }
-    }
-
-    // Status filter
-    if (query.status) {
-      conditions.push(eq(cloudSchema.orders.status, query.status));
-    }
-
-    // Payment mode filter
-    if (query.paymentMode) {
-      conditions.push(eq(cloudSchema.orders.paymentMode, query.paymentMode));
-    }
-
-    // Order mode filter
-    if (query.orderMode) {
-      conditions.push(eq(cloudSchema.orders.orderMode, query.orderMode));
-    }
-
-    // Amount range filters
-    if (query.minAmount !== undefined) {
-      conditions.push(
-        sql`CAST(${cloudSchema.orders.totalAmount} AS NUMERIC) >= ${query.minAmount}`
-      );
-    }
-    if (query.maxAmount !== undefined) {
-      conditions.push(
-        sql`CAST(${cloudSchema.orders.totalAmount} AS NUMERIC) <= ${query.maxAmount}`
-      );
-    }
-
-    // Search (order number, customer name, phone)
-    if (query.search) {
-      const searchTerm = `%${query.search}%`;
-      conditions.push(
-        sql`(
-          ${cloudSchema.orders.orderNumber} ILIKE ${searchTerm} OR
-          ${cloudSchema.orders.customerName} ILIKE ${searchTerm} OR
-          ${cloudSchema.orders.customerPhone} ILIKE ${searchTerm}
-        )`
-      );
-    }
-
-    const where = and(...conditions);
+    const where = await historyConditions(request, query);
 
     // Determine sort field
     const sortColumn =
@@ -563,8 +670,8 @@ export async function orderRoutes(fastify: FastifyInstance) {
         where,
         limit: query.limit,
         offset: (query.page - 1) * query.limit,
-        orderBy: (o, { asc, desc }) =>
-          query.order === "asc" ? [asc(sortColumn)] : [desc(sortColumn)],
+        // The id decides between equal values, so no order is shown twice or skipped while paging
+        orderBy: query.order === "asc" ? [asc(sortColumn), asc(cloudSchema.orders.id)] : [desc(sortColumn), desc(cloudSchema.orders.id)],
         with: {
           items: true,
           invoice: true,
@@ -573,30 +680,7 @@ export async function orderRoutes(fastify: FastifyInstance) {
       db.select({ count: count() }).from(cloudSchema.orders).where(where),
     ]);
 
-    const formattedOrders = orders.map((order) => ({
-      ...order,
-      subtotal: Number(order.subtotal),
-      discountAmount: Number(order.discountAmount),
-      taxAmount: Number(order.taxAmount),
-      totalAmount: Number(order.totalAmount),
-      items: order.items.map((item) => ({
-        ...item,
-        unitPrice: Number(item.unitPrice),
-        modifiers: item.modifiers ? JSON.parse(item.modifiers as string) : [],
-      })),
-      invoice: order.invoice
-        ? {
-            ...order.invoice,
-            subtotal: Number(order.invoice.subtotal),
-            discountAmount: Number(order.invoice.discountAmount),
-            cgstRate: Number(order.invoice.cgstRate),
-            cgstAmount: Number(order.invoice.cgstAmount),
-            sgstRate: Number(order.invoice.sgstRate),
-            sgstAmount: Number(order.invoice.sgstAmount),
-            totalAmount: Number(order.invoice.totalAmount),
-          }
-        : null,
-    }));
+    const formattedOrders = orders.map((order) => ({ ...formatOrder(order), invoice: formatInvoice(order.invoice) }));
 
     const total = totalResult[0]?.count ?? 0;
     return reply.send(paginated(formattedOrders, total, query.page, query.limit));
@@ -605,74 +689,23 @@ export async function orderRoutes(fastify: FastifyInstance) {
   // ─── Get Invoice Detail (for a specific order) ───
   fastify.get("/api/v1/orders/:id/invoice", { preHandler: [requireMinRole("MANAGER")] }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const orgId = getOrganizationId(request);
-
-    const order = await db.query.orders.findFirst({
-      where: and(
-        eq(cloudSchema.orders.id, id),
-        eq(cloudSchema.orders.organizationId, orgId), inBranch(request, cloudSchema.orders.outletId)
-      ),
-      with: {
-        items: true,
-        invoice: true,
-        outlet: true,
-      },
-    });
-
-    if (!order) {
-      return reply.status(404).send(error("Order not found"));
-    }
-
-    // Get the organization details
-    const org = await db.query.organizations.findFirst({
-      where: eq(cloudSchema.organizations.id, orgId),
-    });
-
-    const formattedOrder = {
-      ...order,
-      subtotal: Number(order.subtotal),
-      discountAmount: Number(order.discountAmount),
-      taxAmount: Number(order.taxAmount),
-      totalAmount: Number(order.totalAmount),
-      items: order.items.map((item) => ({
-        ...item,
-        unitPrice: Number(item.unitPrice),
-        modifiers: item.modifiers ? JSON.parse(item.modifiers as string) : [],
-      })),
-    };
-
-    const invoiceData = order.invoice
-      ? {
-          ...order.invoice,
-          subtotal: Number(order.invoice.subtotal),
-          discountAmount: Number(order.invoice.discountAmount),
-          cgstRate: Number(order.invoice.cgstRate),
-          cgstAmount: Number(order.invoice.cgstAmount),
-          sgstRate: Number(order.invoice.sgstRate),
-          sgstAmount: Number(order.invoice.sgstAmount),
-          totalAmount: Number(order.invoice.totalAmount),
-        }
-      : null;
+    const bill = await loadBill(request, id);
+    if (!bill) return reply.status(404).send(error("Order not found"));
+    const { outlet, ...order } = bill.order;
 
     return reply.send(
       success({
-        order: formattedOrder,
-        invoice: invoiceData,
+        order: { ...formatOrder(order), invoice: formatInvoice(order.invoice), tableName: bill.tableName },
+        invoice: formatInvoice(order.invoice),
         outlet: {
-          id: order.outlet.id,
-          name: order.outlet.name,
-          address: order.outlet.address,
-          phone: order.outlet.phone,
-          gstNumber: order.outlet.gstNumber,
-          fssaiLicenseNo: (order.outlet as any).fssaiLicenseNo || null,
+          id: outlet.id,
+          name: outlet.name,
+          address: outlet.address,
+          phone: outlet.phone,
+          gstNumber: outlet.gstNumber,
+          fssaiLicenseNo: null,
         },
-        organization: org
-          ? {
-              id: org.id,
-              name: org.name,
-              gstNumber: org.gstNumber,
-            }
-          : null,
+        organization: bill.org,
       })
     );
   });
@@ -680,29 +713,12 @@ export async function orderRoutes(fastify: FastifyInstance) {
   // ─── Download Invoice PDF ───
   fastify.get("/api/v1/orders/:id/invoice/pdf", { preHandler: [requireMinRole("MANAGER")] }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const orgId = getOrganizationId(request);
-
-    const order = await db.query.orders.findFirst({
-      where: and(
-        eq(cloudSchema.orders.id, id),
-        eq(cloudSchema.orders.organizationId, orgId), inBranch(request, cloudSchema.orders.outletId)
-      ),
-      with: {
-        items: true,
-        invoice: true,
-        outlet: true,
-      },
-    });
-
-    if (!order) {
-      return reply.status(404).send(error("Order not found"));
-    }
-
-    const org = await db.query.organizations.findFirst({
-      where: eq(cloudSchema.organizations.id, orgId),
-    });
+    const bill = await loadBill(request, id);
+    if (!bill) return reply.status(404).send(error("Order not found"));
+    const { order, org } = bill;
 
     // Build PDF data
+    const amounts = lineGrossAmounts(order);
     const pdfData: InvoicePdfData = {
       orgName: org?.name || "Gustos",
       orgGstNumber: org?.gstNumber,
@@ -710,32 +726,31 @@ export async function orderRoutes(fastify: FastifyInstance) {
       outletAddress: order.outlet.address || "",
       outletPhone: order.outlet.phone,
       outletGstNumber: order.outlet.gstNumber,
-      outletFssaiNo: (order.outlet as any).fssaiLicenseNo || null,
+      outletFssaiNo: null,
       invoiceNumber: order.invoice?.invoiceNumber || order.orderNumber,
       invoiceDate: new Date(order.createdAt).toLocaleString("en-IN", {
         dateStyle: "medium",
         timeStyle: "short",
-        timeZone: "Asia/Kolkata",
+        timeZone: await getOrgTimeZone(order.organizationId),
       }),
       receiptStatus: order.invoice?.receiptStatus || "ORIGINAL",
       orderNumber: order.orderNumber,
       orderMode: order.orderMode,
-      tableName: order.tableId || null,
+      tableName: bill.tableName,
       customerName: order.customerName,
       customerPhone: order.customerPhone,
       waiterName: order.waiterName,
       cashierName: order.cashierName,
       paxCount: order.paxCount,
-      items: order.items.map((item) => ({
+      items: order.items.map((item, i) => ({
         name: item.menuItemName,
         variantName: item.variantName,
         quantity: item.quantity,
         unitPrice: Number(item.unitPrice),
         gstRate: item.gstRate,
-        modifiers: item.modifiers
-          ? JSON.parse(item.modifiers as string)
-          : [],
-        total: Number(item.unitPrice) * item.quantity,
+        modifiers: parseJsonArray(item.modifiers).map(String),
+        addOns: addOnsOf(item.addOns),
+        total: amounts[i]!,
       })),
       subtotal: Number(order.subtotal),
       discountAmount: Number(order.discountAmount),
@@ -770,82 +785,21 @@ export async function orderRoutes(fastify: FastifyInstance) {
   });
 
   // ─── Export Orders CSV ───
-  fastify.get("/api/v1/orders/export/csv", { preHandler: [requireMinRole("MANAGER")] }, async (request, reply) => {
-    const orgId = getOrganizationId(request);
+  fastify.get("/api/v1/orders/export/csv", { preHandler: [requireMinRole("MANAGER"), heavyReport] }, async (request, reply) => {
     const query = orderHistoryQuerySchema.parse(request.query);
+    const lines = exportOrders(await historyConditions(request, query), await getOrgTimeZone(getOrganizationId(request)));
 
-    const conditions: any[] = [
-      eq(cloudSchema.orders.organizationId, orgId), inBranch(request, cloudSchema.orders.outletId),
-    ];
-    if (query.outletId && query.outletId !== "all") {
-      conditions.push(eq(cloudSchema.orders.outletId, query.outletId));
+    // Read the first orders before answering: until then a problem can still be reported properly
+    const start = [await lines.next(), await lines.next()].map((r) => r.value || "").join("");
+    async function* body() {
+      yield start;
+      yield* lines;
     }
-
-    if (query.startDate || query.endDate) {
-      // Business-local calendar days (not the server's time zone)
-      const tz = await getOrgTimeZone(orgId);
-      if (query.startDate) {
-        conditions.push(gte(cloudSchema.orders.createdAt, startOfLocalDay(query.startDate, tz)));
-      }
-      if (query.endDate) {
-        conditions.push(lt(cloudSchema.orders.createdAt, localDayRange(query.endDate, query.endDate, tz).endExclusive));
-      }
-    }
-    if (query.status) {
-      conditions.push(eq(cloudSchema.orders.status, query.status));
-    }
-
-    const orders = await db.query.orders.findMany({
-      where: and(...conditions),
-      orderBy: (o, { desc }) => [desc(o.createdAt)],
-      with: { items: true },
-    });
-
-    // Build CSV
-    const headers = [
-      "Order Number",
-      "Date",
-      "Time",
-      "Type",
-      "Status",
-      "Items",
-      "Subtotal",
-      "Discount",
-      "Tax",
-      "Total",
-      "Payment Mode",
-      "Customer Name",
-      "Customer Phone",
-      "Waiter",
-    ];
-
-    const rows = orders.map((o) => [
-      o.orderNumber,
-      new Date(o.createdAt).toLocaleDateString("en-IN"),
-      new Date(o.createdAt).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
-      o.orderMode,
-      o.status,
-      String(o.items.reduce((s, i) => s + i.quantity, 0)),
-      Number(o.subtotal).toFixed(2),
-      Number(o.discountAmount).toFixed(2),
-      Number(o.taxAmount).toFixed(2),
-      Number(o.totalAmount).toFixed(2),
-      o.paymentMode || "",
-      o.customerName || "",
-      o.customerPhone || "",
-      o.waiterName || "",
-    ]);
-
-    const csvContent = [
-      headers.join(","),
-      ...rows.map((r) => r.map((v) => `"${v}"`).join(",")),
-    ].join("\n");
 
     const filename = `Orders_${query.startDate || "all"}_to_${query.endDate || "all"}.csv`;
     return reply
-      .header("Content-Type", "text/csv")
+      .header("Content-Type", "text/csv; charset=utf-8")
       .header("Content-Disposition", `attachment; filename="${filename}"`)
-      .send(csvContent);
+      .send(Readable.from(body()));
   });
 }
-

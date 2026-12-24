@@ -3,6 +3,20 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script>
+      // A 1080p Android TV gives web pages only 960 px of width (2x density),
+      // which squeezes the KDS header off screen. On landscape screens that
+      // narrow, lay the page out 1600 px wide and let the browser scale it to
+      // fit: 3 ticket columns, the whole header visible.
+      (function () {
+        try {
+          var w = screen.width, h = screen.height;
+          if (w > h && w < 1600) {
+            document.querySelector('meta[name="viewport"]').setAttribute("content", "width=1600");
+          }
+        } catch (e) {}
+      })();
+    </script>
     <meta name="description" content="Gusto's Kitchen Display System — Live KOT tracking for kitchen staff" />
 
     <!-- Android TV / Fullscreen hints -->

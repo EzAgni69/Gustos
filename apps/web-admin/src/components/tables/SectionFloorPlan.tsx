@@ -200,7 +200,7 @@ export function SectionFloorPlan({
                   />
                 </>
               ) : (
-                <div className="absolute top-0.5 right-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                <div className="absolute top-0.5 right-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100">
                   <DropdownMenu>
                     <DropdownMenuTrigger>
                       <Button variant="ghost" size="icon" className="h-6 w-6">

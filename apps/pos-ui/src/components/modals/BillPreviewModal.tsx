@@ -1,3 +1,4 @@
+import { lineAmount } from "@gusto/core-logic";
 import React, { useState, useEffect, useRef } from "react";
 import { useCartStore } from "../../store/useCartStore";
 import { useUIStore } from "../../store/useUIStore";
@@ -63,9 +64,9 @@ export const BillPreviewModal: React.FC = () => {
         name: ci.menuItemName,
         quantity: ci.quantity,
         unitPrice: ci.unitPrice,
-        amount: Math.round(ci.unitPrice * ci.quantity * 100) / 100,
+        amount: lineAmount(ci),
         variantName: ci.variantName,
-        modifiers: ci.modifiers,
+        modifiers: [...(ci.modifiers ?? []), ...(ci.addOns ?? []).map((a) => `+${a.name}`)],
         notes: ci.notes,
       }));
 

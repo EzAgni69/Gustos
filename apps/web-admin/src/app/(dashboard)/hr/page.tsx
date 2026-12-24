@@ -2,9 +2,8 @@
 
 import { useToast } from "@/lib/toast";
 import { useEffect, useState } from "react";
-import { type Shift, type Outlet, type CreateShift, createShiftSchema } from "@gusto/api-contracts";
+import { type Shift, type CreateShift, createShiftSchema } from "@gusto/api-contracts";
 import { useForm } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
 import {
   Card, CardContent, CardDescription, CardHeader, CardTitle,
 } from "@/components/ui/card";
@@ -22,14 +21,18 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Clock, Plus, Loader2, MoreHorizontal, Edit, Trash2 } from "lucide-react";
+import { formResolver } from "@/lib/form";
+import { useFormRefused } from "@/lib/use-form-refused";
 import { apiFetch } from "@/lib/api-client";
+import { useBranch } from "@/lib/use-branch";
+import { OutletSwitcher } from "@/components/shared/OutletSwitcher";
 import Link from "next/link";
 
 export default function HRShiftsPage() {
   const { toast } = useToast();
+  const refused = useFormRefused();
   const [shifts, setShifts] = useState<Shift[]>([]);
-  const [outlets, setOutlets] = useState<Outlet[]>([]);
-  const [currentOutletId, setCurrentOutletId] = useState("");
+  const { outlets, outletId, selectOutlet, error: branchError } = useBranch();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -37,36 +40,30 @@ export default function HRShiftsPage() {
   const [editingShift, setEditingShift] = useState<Shift | null>(null);
 
   const form = useForm<CreateShift>({
-    resolver: zodResolver(createShiftSchema) as any,
+    resolver: formResolver(createShiftSchema),
     defaultValues: { outletId: "", name: "", startTime: "09:00", endTime: "17:00", isActive: true },
   });
 
-  const loadData = async () => {
+  useEffect(() => {
+    if (!outletId) return;
+    let stale = false;
     setLoading(true);
     setError("");
-    const outletsRes = await apiFetch<Outlet[]>("/outlets");
-    if (outletsRes.success && outletsRes.data && outletsRes.data.length > 0) {
-      setOutlets(outletsRes.data);
-      const outletId = outletsRes.data[0]!.id;
-      setCurrentOutletId(outletId);
-      form.setValue("outletId", outletId);
-      const shiftsRes = await apiFetch<Shift[]>(`/hr/shifts?outletId=${outletId}`);
-      if (shiftsRes.success && shiftsRes.data) {
-        setShifts(shiftsRes.data);
-      } else {
-        setError(shiftsRes.message || "Failed to load shifts.");
-      }
-    } else {
-      setError(outletsRes.message || "Failed to load outlets.");
-    }
-    setLoading(false);
-  };
-
-  useEffect(() => { loadData(); }, []);
+    apiFetch<Shift[]>(`/hr/shifts?outletId=${outletId}`).then((res) => {
+      if (stale) return; // another branch was picked meanwhile
+      setShifts(res.success && res.data ? res.data : []);
+      if (!res.success) setError(res.message || "Failed to load shifts.");
+      setLoading(false);
+    });
+    return () => { stale = true; };
+  }, [outletId]);
+  useEffect(() => {
+    if (branchError) { setError(branchError); setLoading(false); }
+  }, [branchError]);
 
   const openCreateModal = () => {
     setEditingShift(null);
-    form.reset({ outletId: currentOutletId, name: "", startTime: "09:00", endTime: "17:00", isActive: true });
+    form.reset({ outletId, name: "", startTime: "09:00", endTime: "17:00", isActive: true });
     setIsModalOpen(true);
   };
 
@@ -95,7 +92,8 @@ export default function HRShiftsPage() {
         body: JSON.stringify(data),
       });
       if (res.success && res.data) {
-        setShifts([...shifts, res.data]);
+        if (res.data.outletId === outletId) setShifts([...shifts, res.data]);
+        else selectOutlet(res.data.outletId);
         setIsModalOpen(false);
       } else {
         toast({ title: "Creation failed", description: res.message, variant: "error" });
@@ -121,7 +119,8 @@ export default function HRShiftsPage() {
           <h1 className="text-2xl font-bold tracking-tight text-gray-900">HR — Shifts</h1>
           <p className="text-gray-500">Manage work shifts and schedules for your outlets.</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <OutletSwitcher outlets={outlets} currentOutletId={outletId} onOutletChange={selectOutlet} />
           <Link href="/hr/attendance">
             <Button variant="outline" className="bg-white">Attendance</Button>
           </Link>
@@ -133,7 +132,7 @@ export default function HRShiftsPage() {
               <Plus className="w-4 h-4 mr-2" />Add Shift
             </Button>
             <DialogContent className="sm:max-w-[425px]">
-              <form onSubmit={form.handleSubmit(handleSaveShift)}>
+              <form onSubmit={form.handleSubmit(handleSaveShift, refused)}>
                 <DialogHeader>
                   <DialogTitle>{editingShift ? "Edit Shift" : "Add Shift"}</DialogTitle>
                   <DialogDescription>{editingShift ? "Update this shift." : "Create a new work shift."}</DialogDescription>

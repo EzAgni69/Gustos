@@ -4,7 +4,6 @@ import { useToast } from "@/lib/toast";
 import { useEffect, useState } from "react";
 import { type LoyaltyTransaction, type AdjustLoyalty, adjustLoyaltySchema } from "@gusto/api-contracts";
 import { useForm } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
 import {
   Card, CardContent, CardDescription, CardHeader, CardTitle,
 } from "@/components/ui/card";
@@ -18,12 +17,15 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Star, Loader2, ArrowLeft } from "lucide-react";
+import { formResolver } from "@/lib/form";
+import { useFormRefused } from "@/lib/use-form-refused";
 import { apiFetch } from "@/lib/api-client";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 
 export default function LoyaltyPage() {
   const { toast } = useToast();
+  const refused = useFormRefused();
   const params = useParams();
   const customerId = params.customerId as string;
 
@@ -35,7 +37,7 @@ export default function LoyaltyPage() {
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const form = useForm<AdjustLoyalty>({
-    resolver: zodResolver(adjustLoyaltySchema) as any,
+    resolver: formResolver(adjustLoyaltySchema),
     defaultValues: { customerId, points: 0, description: "" },
   });
 
@@ -110,7 +112,7 @@ export default function LoyaltyPage() {
             <Star className="w-4 h-4 mr-2" />Manual Adjust
           </Button>
           <DialogContent className="sm:max-w-[400px]">
-            <form onSubmit={form.handleSubmit(handleAdjust)}>
+            <form onSubmit={form.handleSubmit(handleAdjust, refused)}>
               <DialogHeader>
                 <DialogTitle>Manual Points Adjustment</DialogTitle>
                 <DialogDescription>Add or remove loyalty points. Use negative value to deduct.</DialogDescription>

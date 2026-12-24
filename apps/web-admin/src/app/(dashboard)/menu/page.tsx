@@ -1,9 +1,8 @@
 "use client";
 
 import { useToast } from "@/lib/toast";
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useRef, useState, useMemo } from "react";
 import { useForm, Controller } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
 import {
   createMenuItemSchema,
   type CreateMenuItem,
@@ -60,6 +59,10 @@ import {
   RefreshCw,
   CirclePlus,
 } from "lucide-react";
+import { formResolver } from "@/lib/form";
+import { useFormRefused } from "@/lib/use-form-refused";
+import { fetchAll } from "@/lib/fetch-all";
+import { useLatest } from "@/lib/use-latest";
 import { apiFetch } from "@/lib/api-client";
 import { useRealtimeEvent } from "@/lib/socket-context";
 import { getPersistedOutletId, setPersistedOutletId } from "@/lib/outlet-context";
@@ -74,6 +77,7 @@ interface VariantRow {
 
 export default function MenuPage() {
   const { toast } = useToast();
+  const refused = useFormRefused();
   const [menuItems, setMenuItems] = useState<MenuItem[]>([]);
   const [categories, setCategories] = useState<MenuCategory[]>([]);
   const [outlets, setOutlets] = useState<Outlet[]>([]);
@@ -99,6 +103,7 @@ export default function MenuPage() {
   // Category Modal State
   const [isCategoryModalOpen, setIsCategoryModalOpen] = useState(false);
   const [categoryName, setCategoryName] = useState("");
+  const savingCategory = useRef(false);
   const [editingCategoryId, setEditingCategoryId] = useState<string | null>(null);
 
   // Add-ons
@@ -108,7 +113,7 @@ export default function MenuPage() {
   // Load Standard Menu Modal State
 
   const form = useForm<CreateMenuItem & { isActive?: boolean }>({
-    resolver: zodResolver(createMenuItemSchema) as any,
+    resolver: formResolver(createMenuItemSchema),
     defaultValues: {
       outletId: "",
       categoryId: "",
@@ -130,6 +135,26 @@ export default function MenuPage() {
     }
     return map;
   }, [categories]);
+
+  const startLoad = useLatest();
+  const loadMenu = async (outletId: string) => {
+    const stillWanted = startLoad();
+    const [itemsRes, catRes, addOnRes] = await Promise.all([
+      fetchAll<MenuItem>(`/menu/items?outletId=${outletId}`),
+      apiFetch<MenuCategory[]>(`/menu/categories?outletId=${outletId}`),
+      apiFetch<AddOnGroupDto[]>(`/menu/addon-groups?outletId=${outletId}`),
+    ]);
+    if (!stillWanted()) return; // another branch was picked meanwhile
+    if (itemsRes.success && itemsRes.data) setMenuItems(itemsRes.data);
+    if (catRes.success && catRes.data) {
+      setCategories(catRes.data);
+      if (catRes.data[0]) form.setValue("categoryId", catRes.data[0].id);
+    }
+    if (addOnRes.success && addOnRes.data) setAddOnGroups(addOnRes.data);
+    const failed = [itemsRes, catRes, addOnRes].find((res) => !res.success);
+    if (failed) setError(failed.message || "Failed to load the menu of this outlet.");
+    setSwitcherLoading(false);
+  };
 
   const loadData = async () => {
     setLoading(true);
@@ -156,30 +181,12 @@ export default function MenuPage() {
       setPersistedOutletId(initialOutletId);
       form.setValue("outletId", initialOutletId);
 
-      const [itemsRes, catRes, addOnRes] = await Promise.all([
-        apiFetch<MenuItem[]>(`/menu/items?outletId=${initialOutletId}&limit=500`),
-        apiFetch<MenuCategory[]>(`/menu/categories?outletId=${initialOutletId}`),
-        apiFetch<AddOnGroupDto[]>(`/menu/addon-groups?outletId=${initialOutletId}`),
-      ]);
-      setAddOnGroups(addOnRes.success && addOnRes.data ? addOnRes.data : []);
-
-      if (catRes.success && catRes.data) {
-        setCategories(catRes.data);
-        if (catRes.data.length > 0 && catRes.data[0]) {
-          form.setValue("categoryId", catRes.data[0].id);
-        }
-      } else if (!catRes.success) {
-        setError(catRes.message || "Failed to load categories.");
-      }
-
-      if (itemsRes.success && itemsRes.data) {
-        setMenuItems(itemsRes.data);
-      } else if (!itemsRes.success) {
-        setError(itemsRes.message || "Failed to load menu items.");
-      }
+      await loadMenu(initialOutletId);
     } else {
       setError(
-        outletsRes.message || "Failed to load outlets. Ensure the API server is running."
+        outletsRes.success
+          ? "Create an outlet first. Every outlet has its own menu."
+          : outletsRes.message || "Failed to load outlets."
       );
     }
     setLoading(false);
@@ -202,41 +209,7 @@ export default function MenuPage() {
     setSwitcherLoading(true);
     setError("");
 
-    const timeoutId = setTimeout(() => {
-      setSwitcherLoading(false);
-      setError("Data could not be loaded in time. Please try again.");
-    }, 5_000);
-
-    try {
-      const [itemsRes, catRes, addOnRes] = await Promise.all([
-        apiFetch<MenuItem[]>(`/menu/items?outletId=${newOutletId}&limit=500`),
-        apiFetch<MenuCategory[]>(`/menu/categories?outletId=${newOutletId}`),
-        apiFetch<AddOnGroupDto[]>(`/menu/addon-groups?outletId=${newOutletId}`),
-      ]);
-
-      clearTimeout(timeoutId);
-      setAddOnGroups(addOnRes.success && addOnRes.data ? addOnRes.data : []);
-
-      if (catRes.success && catRes.data) {
-        setCategories(catRes.data);
-        if (catRes.data.length > 0 && catRes.data[0]) {
-          form.setValue("categoryId", catRes.data[0].id);
-        }
-      } else if (!catRes.success) {
-        setError(catRes.message || "Failed to load categories for the selected outlet.");
-      }
-
-      if (itemsRes.success && itemsRes.data) {
-        setMenuItems(itemsRes.data);
-      } else if (!itemsRes.success) {
-        setError(itemsRes.message || "Failed to load menu items for the selected outlet.");
-      }
-    } catch {
-      clearTimeout(timeoutId);
-      setError("Failed to load data for the selected outlet. Please try again.");
-    } finally {
-      setSwitcherLoading(false);
-    }
+    await loadMenu(newOutletId);
   };
 
   // ─── Filtered Items ───
@@ -388,7 +361,7 @@ export default function MenuPage() {
     const variantsString =
       hasVariants && variantList.length > 0
         ? JSON.stringify(variantList.filter((v) => v.name.trim().length > 0))
-        : undefined;
+        : null;
 
     // If variants exist, set base price to first variant's price if base price was not set
     let finalPrice = data.price;
@@ -402,7 +375,7 @@ export default function MenuPage() {
         body: JSON.stringify({
           categoryId: data.categoryId,
           name: data.name,
-          description: data.description || undefined,
+          description: data.description || null,
           price: finalPrice,
           gstRate: data.gstRate,
           isVeg: data.isVeg,
@@ -413,7 +386,7 @@ export default function MenuPage() {
       });
 
       if (res.success && res.data) {
-        setMenuItems(menuItems.map((m) => (m.id === editingItem.id ? res.data! : m)));
+        setMenuItems((prev) => prev.map((m) => (m.id === editingItem.id ? res.data! : m)));
         setIsItemModalOpen(false);
         toast({ title: "Updated", description: "Menu item updated successfully.", variant: "success" });
       } else {
@@ -431,7 +404,8 @@ export default function MenuPage() {
       });
 
       if (res.success && res.data) {
-        setMenuItems([...menuItems, res.data]);
+        const created = res.data;
+        setMenuItems((prev) => [...prev, created]);
         setIsItemModalOpen(false);
         toast({ title: "Created", description: "Menu item created successfully.", variant: "success" });
       } else {
@@ -446,7 +420,7 @@ export default function MenuPage() {
     if (!confirm("Are you sure you want to delete this dish?")) return;
     const res = await apiFetch(`/menu/items/${id}`, { method: "DELETE" });
     if (res.success) {
-      setMenuItems(menuItems.filter((m) => m.id !== id));
+      setMenuItems((prev) => prev.filter((m) => m.id !== id));
       toast({ title: "Deleted", description: "Menu item removed.", variant: "default" });
     } else {
       toast({ title: "Delete failed", description: res.message || "Failed to delete item", variant: "error" });
@@ -455,38 +429,29 @@ export default function MenuPage() {
 
   // ─── Category Management Methods ───
   const handleSaveCategory = async () => {
-    if (!categoryName.trim() || !currentOutletId) return;
-
-    if (editingCategoryId) {
-      const res = await apiFetch<MenuCategory>(`/menu/categories/${editingCategoryId}`, {
-        method: "PUT",
-        body: JSON.stringify({ name: categoryName }),
-      });
-      if (res.success && res.data) {
-        setCategories(categories.map((c) => (c.id === editingCategoryId ? res.data! : c)));
-        setEditingCategoryId(null);
-        setCategoryName("");
-        toast({ title: "Category Updated", description: "Category renamed successfully.", variant: "success" });
-      }
-    } else {
-      const res = await apiFetch<MenuCategory>("/menu/categories", {
-        method: "POST",
-        body: JSON.stringify({ name: categoryName, outletId: currentOutletId }),
-      });
-      if (res.success && res.data) {
-        setCategories([...categories, res.data]);
-        setCategoryName("");
-        toast({ title: "Category Created", description: "New category added.", variant: "success" });
-      }
+    if (!categoryName.trim() || !currentOutletId || savingCategory.current) return;
+    savingCategory.current = true; // at once: a second click comes before the screen has changed
+    const res = editingCategoryId
+      ? await apiFetch<MenuCategory>(`/menu/categories/${editingCategoryId}`, { method: "PUT", body: JSON.stringify({ name: categoryName }) })
+      : await apiFetch<MenuCategory>("/menu/categories", { method: "POST", body: JSON.stringify({ name: categoryName, outletId: currentOutletId }) });
+    savingCategory.current = false;
+    const saved = res.data;
+    if (!res.success || !saved) {
+      toast({ title: "Category not saved", description: res.message || "Please try again.", variant: "error" });
+      return;
     }
+    setCategories((prev) => (editingCategoryId ? prev.map((c) => (c.id === saved.id ? saved : c)) : [...prev, saved]));
+    setEditingCategoryId(null);
+    setCategoryName("");
+    toast({ title: editingCategoryId ? "Category Updated" : "Category Created", variant: "success" });
   };
 
   const handleDeleteCategory = async (id: string) => {
     if (!confirm("Are you sure? This will delete all dishes inside this category.")) return;
     const res = await apiFetch(`/menu/categories/${id}`, { method: "DELETE" });
     if (res.success) {
-      setCategories(categories.filter((c) => c.id !== id));
-      setMenuItems(menuItems.filter((m) => m.categoryId !== id));
+      setCategories((prev) => prev.filter((c) => c.id !== id));
+      setMenuItems((prev) => prev.filter((m) => m.categoryId !== id));
       toast({ title: "Category Deleted", description: "Category removed.", variant: "default" });
     } else {
       toast({ title: "Delete failed", description: res.message || "Failed to delete category", variant: "error" });
@@ -962,7 +927,7 @@ export default function MenuPage() {
       {/* ─── Add / Edit Item Modal ─── */}
       <Dialog open={isItemModalOpen} onOpenChange={setIsItemModalOpen}>
         <DialogContent className="sm:max-w-[620px] max-h-[90vh] overflow-y-auto">
-          <form onSubmit={form.handleSubmit(handleSaveItem)}>
+          <form onSubmit={form.handleSubmit(handleSaveItem, refused)}>
             <DialogHeader>
               <DialogTitle>{editingItem ? "Edit Menu Dish" : "Add New Dish"}</DialogTitle>
               <DialogDescription>

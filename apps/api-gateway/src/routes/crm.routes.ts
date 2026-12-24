@@ -22,8 +22,8 @@
  * POST /api/v1/crm/loyalty/adjust                — Manual adjust (admin)
  */
 
-import type { FastifyInstance } from "fastify";
-import { eq, and, count, gte, ilike } from "drizzle-orm";
+import type { FastifyInstance, FastifyRequest } from "fastify";
+import { eq, and, count, gte, ilike, inArray } from "drizzle-orm";
 import {
   createFeedbackSchema,
   listFeedbacksQuerySchema,
@@ -40,11 +40,64 @@ import * as schema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
 import { getOrganizationId, requireMinRole } from "../middleware/auth.js";
 import { inBranch, requireAllBranches } from "../utils/branch-scope.js";
+import { requireOutlet } from "../utils/outlets.js";
+import { HttpError } from "../utils/http-error.js";
+import { lockFor, type Tx } from "../utils/locks.js";
+import { contains } from "../utils/search.js";
 import { success, paginated, error } from "../utils/response.js";
 
 // ─── Loyalty Config ───
 // Earn 1 point per ₹10 spent. Configurable per org in a future phase.
 const LOYALTY_EARN_RATE = 10; // ₹ spent per point earned
+
+/** Branches a coupon is limited to; null = valid at every branch. */
+function parseOutletIds(json: string | null): string[] | null {
+  try {
+    const ids = JSON.parse(json ?? "null");
+    return Array.isArray(ids) && ids.length > 0 ? ids : null;
+  } catch {
+    return null;
+  }
+}
+
+/** What to store for `outletIds`, after checking that they are this organization's branches. */
+async function couponOutlets(orgId: string, outletIds: string[] | undefined): Promise<string | null> {
+  const ids = [...new Set(outletIds ?? [])];
+  if (ids.length === 0) return null;
+  const mine = await db.$count(schema.outlets, and(eq(schema.outlets.organizationId, orgId), inArray(schema.outlets.id, ids)));
+  if (mine !== ids.length) throw new HttpError(400, "Outlet not found in your organization");
+  return JSON.stringify(ids);
+}
+
+function checkCoupon(c: { type: string; value: number; validFrom: Date; validUntil: Date }): void {
+  if (c.type === "PERCENTAGE" && c.value > 100) throw new HttpError(400, "A percentage discount cannot be more than 100%");
+  if (c.validUntil < c.validFrom) throw new HttpError(400, "The coupon would end before it starts");
+}
+
+/** A bill of this organization (and, for a branch user, of their branch). */
+async function findBill(executor: Pick<Tx, "query">, request: FastifyRequest, orderId: string) {
+  const order = await executor.query.orders.findFirst({
+    where: and(
+      eq(schema.orders.id, orderId),
+      eq(schema.orders.organizationId, getOrganizationId(request)),
+      inBranch(request, schema.orders.outletId)
+    ),
+    columns: { id: true, outletId: true, status: true, totalAmount: true },
+  });
+  if (!order) throw new HttpError(404, "Order not found");
+  return order;
+}
+
+/** Hold the customer's balance until the transaction ends, so points are counted one bill at a time. */
+async function lockCustomer(tx: Tx, orgId: string, customerId: string) {
+  const [customer] = await tx
+    .select()
+    .from(schema.customers)
+    .where(and(eq(schema.customers.id, customerId), eq(schema.customers.organizationId, orgId)))
+    .for("update");
+  if (!customer) throw new HttpError(404, "Customer not found");
+  return customer;
+}
 
 export async function crmRoutes(fastify: FastifyInstance) {
   fastify.addHook("preHandler", fastify.authenticate);
@@ -80,7 +133,7 @@ export async function crmRoutes(fastify: FastifyInstance) {
           where,
           limit: query.limit,
           offset: (query.page - 1) * query.limit,
-          orderBy: (f, { desc }) => [desc(f.createdAt)],
+          orderBy: (f, { desc }) => [desc(f.createdAt), desc(f.id)],
           with: { customer: true, order: true },
         }),
         db.select({ count: count() }).from(schema.feedbacks).where(where),
@@ -98,6 +151,22 @@ export async function crmRoutes(fastify: FastifyInstance) {
     async (request, reply) => {
       const orgId = getOrganizationId(request);
       const body = createFeedbackSchema.parse(request.body);
+
+      // Everything it points at must be this organization's own
+      if (body.outletId) await requireOutlet(orgId, body.outletId);
+      if (body.orderId) {
+        const order = await findBill(db, request, body.orderId);
+        if (body.outletId && order.outletId !== body.outletId) {
+          return reply.status(400).send(error("This order belongs to a different outlet"));
+        }
+      }
+      if (body.customerId) {
+        const customer = await db.query.customers.findFirst({
+          where: and(eq(schema.customers.id, body.customerId), eq(schema.customers.organizationId, orgId)),
+          columns: { id: true },
+        });
+        if (!customer) return reply.status(404).send(error("Customer not found"));
+      }
 
       const results = await db
         .insert(schema.feedbacks)
@@ -130,7 +199,7 @@ export async function crmRoutes(fastify: FastifyInstance) {
         conditions.push(eq(schema.coupons.isActive, query.isActive));
       }
       if (query.search) {
-        conditions.push(ilike(schema.coupons.code, `%${query.search}%`));
+        conditions.push(ilike(schema.coupons.code, contains(query.search)));
       }
 
       const where = and(...conditions);
@@ -140,7 +209,7 @@ export async function crmRoutes(fastify: FastifyInstance) {
           where,
           limit: query.limit,
           offset: (query.page - 1) * query.limit,
-          orderBy: (c, { desc }) => [desc(c.createdAt)],
+          orderBy: (c, { desc }) => [desc(c.createdAt), desc(c.id)],
         }),
         db.select({ count: count() }).from(schema.coupons).where(where),
       ]);
@@ -153,7 +222,7 @@ export async function crmRoutes(fastify: FastifyInstance) {
         maxDiscountAmount: c.maxDiscountAmount
           ? Number(c.maxDiscountAmount)
           : null,
-        outletIds: c.outletIds ? JSON.parse(c.outletIds) : null,
+        outletIds: parseOutletIds(c.outletIds),
       }));
 
       return reply.send(paginated(formatted, total, query.page, query.limit));
@@ -170,21 +239,18 @@ export async function crmRoutes(fastify: FastifyInstance) {
       const orgId = getOrganizationId(request);
       const body = createCouponSchema.parse(request.body);
 
-      // Check for duplicate code in this org
-      const existing = await db.query.coupons.findFirst({
-        where: and(
-          eq(schema.coupons.organizationId, orgId),
-          eq(schema.coupons.code, body.code)
-        ),
-      });
+      checkCoupon(body);
+      const outletIds = await couponOutlets(orgId, body.outletIds);
 
-      if (existing) {
-        return reply
-          .status(409)
-          .send(error("Coupon code already exists"));
-      }
-
-      const results = await db
+      const results = await db.transaction(async (tx) => {
+        // One coupon per code, also when "save" is pressed twice
+        await lockFor(tx, "coupon", orgId, body.code);
+        const existing = await tx.query.coupons.findFirst({
+          where: and(eq(schema.coupons.organizationId, orgId), eq(schema.coupons.code, body.code)),
+          columns: { id: true },
+        });
+        if (existing) throw new HttpError(409, "Coupon code already exists");
+        return tx
         .insert(schema.coupons)
         .values({
           organizationId: orgId,
@@ -199,12 +265,13 @@ export async function crmRoutes(fastify: FastifyInstance) {
             ? String(body.maxDiscountAmount)
             : null,
           usageLimit: body.usageLimit || null,
-          outletIds: body.outletIds ? JSON.stringify(body.outletIds) : null,
+          outletIds,
           validFrom: body.validFrom,
           validUntil: body.validUntil,
           isActive: body.isActive,
         })
         .returning();
+      });
       const coupon = results[0]!;
 
       return reply.status(201).send(success(coupon, "Coupon created"));
@@ -222,6 +289,17 @@ export async function crmRoutes(fastify: FastifyInstance) {
       const orgId = getOrganizationId(request);
       const body = updateCouponSchema.parse(request.body);
 
+      const current = await db.query.coupons.findFirst({
+        where: and(eq(schema.coupons.id, id), eq(schema.coupons.organizationId, orgId)),
+      });
+      if (!current) return reply.status(404).send(error("Coupon not found"));
+      checkCoupon({
+        type: current.type,
+        value: body.value ?? Number(current.value),
+        validFrom: body.validFrom ?? current.validFrom,
+        validUntil: body.validUntil ?? current.validUntil,
+      });
+
       const updateData: Record<string, unknown> = { updatedAt: new Date() };
 
       if (body.value !== undefined) updateData.value = String(body.value);
@@ -232,7 +310,7 @@ export async function crmRoutes(fastify: FastifyInstance) {
         updateData.maxDiscountAmount = body.maxDiscountAmount !== null ? String(body.maxDiscountAmount) : null;
       if (body.usageLimit !== undefined) updateData.usageLimit = body.usageLimit;
       if (body.outletIds !== undefined)
-        updateData.outletIds = JSON.stringify(body.outletIds);
+        updateData.outletIds = await couponOutlets(orgId, body.outletIds);
       if (body.validFrom !== undefined) updateData.validFrom = body.validFrom;
       if (body.validUntil !== undefined) updateData.validUntil = body.validUntil;
       if (body.isActive !== undefined) updateData.isActive = body.isActive;
@@ -327,8 +405,8 @@ export async function crmRoutes(fastify: FastifyInstance) {
       }
 
       // Check outlet restriction
-      if (coupon.outletIds) {
-        const allowedOutlets: string[] = JSON.parse(coupon.outletIds);
+      const allowedOutlets = parseOutletIds(coupon.outletIds);
+      if (allowedOutlets) {
         if (!allowedOutlets.includes(body.outletId)) {
           return reply
             .status(400)
@@ -430,7 +508,7 @@ export async function crmRoutes(fastify: FastifyInstance) {
           where,
           limit: query.limit,
           offset: (query.page - 1) * query.limit,
-          orderBy: (t, { desc }) => [desc(t.createdAt)],
+          orderBy: (t, { desc }) => [desc(t.createdAt), desc(t.id)],
         }),
         db
           .select({ count: count() })
@@ -451,60 +529,48 @@ export async function crmRoutes(fastify: FastifyInstance) {
       const orgId = getOrganizationId(request);
       const body = earnLoyaltySchema.parse(request.body);
 
-      const customer = await db.query.customers.findFirst({
-        where: and(
-          eq(schema.customers.id, body.customerId),
-          eq(schema.customers.organizationId, orgId)
-        ),
+      const result = await db.transaction(async (tx) => {
+        const order = await findBill(tx, request, body.orderId);
+        if (order.status === "CANCELLED") throw new HttpError(400, "A cancelled order earns no points");
+        const customer = await lockCustomer(tx, orgId, body.customerId);
+
+        // Points are for what the bill says, and once per bill
+        const amount = Math.min(body.orderAmount, Number(order.totalAmount));
+        const pointsEarned = Math.floor(amount / LOYALTY_EARN_RATE);
+        await lockFor(tx, "loyalty", order.id);
+        const earlier = await tx.query.loyaltyTransactions.findFirst({
+          where: and(eq(schema.loyaltyTransactions.orderId, order.id), eq(schema.loyaltyTransactions.type, "EARN")),
+          columns: { id: true },
+        });
+        if (earlier || pointsEarned <= 0) return { pointsEarned: 0, balance: customer.loyaltyPoints };
+
+        const balance = customer.loyaltyPoints + pointsEarned;
+        await tx
+          .update(schema.customers)
+          .set({
+            loyaltyPoints: balance,
+            totalVisits: customer.totalVisits + 1,
+            totalSpend: String(Math.round((Number(customer.totalSpend) + amount) * 100) / 100),
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.customers.id, customer.id));
+        const [transaction] = await tx
+          .insert(schema.loyaltyTransactions)
+          .values({
+            organizationId: orgId,
+            customerId: customer.id,
+            orderId: order.id,
+            type: "EARN",
+            points: pointsEarned,
+            balanceAfter: balance,
+            description: `Earned ${pointsEarned} points on order ₹${amount}`,
+          })
+          .returning();
+        return { pointsEarned, balance, transaction };
       });
 
-      if (!customer) {
-        return reply.status(404).send(error("Customer not found"));
-      }
-
-      const pointsEarned = Math.floor(body.orderAmount / LOYALTY_EARN_RATE);
-      if (pointsEarned <= 0) {
-        return reply.send(
-          success({ pointsEarned: 0, balance: customer.loyaltyPoints })
-        );
-      }
-
-      const newBalance = customer.loyaltyPoints + pointsEarned;
-
-      // Update customer
-      await db
-        .update(schema.customers)
-        .set({
-          loyaltyPoints: newBalance,
-          totalVisits: customer.totalVisits + 1,
-          totalSpend: String(Number(customer.totalSpend) + body.orderAmount),
-          updatedAt: new Date(),
-        })
-        .where(eq(schema.customers.id, body.customerId));
-
-      // Record transaction
-      const results = await db
-        .insert(schema.loyaltyTransactions)
-        .values({
-          organizationId: orgId,
-          customerId: body.customerId,
-          orderId: body.orderId,
-          type: "EARN",
-          points: pointsEarned,
-          balanceAfter: newBalance,
-          description: `Earned ${pointsEarned} points on order ₹${body.orderAmount}`,
-        })
-        .returning();
-
       return reply.send(
-        success(
-          {
-            pointsEarned,
-            balance: newBalance,
-            transaction: results[0],
-          },
-          `${pointsEarned} loyalty points earned`
-        )
+        result.pointsEarned > 0 ? success(result, `${result.pointsEarned} loyalty points earned`) : success(result)
       );
     }
   );
@@ -517,60 +583,33 @@ export async function crmRoutes(fastify: FastifyInstance) {
       const orgId = getOrganizationId(request);
       const body = redeemLoyaltySchema.parse(request.body);
 
-      const customer = await db.query.customers.findFirst({
-        where: and(
-          eq(schema.customers.id, body.customerId),
-          eq(schema.customers.organizationId, orgId)
-        ),
+      const result = await db.transaction(async (tx) => {
+        if (body.orderId) await findBill(tx, request, body.orderId);
+        const customer = await lockCustomer(tx, orgId, body.customerId);
+        if (customer.loyaltyPoints < body.points) {
+          throw new HttpError(400, `Insufficient points. Balance: ${customer.loyaltyPoints}, Requested: ${body.points}`);
+        }
+        const balance = customer.loyaltyPoints - body.points;
+        await tx
+          .update(schema.customers)
+          .set({ loyaltyPoints: balance, updatedAt: new Date() })
+          .where(eq(schema.customers.id, customer.id));
+        const [transaction] = await tx
+          .insert(schema.loyaltyTransactions)
+          .values({
+            organizationId: orgId,
+            customerId: customer.id,
+            orderId: body.orderId || null,
+            type: "REDEEM",
+            points: -body.points,
+            balanceAfter: balance,
+            description: `Redeemed ${body.points} points`,
+          })
+          .returning();
+        return { pointsRedeemed: body.points, balance, transaction };
       });
 
-      if (!customer) {
-        return reply.status(404).send(error("Customer not found"));
-      }
-
-      if (customer.loyaltyPoints < body.points) {
-        return reply
-          .status(400)
-          .send(
-            error(
-              `Insufficient points. Balance: ${customer.loyaltyPoints}, Requested: ${body.points}`
-            )
-          );
-      }
-
-      const newBalance = customer.loyaltyPoints - body.points;
-
-      await db
-        .update(schema.customers)
-        .set({
-          loyaltyPoints: newBalance,
-          updatedAt: new Date(),
-        })
-        .where(eq(schema.customers.id, body.customerId));
-
-      const results = await db
-        .insert(schema.loyaltyTransactions)
-        .values({
-          organizationId: orgId,
-          customerId: body.customerId,
-          orderId: body.orderId || null,
-          type: "REDEEM",
-          points: -body.points,
-          balanceAfter: newBalance,
-          description: `Redeemed ${body.points} points`,
-        })
-        .returning();
-
-      return reply.send(
-        success(
-          {
-            pointsRedeemed: body.points,
-            balance: newBalance,
-            transaction: results[0],
-          },
-          `${body.points} loyalty points redeemed`
-        )
-      );
+      return reply.send(success(result, `${body.points} loyalty points redeemed`));
     }
   );
 
@@ -582,55 +621,29 @@ export async function crmRoutes(fastify: FastifyInstance) {
       const orgId = getOrganizationId(request);
       const body = adjustLoyaltySchema.parse(request.body);
 
-      const customer = await db.query.customers.findFirst({
-        where: and(
-          eq(schema.customers.id, body.customerId),
-          eq(schema.customers.organizationId, orgId)
-        ),
+      const result = await db.transaction(async (tx) => {
+        const customer = await lockCustomer(tx, orgId, body.customerId);
+        const balance = customer.loyaltyPoints + body.points;
+        if (balance < 0) throw new HttpError(400, "Adjustment would result in negative balance");
+        await tx
+          .update(schema.customers)
+          .set({ loyaltyPoints: balance, updatedAt: new Date() })
+          .where(eq(schema.customers.id, customer.id));
+        const [transaction] = await tx
+          .insert(schema.loyaltyTransactions)
+          .values({
+            organizationId: orgId,
+            customerId: customer.id,
+            type: "ADJUST",
+            points: body.points,
+            balanceAfter: balance,
+            description: body.description,
+          })
+          .returning();
+        return { adjustment: body.points, balance, transaction };
       });
 
-      if (!customer) {
-        return reply.status(404).send(error("Customer not found"));
-      }
-
-      const newBalance = customer.loyaltyPoints + body.points;
-
-      if (newBalance < 0) {
-        return reply
-          .status(400)
-          .send(error("Adjustment would result in negative balance"));
-      }
-
-      await db
-        .update(schema.customers)
-        .set({
-          loyaltyPoints: newBalance,
-          updatedAt: new Date(),
-        })
-        .where(eq(schema.customers.id, body.customerId));
-
-      const results = await db
-        .insert(schema.loyaltyTransactions)
-        .values({
-          organizationId: orgId,
-          customerId: body.customerId,
-          type: "ADJUST",
-          points: body.points,
-          balanceAfter: newBalance,
-          description: body.description,
-        })
-        .returning();
-
-      return reply.send(
-        success(
-          {
-            adjustment: body.points,
-            balance: newBalance,
-            transaction: results[0],
-          },
-          "Loyalty points adjusted"
-        )
-      );
+      return reply.send(success(result, "Loyalty points adjusted"));
     }
   );
 }

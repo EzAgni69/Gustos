@@ -15,6 +15,7 @@ import * as cloudSchema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
 import { requireMinRole, getOrganizationId } from "../middleware/auth.js";
 import { success, error } from "../utils/response.js";
+import { forgetOrgTimeZone } from "../utils/business-time.js";
 
 export async function organizationRoutes(fastify: FastifyInstance) {
   // All routes require authentication
@@ -70,6 +71,8 @@ export async function organizationRoutes(fastify: FastifyInstance) {
       if (!updated) {
         return reply.status(404).send(error("Organization not found"));
       }
+
+      forgetOrgTimeZone(targetId);
 
       return reply.send(success(updated, "Organization updated"));
     }

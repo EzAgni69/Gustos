@@ -3,7 +3,6 @@
 import { useToast } from "@/lib/toast";
 import { useEffect, useState } from "react";
 import { useForm } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
 import {
   createOutletSchema,
   type CreateOutlet,
@@ -56,13 +55,18 @@ import {
   Building2,
   Copy,
   KeyRound,
+  DoorClosed,
+  DoorOpen,
 } from "lucide-react";
+import { formResolver } from "@/lib/form";
+import { useFormRefused } from "@/lib/use-form-refused";
 import { apiFetch } from "@/lib/api-client";
 import { FranchiseFormDialog, FranchiseDeleteDialog } from "@/components/outlets/FranchiseDialogs";
 import { SyncMonitor } from "@/components/outlets/SyncMonitor";
 
 export default function OutletsPage() {
   const { toast } = useToast();
+  const refused = useFormRefused();
 
   // ─── Data State ───
   const [outlets, setOutlets] = useState<Outlet[]>([]);
@@ -152,7 +156,7 @@ export default function OutletsPage() {
   };
 
   const outletForm = useForm<CreateOutlet & { isActive?: boolean }>({
-    resolver: zodResolver(createOutletSchema) as any,
+    resolver: formResolver(createOutletSchema),
     defaultValues: {
       franchiseId: "",
       name: "",
@@ -264,7 +268,7 @@ export default function OutletsPage() {
           address: data.address,
           phone: data.phone || null,
           gstNumber: data.gstNumber || null,
-          isActive: data.isActive,
+          ...(seesAllBranches ? { isActive: data.isActive } : {}),
           ...(seesAllBranches && data.billPrefix && data.billPrefix !== (editingOutlet.billPrefix ?? "")
             ? { billPrefix: data.billPrefix }
             : {}),
@@ -284,7 +288,7 @@ export default function OutletsPage() {
         });
       }
     } else {
-      const res = await apiFetch<Outlet & { menuCopied?: { categories: number; items: number; addOnGroups: number } | null; staffAssignedToFirstBranch?: number }>("/outlets", {
+      const res = await apiFetch<Outlet & { menuCopied?: { categories: number; items: number; addOnGroups: number; recipes?: number } | null; staffAssignedToFirstBranch?: number }>("/outlets", {
         method: "POST",
         body: JSON.stringify({
           franchiseId: data.franchiseId,
@@ -310,7 +314,7 @@ export default function OutletsPage() {
         if (menuCopied) {
           toast({
             title: `${created.name} created with the menu`,
-            description: `Copied ${menuCopied.categories} categories, ${menuCopied.items} items and ${menuCopied.addOnGroups} add-on groups. Prices and availability can now be changed for this branch alone.`,
+            description: `Copied ${menuCopied.categories} categories, ${menuCopied.items} items, ${menuCopied.addOnGroups} add-on groups and ${menuCopied.recipes ?? 0} recipes. Prices and availability can now be changed for this branch alone.`,
             variant: "success",
           });
         }
@@ -326,20 +330,38 @@ export default function OutletsPage() {
     setIsSubmitting(false);
   };
 
-  const handleDeleteOutlet = async (id: string) => {
+  const setOutletOpen = async (outlet: Outlet, open: boolean) => {
+    if (
+      !open &&
+      !confirm(
+        `Close ${outlet.name}?\n\nIts orders, stock and reports stay. It takes no new orders, purchase orders or stock from other branches until you reopen it.`
+      )
+    )
+      return;
+    const res = await apiFetch<Outlet>(`/outlets/${outlet.id}`, { method: "PUT", body: JSON.stringify({ isActive: open }) });
+    if (res.success && res.data) {
+      setOutlets((prev) => prev.map((o) => (o.id === outlet.id ? res.data! : o)));
+      toast({ title: open ? `${outlet.name} is open again` : `${outlet.name} is closed`, variant: "success" });
+    } else {
+      toast({ title: open ? "Could not reopen the branch" : "Could not close the branch", description: res.message, variant: "error" });
+    }
+  };
+
+  const handleDeleteOutlet = async (outlet: Outlet) => {
     if (
       !confirm(
-        "Are you sure you want to delete this outlet? This will cascade delete its tables, menus, and orders!"
+        `Delete ${outlet.name}?\n\nOnly a branch that was never used can be deleted; its menu and tables go with it. A branch with orders, stock, staff or payroll is kept: close it instead.`
       )
     )
       return;
 
-    const res = await apiFetch(`/outlets/${id}`, { method: "DELETE" });
+    const res = await apiFetch(`/outlets/${outlet.id}`, { method: "DELETE" });
     if (res.success) {
-      setOutlets((prev) => prev.filter((o) => o.id !== id));
+      setOutlets((prev) => prev.filter((o) => o.id !== outlet.id));
+      toast({ title: `${outlet.name} deleted`, variant: "success" });
     } else {
       toast({
-        title: "Delete failed",
+        title: `${outlet.name} was not deleted`,
         description: res.message || "Failed to delete outlet",
         variant: "error",
       });
@@ -412,7 +434,7 @@ export default function OutletsPage() {
                     : "bg-gray-100 text-gray-800"
                 }`}
               >
-                {outlet.isActive ? "Active" : "Inactive"}
+                {outlet.isActive ? "Open" : "Closed"}
               </span>
             </TableCell>
             <TableCell>
@@ -443,7 +465,7 @@ export default function OutletsPage() {
                     <MoreHorizontal className="w-4 h-4" />
                   </Button>
                 </DropdownMenuTrigger>
-                <DropdownMenuContent align="end">
+                <DropdownMenuContent align="end" className="w-48">
                   <DropdownMenuItem onClick={() => openEditOutletModal(outlet)}>
                     <Edit className="w-4 h-4 mr-2" />
                     Edit
@@ -454,10 +476,16 @@ export default function OutletsPage() {
                       {outlet.hasPosKey ? "Replace POS key" : "Issue POS key"}
                     </DropdownMenuItem>
                   )}
+                  {seesAllBranches && (
+                    <DropdownMenuItem onClick={() => setOutletOpen(outlet, !outlet.isActive)}>
+                      {outlet.isActive ? <DoorClosed className="w-4 h-4 mr-2" /> : <DoorOpen className="w-4 h-4 mr-2" />}
+                      {outlet.isActive ? "Close branch" : "Reopen branch"}
+                    </DropdownMenuItem>
+                  )}
                   {isOwner && (
                     <DropdownMenuItem
                       className="text-red-600"
-                      onClick={() => handleDeleteOutlet(outlet.id)}
+                      onClick={() => handleDeleteOutlet(outlet)}
                     >
                       <Trash2 className="w-4 h-4 mr-2" />
                       Delete
@@ -569,7 +597,7 @@ export default function OutletsPage() {
                             </CardDescription>
                           </div>
                         </div>
-                        <div className="flex items-center gap-2 shrink-0">
+                        <div className={`flex items-center gap-2 shrink-0 ${seesAllBranches ? "" : "hidden"}`}>
                           <Button
                             size="sm"
                             variant="outline"
@@ -578,6 +606,7 @@ export default function OutletsPage() {
                             <Plus className="w-3.5 h-3.5 mr-1.5" />
                             New Outlet
                           </Button>
+                          {isOwner && (
                           <DropdownMenu>
                             <DropdownMenuTrigger>
                               <Button
@@ -604,6 +633,7 @@ export default function OutletsPage() {
                               </DropdownMenuItem>
                             </DropdownMenuContent>
                           </DropdownMenu>
+                          )}
                         </div>
                       </div>
                     </CardHeader>
@@ -619,7 +649,7 @@ export default function OutletsPage() {
                           <Button
                             variant="outline"
                             size="sm"
-                            className="mt-3"
+                            className={`mt-3 ${seesAllBranches ? "" : "hidden"}`}
                             onClick={() => openCreateOutletModal(franchise.id)}
                           >
                             <Plus className="w-3.5 h-3.5 mr-1.5" />
@@ -669,7 +699,7 @@ export default function OutletsPage() {
       {/* ─── Outlet Create / Edit Dialog ─── */}
       <Dialog open={isOutletModalOpen} onOpenChange={setIsOutletModalOpen}>
         <DialogContent className="sm:max-w-[425px]">
-          <form onSubmit={outletForm.handleSubmit(handleSaveOutlet)}>
+          <form onSubmit={outletForm.handleSubmit(handleSaveOutlet, refused)}>
             <DialogHeader>
               <DialogTitle>
                 {editingOutlet ? "Edit Outlet" : "Add New Outlet"}
@@ -795,12 +825,12 @@ export default function OutletsPage() {
                     <option value="">Empty menu</option>
                   </select>
                   <p className="text-xs text-gray-500">
-                    Copies categories, items, sizes and add-ons. The new branch gets its own copy, so later changes at one branch don&apos;t affect the other.
+                    Copies categories, items, sizes, add-ons and recipes. The new branch gets its own copy, so later changes at one branch don&apos;t affect the other.
                   </p>
                 </div>
               )}
 
-              {editingOutlet && (
+              {editingOutlet && seesAllBranches && (
                 <div className="flex items-center space-x-2 pt-2">
                   <Switch
                     id="isActive"
@@ -810,7 +840,7 @@ export default function OutletsPage() {
                     }
                   />
                   <Label htmlFor="isActive" className="font-normal cursor-pointer">
-                    Outlet is active
+                    Branch is open (a closed branch keeps its history but takes no new orders)
                   </Label>
                 </div>
               )}
@@ -892,7 +922,6 @@ export default function OutletsPage() {
         onOpenChange={(open) => !open && setDeletingFranchise(null)}
         onDeleted={(removed) => {
           setFranchises((prev) => prev.filter((f) => f.id !== removed.id));
-          setOutlets((prev) => prev.filter((o) => o.franchiseId !== removed.id));
         }}
       />
     </div>

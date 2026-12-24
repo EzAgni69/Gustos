@@ -14,7 +14,7 @@
  */
 
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
-import { useSocket } from "./hooks/useSocket";
+import { useSocket, type BumpResult } from "./hooks/useSocket";
 import { useKOTStore } from "./hooks/useKOTStore";
 import { useTimers } from "./hooks/useTimers";
 import { useAudio } from "./hooks/useAudio";
@@ -24,8 +24,17 @@ import { EmptyState } from "./components/EmptyState";
 import { ConnectionOverlay } from "./components/ConnectionOverlay";
 import { HistoryPanel } from "./components/HistoryPanel";
 import { ExpoBoard } from "./components/ExpoBoard";
+import { MoreBelow } from "./components/MoreBelow";
 import { getTimerStatus, TIMER_RED_THRESHOLD, getItemStationId, KDS_STATIONS, EXPO_STATION_ID } from "./types";
 import type { KotStationStatusPayload } from "./types";
+
+/**
+ * Most tickets drawn at once. A kitchen TV shows a handful; drawing hundreds
+ * makes cheap TVs freeze (every ticket's timer redraws each second). Tickets
+ * are sorted rushed-first then oldest, so the ones shown are the urgent ones;
+ * the rest move up as tickets are bumped.
+ */
+const MAX_VISIBLE_KOTS = 60;
 
 export function App() {
   const [selectedStation, setSelectedStation] = useState<string | null>(() => {
@@ -238,17 +247,22 @@ export function App() {
       .filter((kot): kot is typeof activeKots[0] => kot !== null);
   }, [activeKots, selectedStation, isExpo]);
 
+  const visibleKots = useMemo(
+    () => (filteredKots.length > MAX_VISIBLE_KOTS ? filteredKots.slice(0, MAX_VISIBLE_KOTS) : filteredKots),
+    [filteredKots]
+  );
+  const hiddenKotCount = filteredKots.length - visibleKots.length;
+
   // ─── Mark Ready handler ───
   // On a station screen only that station's part is bumped; the KOT turns
   // READY on the server once every station on it is done. "ALL" bumps the KOT.
   const handleMarkReady = useCallback(
-    async (kotId: string) => {
+    async (kotId: string): Promise<BumpResult> => {
       if (selectedStation && !isExpo) {
         completeStation(kotId, selectedStation);
-        await markStationReady(kotId, selectedStation);
-      } else {
-        await markReady(kotId);
+        return markStationReady(kotId, selectedStation);
       }
+      return markReady(kotId);
     },
     [selectedStation, isExpo, completeStation, markStationReady, markReady]
   );
@@ -309,7 +323,7 @@ export function App() {
           <EmptyState />
         ) : (
           <div className="kds-grid">
-            {filteredKots.map((kot) => (
+            {visibleKots.map((kot) => (
               <KOTCard
                 key={kot.kotId}
                 kot={kot}
@@ -319,14 +333,25 @@ export function App() {
                 holdStatus={holdStatusMap.get(kot.kotId)}
               />
             ))}
+            {hiddenKotCount > 0 && (
+              <div className="kds-more-waiting" role="note">
+                <span className="kds-more-waiting-count">+{hiddenKotCount}</span>
+                <span>more {hiddenKotCount === 1 ? "ticket" : "tickets"} waiting</span>
+                <span className="kds-more-waiting-hint">They appear here as tickets are bumped</span>
+              </div>
+            )}
           </div>
         )}
       </main>
+
+      {!isExpo && <MoreBelow raised={connectionStatus !== "connected"} notDrawn={hiddenKotCount} />}
 
       <ConnectionOverlay
         status={connectionStatus}
         serverUrl={serverUrl}
         onUpdateServerUrl={setServerUrl}
+        hasTickets={activeKots.length > 0 || completedKots.length > 0}
+        queuedBumps={bumpQueueLength}
       />
 
       <HistoryPanel

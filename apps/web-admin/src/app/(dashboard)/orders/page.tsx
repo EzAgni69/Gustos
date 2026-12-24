@@ -1,10 +1,10 @@
 "use client";
 
+import { lineAmount } from "@gusto/core-logic";
 import { useToast } from "@/lib/toast";
 
 import { useEffect, useState, useCallback, Fragment } from "react";
 import { useForm } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import {
   Card,
@@ -62,8 +62,13 @@ import {
   Eye,
 } from "lucide-react";
 import type { Order, OrderStatus, Outlet } from "@gusto/api-contracts";
+import { formResolver } from "@/lib/form";
+import { useFormRefused } from "@/lib/use-form-refused";
 import { apiFetch, getApiBaseUrl } from "@/lib/api-client";
-import { useRealtimeEvent } from "@/lib/socket-context";
+import { RECONNECTED, useRealtimeEvent } from "@/lib/socket-context";
+import { useLatest, useThrottled } from "@/lib/use-latest";
+import { downloadBlob } from "@/lib/csv";
+import { localDay } from "@/lib/day";
 
 // ─── Status Config ───
 
@@ -137,13 +142,25 @@ type InvoiceDetailResponse = {
   } | null;
 };
 
+const NO_FILTERS = { search: "", startDate: "", endDate: "", paymentMode: "", orderMode: "" };
+
+/** Every order that matches the filters, not only the page on screen. */
+interface OrdersSummary {
+  total: number;
+  revenue: number;
+  byStatus: Partial<Record<OrderStatus, number>>;
+}
+
 export default function OrdersPage() {
   const { toast } = useToast();
+  const refused = useFormRefused();
   const [orders, setOrders] = useState<Order[]>([]);
   const [outlets, setOutlets] = useState<Outlet[]>([]);
   const [currentOutletId, setCurrentOutletId] = useState("all");
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState("ALL");
+  const [firstLoad, setFirstLoad] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [summary, setSummary] = useState<OrdersSummary | null>(null);
   const [expandedOrderId, setExpandedOrderId] = useState<string | null>(null);
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
@@ -157,6 +174,8 @@ export default function OrdersPage() {
   const [filterPaymentMode, setFilterPaymentMode] = useState("");
   const [filterOrderMode, setFilterOrderMode] = useState("");
   const [filterStatus, setFilterStatus] = useState("");
+  // What the list on screen was asked for; the fields above are still being typed in
+  const [applied, setApplied] = useState(NO_FILTERS);
 
   // Modal State
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -170,83 +189,64 @@ export default function OrdersPage() {
   const [pdfDownloading, setPdfDownloading] = useState<string | null>(null);
 
   const form = useForm<UpdateOrderForm>({
-    resolver: zodResolver(updateOrderSchema),
+    resolver: formResolver(updateOrderSchema),
     defaultValues: {
       status: "PLACED",
       notes: "",
     }
   });
 
-  // ─── Build Query String ───
-  const buildQueryParams = useCallback(() => {
-    const params = new URLSearchParams();
-    if (currentOutletId && currentOutletId !== "all") params.set("outletId", currentOutletId);
-    params.set("page", String(page));
-    params.set("limit", "25");
-    if (searchQuery.trim()) params.set("search", searchQuery.trim());
-    if (startDate) params.set("startDate", startDate);
-    if (endDate) params.set("endDate", endDate);
-    if (filterPaymentMode) params.set("paymentMode", filterPaymentMode);
-    if (filterOrderMode) params.set("orderMode", filterOrderMode);
-    if (filterStatus) params.set("status", filterStatus);
-    return params.toString();
-  }, [currentOutletId, page, searchQuery, startDate, endDate, filterPaymentMode, filterOrderMode, filterStatus]);
-
   // ─── Load Data ───
-  const loadOrders = async (outletId: string) => {
-    setLoading(true);
-
+  const filterParams = useCallback(() => {
     const params = new URLSearchParams();
-    if (outletId && outletId !== "all") params.set("outletId", outletId);
-    params.set("page", String(page));
-    params.set("limit", "25");
-    if (searchQuery.trim()) params.set("search", searchQuery.trim());
-    if (startDate) params.set("startDate", startDate);
-    if (endDate) params.set("endDate", endDate);
-    if (filterPaymentMode) params.set("paymentMode", filterPaymentMode);
-    if (filterOrderMode) params.set("orderMode", filterOrderMode);
+    if (currentOutletId !== "all") params.set("outletId", currentOutletId);
+    if (applied.search.trim()) params.set("search", applied.search.trim());
+    if (applied.startDate) params.set("startDate", applied.startDate);
+    if (applied.endDate) params.set("endDate", applied.endDate);
+    if (applied.paymentMode) params.set("paymentMode", applied.paymentMode);
+    if (applied.orderMode) params.set("orderMode", applied.orderMode);
     if (filterStatus) params.set("status", filterStatus);
+    return params;
+  }, [currentOutletId, applied, filterStatus]);
 
-    // Use enhanced history endpoint when any filter is active
-    const hasFilters = startDate || endDate || filterPaymentMode || filterOrderMode || searchQuery.trim();
-    const endpoint = hasFilters
-      ? `/orders/history?${params.toString()}`
-      : `/orders?${params.toString()}`;
-
-    const ordersRes = await apiFetch<Order[]>(endpoint);
-    if (ordersRes.success && ordersRes.data) {
-      setOrders(ordersRes.data);
-      if (ordersRes.pagination) {
-        setTotalPages(ordersRes.pagination.totalPages);
-        setTotalCount(ordersRes.pagination.total);
-      }
-    }
-
-    setLoading(false);
-  };
-
-  const loadData = async () => {
+  const startLoad = useLatest();
+  const loadOrders = useCallback(async () => {
+    const stillWanted = startLoad();
     setLoading(true);
-    const outletsRes = await apiFetch<Outlet[]>("/outlets");
-    if (outletsRes.success && outletsRes.data && outletsRes.data.length > 0) {
-      setOutlets(outletsRes.data);
-      const initialOutletId = currentOutletId || "all";
-      setCurrentOutletId(initialOutletId);
-      await loadOrders(initialOutletId);
+    const filters = filterParams().toString();
+    const [ordersRes, summaryRes] = await Promise.all([
+      apiFetch<Order[]>(`/orders/history?page=${page}&limit=25${filters && `&${filters}`}`),
+      apiFetch<OrdersSummary>(`/orders/summary${filters && `?${filters}`}`),
+    ]);
+    if (!stillWanted()) return; // another branch, page or filter was picked meanwhile
+    if (ordersRes.success && ordersRes.data) {
+      setLoadError("");
+      const pages = Math.max(1, ordersRes.pagination?.totalPages ?? 1);
+      setTotalPages(pages);
+      setTotalCount(ordersRes.pagination?.total ?? ordersRes.data.length);
+      // The last order of the last page was removed
+      if (page > pages) return setPage(pages);
+      setOrders(ordersRes.data);
+    } else {
+      setLoadError(ordersRes.message || "Could not load the orders.");
     }
+    setSummary(summaryRes.success && summaryRes.data?.byStatus ? summaryRes.data : null);
     setLoading(false);
-  };
+    setFirstLoad(false);
+  }, [startLoad, filterParams, page]);
 
   useEffect(() => {
-    loadData();
+    void loadOrders();
+  }, [loadOrders]);
+
+  useEffect(() => {
+    apiFetch<Outlet[]>("/outlets").then((res) => {
+      if (res.success && res.data) setOutlets(res.data);
+    });
   }, []);
 
-  useEffect(() => {
-    if (currentOutletId) {
-      loadOrders(currentOutletId);
-    }
-  }, [page, currentOutletId]);
-
+  // On a busy evening orders arrive every second: refresh at once, then every few seconds
+  const refresh = useThrottled(() => void loadOrders());
   useRealtimeEvent(
     [
       "ORDER_COMPLETED",
@@ -257,18 +257,21 @@ export default function OrdersPage() {
       "ORDER_MODE_CHANGED",
       "ORDER_COMPLIMENTARY",
       "ITEM_VOIDED",
+      RECONNECTED,
     ],
-    () => {
-      if (currentOutletId) {
-        loadOrders(currentOutletId);
-      }
+    (event) => {
+      if (currentOutletId === "all" || !event.outletId || event.outletId === currentOutletId) refresh();
     }
   );
 
   // ─── Filter Handlers ───
   const applyFilters = () => {
+    if (startDate && endDate && startDate > endDate) {
+      toast({ title: "Check the dates", description: "The first day is after the last one.", variant: "error" });
+      return;
+    }
     setPage(1);
-    loadOrders(currentOutletId);
+    setApplied({ search: searchQuery, startDate, endDate, paymentMode: filterPaymentMode, orderMode: filterOrderMode });
   };
 
   const clearFilters = () => {
@@ -279,17 +282,15 @@ export default function OrdersPage() {
     setFilterOrderMode("");
     setFilterStatus("");
     setPage(1);
-    // Reload with cleared filters after state update
-    setTimeout(() => loadOrders(currentOutletId), 0);
+    setApplied(NO_FILTERS);
+  };
+
+  const showStatus = (status: string) => {
+    setFilterStatus(status);
+    setPage(1);
   };
 
   const hasActiveFilters = searchQuery || startDate || endDate || filterPaymentMode || filterOrderMode || filterStatus;
-
-  // ─── Order Filtering by Tab ───
-  const filteredOrders =
-    activeTab === "ALL"
-      ? orders
-      : orders.filter((o) => o.status === activeTab);
 
   const toggleExpand = (id: string, e: React.MouseEvent) => {
     if ((e.target as HTMLElement).closest(".action-menu")) return;
@@ -321,10 +322,11 @@ export default function OrdersPage() {
     });
   };
 
-  const statusCounts: Record<string, number> = { ALL: orders.length };
-  for (const o of orders) {
-    statusCounts[o.status] = (statusCounts[o.status] || 0) + 1;
-  }
+  const activeTab = filterStatus || "ALL";
+  /** "–" while the totals could not be loaded: never a wrong number */
+  const count = (...statuses: OrderStatus[]) =>
+    summary ? statuses.reduce((sum, st) => sum + (summary.byStatus[st] ?? 0), 0).toLocaleString("en-IN") : "–";
+  const allCount = summary ? summary.total.toLocaleString("en-IN") : "–";
 
   // ─── Edit Modal ───
   const openEditModal = (order: Order) => {
@@ -344,7 +346,7 @@ export default function OrdersPage() {
       body: JSON.stringify(data),
     });
     if (res.success && res.data) {
-      setOrders(orders.map(o => o.id === editingOrder.id ? res.data! : o));
+      void loadOrders();
       setIsModalOpen(false);
       toast({ title: "Order updated", description: `Order ${editingOrder.orderNumber} updated successfully.`, variant: "success" });
     } else {
@@ -357,7 +359,7 @@ export default function OrdersPage() {
     if (!confirm("Are you sure you want to delete this order?")) return;
     const res = await apiFetch(`/orders/${id}`, { method: "DELETE" });
     if (res.success) {
-      setOrders(orders.filter(o => o.id !== id));
+      void loadOrders();
       toast({ title: "Order deleted", variant: "success" });
     } else {
       toast({ title: "Delete failed", description: res.message || "Failed to delete order", variant: "error" });
@@ -365,10 +367,14 @@ export default function OrdersPage() {
   };
 
   // ─── Invoice Modal ───
+  const startInvoice = useLatest();
   const openInvoiceModal = async (orderId: string) => {
+    const stillWanted = startInvoice();
+    setInvoiceData(null);
     setInvoiceLoading(true);
     setInvoiceModalOpen(true);
     const res = await apiFetch<InvoiceDetailResponse>(`/orders/${orderId}/invoice`);
+    if (!stillWanted()) return; // another bill was opened meanwhile
     if (res.success && res.data) {
       setInvoiceData(res.data);
     } else {
@@ -391,15 +397,7 @@ export default function OrdersPage() {
 
       if (!res.ok) throw new Error("Failed to generate PDF");
 
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `Invoice_${orderNumber}_${new Date().toISOString().split("T")[0]}.pdf`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      downloadBlob(await res.blob(), `Invoice_${orderNumber}_${localDay()}.pdf`);
 
       toast({ title: "PDF Downloaded", description: `Invoice for ${orderNumber} downloaded.`, variant: "success" });
     } catch (err) {
@@ -414,31 +412,23 @@ export default function OrdersPage() {
       const token = document.cookie.match(/(?:^|; )gusto_token=([^;]*)/)?.[1];
       const apiUrl = getApiBaseUrl();
 
-      const params = new URLSearchParams();
-      if (currentOutletId && currentOutletId !== "all") params.set("outletId", currentOutletId);
-      if (startDate) params.set("startDate", startDate);
-      if (endDate) params.set("endDate", endDate);
-      if (filterStatus) params.set("status", filterStatus);
-
+      // The same filters as the list on screen
+      const params = filterParams();
       const res = await fetch(`${apiUrl}/orders/export/csv?${params.toString()}`, {
         headers: token ? { Authorization: `Bearer ${decodeURIComponent(token)}` } : {},
       });
 
-      if (!res.ok) throw new Error("Failed to export");
+      if (!res.ok) {
+        const problem = await res.json().catch(() => null);
+        toast({ title: "Export failed", description: problem?.message ?? "Try again in a moment.", variant: "error" });
+        return;
+      }
 
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `Orders_${startDate || "all"}_to_${endDate || "all"}.csv`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      downloadBlob(await res.blob(), `Orders_${applied.startDate || "all"}_to_${applied.endDate || "all"}.csv`);
 
       toast({ title: "CSV Exported", variant: "success" });
     } catch {
-      toast({ title: "Export failed", variant: "error" });
+      toast({ title: "Export failed", description: "The connection was lost. Try again, or pick a shorter period.", variant: "error" });
     }
   };
 
@@ -447,7 +437,7 @@ export default function OrdersPage() {
     window.print();
   };
 
-  if (loading && orders.length === 0) {
+  if (firstLoad) {
     return (
       <div className="flex items-center justify-center h-96">
         <div className="flex flex-col items-center gap-3">
@@ -479,6 +469,8 @@ export default function OrdersPage() {
               onChange={(e) => {
                 setCurrentOutletId(e.target.value);
                 setPage(1);
+                setOrders([]); // never this branch's orders under the next one's name
+                setSummary(null);
               }}
             >
               <option value="all">All Outlets</option>
@@ -491,11 +483,7 @@ export default function OrdersPage() {
           <div className="flex items-center gap-2 px-3 py-1.5 bg-emerald-50 rounded-lg border border-emerald-200">
             <div className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
             <span className="text-sm font-medium text-emerald-700">
-              {orders.filter(
-                (o) =>
-                  o.status === "PLACED" || o.status === "IN_PROGRESS"
-              ).length}{" "}
-              Active
+              {count("DRAFT", "PLACED", "IN_PROGRESS", "READY", "SERVED")} Active
             </span>
           </div>
 
@@ -515,13 +503,22 @@ export default function OrdersPage() {
         </div>
       </div>
 
+      {loadError && (
+        <div role="alert" className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm font-medium flex items-center gap-2">
+          <span>{loadError} The list below may be missing or out of date.</span>
+          <Button variant="ghost" size="sm" onClick={() => void loadOrders()} className="ml-auto text-red-700 hover:text-red-900">
+            Retry
+          </Button>
+        </div>
+      )}
+
       {/* ─── Search & Filter Bar ─── */}
       <Card className="shadow-xs border-gray-100">
         <CardContent className="pt-4 pb-4">
           <div className="flex flex-col gap-3">
             {/* Search Row */}
-            <div className="flex items-center gap-3">
-              <div className="relative flex-1">
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="relative min-w-52 flex-1">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
                 <Input
                   placeholder="Search by order number, customer name, or phone..."
@@ -601,7 +598,7 @@ export default function OrdersPage() {
                   <select
                     className="flex h-9 items-center rounded-md border border-input bg-background px-3 text-sm"
                     value={filterStatus}
-                    onChange={(e) => setFilterStatus(e.target.value)}
+                    onChange={(e) => showStatus(e.target.value)}
                   >
                     <option value="">All Status</option>
                     {ALL_STATUSES.map((s) => (
@@ -630,7 +627,7 @@ export default function OrdersPage() {
                 <Hash className="w-4 h-4 text-blue-600" />
               </div>
               <div>
-                <p className="text-2xl font-bold text-gray-900">{totalCount || orders.length}</p>
+                <p className="text-2xl font-bold text-gray-900">{allCount}</p>
                 <p className="text-xs text-gray-500 font-medium">Total Orders</p>
               </div>
             </div>
@@ -645,7 +642,7 @@ export default function OrdersPage() {
               </div>
               <div>
                 <p className="text-2xl font-bold text-gray-900">
-                  {orders.filter((o) => o.status === "IN_PROGRESS").length}
+                  {count("IN_PROGRESS")}
                 </p>
                 <p className="text-xs text-gray-500 font-medium">In Kitchen</p>
               </div>
@@ -660,11 +657,8 @@ export default function OrdersPage() {
                 <IndianRupee className="w-4 h-4 text-emerald-600" />
               </div>
               <div>
-                <p className="text-2xl font-bold text-gray-900">
-                  ₹{orders
-                    .filter((o) => o.status === "COMPLETED")
-                    .reduce((acc, o) => acc + o.totalAmount, 0)
-                    .toLocaleString("en-IN")}
+                <p className="text-lg font-bold break-all text-gray-900 sm:text-2xl">
+                  {summary ? `₹${summary.revenue.toLocaleString("en-IN")}` : "–"}
                 </p>
                 <p className="text-xs text-gray-500 font-medium">Revenue</p>
               </div>
@@ -680,7 +674,7 @@ export default function OrdersPage() {
               </div>
               <div>
                 <p className="text-2xl font-bold text-gray-900">
-                  {orders.filter((o) => o.status === "CANCELLED").length}
+                  {count("CANCELLED")}
                 </p>
                 <p className="text-xs text-gray-500 font-medium">Cancelled</p>
               </div>
@@ -692,7 +686,7 @@ export default function OrdersPage() {
       {/* Edit Modal */}
       <Dialog open={isModalOpen} onOpenChange={setIsModalOpen}>
         <DialogContent className="sm:max-w-[425px]">
-          <form onSubmit={form.handleSubmit(handleUpdateOrder)}>
+          <form onSubmit={form.handleSubmit(handleUpdateOrder, refused)}>
             <DialogHeader>
               <DialogTitle>Edit Order {editingOrder?.orderNumber}</DialogTitle>
               <DialogDescription>Update the order status or notes.</DialogDescription>
@@ -846,7 +840,7 @@ export default function OrdersPage() {
                           ₹{item.unitPrice.toFixed(2)}
                         </td>
                         <td className="py-1.5 text-right font-medium text-gray-900 tabular-nums">
-                          ₹{(item.unitPrice * item.quantity).toFixed(2)}
+                          ₹{lineAmount(item).toFixed(2)}
                         </td>
                       </tr>
                     ))}
@@ -937,14 +931,14 @@ export default function OrdersPage() {
       </Dialog>
 
       {/* Status Filter Tabs */}
-      <Tabs value={activeTab} onValueChange={setActiveTab}>
+      <Tabs value={activeTab} onValueChange={(tab) => showStatus(tab === "ALL" ? "" : String(tab))}>
         <TabsList className="flex-wrap h-auto gap-1">
           <TabsTrigger value="ALL">
-            All ({statusCounts["ALL"]})
+            All ({allCount})
           </TabsTrigger>
           {ALL_STATUSES.map((s) => (
             <TabsTrigger key={s} value={s}>
-              {STATUS_CONFIG[s].label} ({statusCounts[s] || 0})
+              {STATUS_CONFIG[s].label} ({count(s)})
             </TabsTrigger>
           ))}
         </TabsList>
@@ -963,7 +957,7 @@ export default function OrdersPage() {
                           : `${STATUS_CONFIG[tabValue as OrderStatus].label} Orders`}
                       </CardTitle>
                       <CardDescription>
-                        {filteredOrders.length} order{filteredOrders.length !== 1 ? "s" : ""} found
+                        {totalCount.toLocaleString("en-IN")} order{totalCount !== 1 ? "s" : ""} found
                         {hasActiveFilters && " (filtered)"}
                       </CardDescription>
                     </div>
@@ -974,11 +968,11 @@ export default function OrdersPage() {
                 </div>
               </CardHeader>
               <CardContent className="p-0">
-                {!loading && filteredOrders.length === 0 ? (
+                {orders.length === 0 ? (
                   <div className="p-12 text-center text-gray-400">
                     <ClipboardList className="w-10 h-10 mx-auto mb-3 text-gray-300" />
-                    <p className="font-medium">No orders found</p>
-                    {hasActiveFilters && (
+                    <p className="font-medium">{loading ? "Loading orders..." : loadError ? "Orders could not be loaded" : "No orders found"}</p>
+                    {hasActiveFilters && !loading && !loadError && (
                       <p className="text-sm mt-1">Try adjusting your filters or date range.</p>
                     )}
                   </div>
@@ -998,7 +992,7 @@ export default function OrdersPage() {
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {filteredOrders.map((order) => (
+                      {orders.map((order) => (
                         <Fragment key={order.id}>
                           <TableRow
                             className="cursor-pointer hover:bg-blue-50/40 transition-colors"
@@ -1112,9 +1106,7 @@ export default function OrdersPage() {
                                                 ×{item.quantity}
                                               </span>
                                               <span className="text-sm font-medium text-gray-900 tabular-nums w-20 text-right">
-                                                ₹{(
-                                                  item.unitPrice * item.quantity
-                                                ).toLocaleString("en-IN", {
+                                                ₹{lineAmount(item).toLocaleString("en-IN", {
                                                   minimumFractionDigits: 2,
                                                 })}
                                               </span>

@@ -32,6 +32,7 @@ type Listener = (data: SyncData) => void;
 const listenerRegistry = new Map<string, Set<Listener>>();
 
 vi.mock("@/lib/socket-context", () => ({
+  RECONNECTED: "RECONNECTED",
   useRealtimeSocket: () => ({
     socket: null,
     isConnected: false,

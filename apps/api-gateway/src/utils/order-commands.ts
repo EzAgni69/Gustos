@@ -8,9 +8,9 @@
  * the cloud back in line.
  */
 
-import { db } from "../db/index.js";
 import * as cloudSchema from "@gusto/db-schema/cloud";
 import { publishSyncUpdate } from "./sync-publisher.js";
+import type { Tx } from "./locks.js";
 
 export const ORDER_COMMAND_EVENT = "ORDER_COMMAND";
 
@@ -23,41 +23,20 @@ export function isPosOrder(order: { orderNumber: string }): boolean {
   return !order.orderNumber.startsWith("ORD-");
 }
 
-function pgCode(err: unknown): string | null {
-  let cur: any = err;
-  for (let i = 0; cur && i < 4; i++) {
-    if (typeof cur.code === "string") return cur.code;
-    cur = cur.cause;
-  }
-  return null;
+/**
+ * Queue a command for the outlet's POS, in the transaction that changes the
+ * order: either both are saved or neither, so the ERP never shows a cancelled
+ * order that the kitchen is still cooking. Call `nudgePos` after it is saved.
+ */
+export async function queueOrderCommand(tx: Pick<Tx, "insert">, outletId: string, command: OrderCommand): Promise<void> {
+  await tx.insert(cloudSchema.syncQueue).values({
+    outletId,
+    eventType: ORDER_COMMAND_EVENT,
+    payload: JSON.stringify({ ...command, issuedAt: new Date().toISOString() }),
+    localTimestamp: new Date(),
+    status: "PENDING",
+  });
 }
 
-/**
- * Queue a command for the outlet's POS and nudge it over the realtime channel.
- * Returns false (and logs) if the command could not be queued.
- */
-export async function queueOrderCommand(
-  organizationId: string,
-  outletId: string,
-  command: OrderCommand
-): Promise<boolean> {
-  try {
-    await db.insert(cloudSchema.syncQueue).values({
-      outletId,
-      eventType: ORDER_COMMAND_EVENT,
-      payload: JSON.stringify({ ...command, issuedAt: new Date().toISOString() }),
-      localTimestamp: new Date(),
-      status: "PENDING",
-    });
-  } catch (err) {
-    const code = pgCode(err);
-    console.error(
-      `[OrderCommands] Could not queue ${command.action} for order ${command.orderNumber}` +
-        (code === "42P01" ? " — table sync_queue is missing; apply the cloud schema." : ":"),
-      code === "42P01" ? "" : err
-    );
-    return false;
-  }
-  await publishSyncUpdate(organizationId, outletId, ORDER_COMMAND_EVENT);
-  return true;
-}
+/** Have the POS fetch its commands now rather than at its next poll. */
+export const nudgePos = (organizationId: string, outletId: string) => publishSyncUpdate(organizationId, outletId, ORDER_COMMAND_EVENT);

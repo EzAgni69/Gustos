@@ -7,13 +7,15 @@
 import { Router } from "express";
 import { processCheckout, getInvoice, type CheckoutInput } from "../services/checkout.service.js";
 
+import { notKitchen } from "../middleware/auth.js";
+
 const router = Router();
 
 /**
  * POST /api/orders/:id/checkout
  * Process payment and complete order.
  */
-router.post("/orders/:id/checkout", (req, res) => {
+router.post("/orders/:id/checkout", notKitchen, (req, res) => {
   try {
     const input = req.body as CheckoutInput;
     const result = processCheckout(req.params.id!, input, req.currentUser?.id);

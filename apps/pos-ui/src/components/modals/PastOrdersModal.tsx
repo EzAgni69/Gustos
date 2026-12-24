@@ -1,3 +1,4 @@
+import { lineAmount } from "@gusto/core-logic";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiClient, isApprovalRequested } from "../../api/client";
 import { useUIStore } from "../../store/useUIStore";
@@ -22,7 +23,7 @@ interface PastOrder {
   cashierName: string | null;
   createdAt: string;
   settlementLock: string | null;
-  items: { id: string; menuItemName: string; variantName: string | null; quantity: number; unitPrice: number; status: string }[];
+  items: { id: string; menuItemName: string; variantName: string | null; quantity: number; unitPrice: number; status: string; addOns?: unknown }[];
   invoice: {
     invoiceNumber: string;
     receiptStatus: string;
@@ -409,7 +410,7 @@ const BillDetail: React.FC<{
                   {i.variantName && <span className="text-text-muted"> {i.variantName}</span>}
                 </td>
                 <td className="px-3 py-1.5 text-right font-mono w-12">×{i.quantity}</td>
-                <td className="px-3 py-1.5 text-right font-mono w-24">{inr(i.unitPrice * i.quantity)}</td>
+                <td className="px-3 py-1.5 text-right font-mono w-24">{inr(lineAmount(i))}</td>
               </tr>
             ))}
           </tbody>

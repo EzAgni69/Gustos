@@ -4,7 +4,7 @@
  * Kitchen Order Ticket generation and status management.
  */
 
-import { eq, and, ne } from "drizzle-orm";
+import { eq, and, ne, gte, asc, inArray, sql } from "drizzle-orm";
 import { v4 as uuid } from "uuid";
 import * as schema from "@gusto/db-schema/local";
 import { db } from "../db/index.js";
@@ -29,6 +29,7 @@ import { queueSyncEvent } from "./sync.service.js";
 import { queuePrint, isKotPrintingEnabled } from "./print.service.js";
 import { getOrderChannel } from "./order-channel.js";
 import { recalculateOrderTotals } from "./order.service.js";
+import { jsonList, optionalText, requiredText } from "../utils/input.js";
 import { assertDeletionAllowed } from "./deletion-approval.service.js";
 
 /**
@@ -37,24 +38,11 @@ import { assertDeletionAllowed } from "./deletion-approval.service.js";
  * KOT item, so the KDS, KOT print, reprints and rush slips all show add-ons.
  */
 export function kitchenModifiers(item: { modifiers: string | null; addOns?: string | null }): string[] {
-  const out: string[] = [];
-  try {
-    const mods = item.modifiers ? JSON.parse(item.modifiers) : [];
-    if (Array.isArray(mods)) out.push(...mods.filter((m): m is string => typeof m === "string" && m.trim() !== ""));
-  } catch {
-    // malformed modifiers: show add-ons only
-  }
-  try {
-    const addOns = item.addOns ? JSON.parse(item.addOns) : [];
-    if (Array.isArray(addOns)) {
-      for (const a of addOns) {
-        const name = typeof a?.name === "string" ? a.name.trim() : "";
-        const qty = Number(a?.quantity) || 1;
-        if (name) out.push(qty > 1 ? `Add ${name} ×${qty}` : `Add ${name}`);
-      }
-    }
-  } catch {
-    // malformed add-ons: nothing extra to show
+  const out = jsonList<unknown>(item.modifiers).filter((m): m is string => typeof m === "string" && m.trim() !== "");
+  for (const a of jsonList<{ name?: unknown; quantity?: unknown } | null>(item.addOns)) {
+    const name = typeof a?.name === "string" ? a.name.trim() : "";
+    const qty = Number(a?.quantity) || 1;
+    if (name) out.push(qty > 1 ? `Add ${name} ×${qty}` : `Add ${name}`);
   }
   return out;
 }
@@ -87,9 +75,11 @@ export const generateKOT = atomicFn(function generateKOT(
   if (order.orderMode === "ONLINE" && order.status === "DRAFT") {
     throw new Error("Accept the online order before sending it to the kitchen");
   }
-  if (itemIds !== undefined && !Array.isArray(itemIds)) {
-    throw new Error("itemIds must be an array");
+  itemIds = itemIds ?? undefined;
+  if (itemIds !== undefined && (!Array.isArray(itemIds) || itemIds.some((id) => typeof id !== "string"))) {
+    throw new Error("itemIds must be a list of item ids");
   }
+  station = optionalText(station, "station", 80);
 
   // Get items that need to be sent to kitchen
   const allItems = db
@@ -246,72 +236,95 @@ export const generateKOT = atomicFn(function generateKOT(
 /**
  * List KOTs with optional status filter (for KDS display).
  */
-export function listKOTs(status?: string) {
-  const rawKots = status
-    ? db
-        .select()
-        .from(schema.kitchenOrderTickets)
-        .where(eq(schema.kitchenOrderTickets.status, status))
-        .all()
-    : db.select().from(schema.kitchenOrderTickets).all();
+/**
+ * How far back kitchen ticket lists reach. Tickets nobody bumped (kitchens
+ * that print KOTs, or forget to bump) stay PENDING/READY forever; without a
+ * window the KDS, Expo and Captain lists grow with every day of trading and
+ * the POS freezes building them. No table stays open this long.
+ */
+export const KITCHEN_LIST_WINDOW_HOURS = 12;
+
+/** Rows for `ids`, fetched in chunks (SQLite limits bound parameters). */
+function byIds<T>(ids: string[], fetch: (chunk: string[]) => T[]): T[] {
+  const out: T[] = [];
+  for (let i = 0; i < ids.length; i += 500) out.push(...fetch(ids.slice(i, i + 500)));
+  return out;
+}
+
+/**
+ * List KOTs for kitchen screens, enriched with items and order info.
+ * Only tickets created in the last `windowHours` (default 12).
+ * Loads everything in a handful of queries, not several per ticket.
+ */
+export function listKOTs(status?: string, windowHours: number = KITCHEN_LIST_WINDOW_HOURS) {
+  const since = new Date(Date.now() - windowHours * 3600_000).toISOString();
+  const T = schema.kitchenOrderTickets;
+  const rawKots = db
+    .select()
+    .from(T)
+    .where(status ? and(eq(T.status, status), gte(T.createdAt, since)) : gte(T.createdAt, since))
+    .orderBy(asc(T.createdAt))
+    .all();
 
   // Exclude standalone MODIFICATION audit slips so KDS only shows the original updated KOT card
   const kots = rawKots.filter((k) => k.kotType !== "MODIFICATION");
+  if (kots.length === 0) return [];
 
-  // Enrich with items and order info
+  // ── Batch-load everything the tickets refer to ──
+  const items = byIds(kots.map((k) => k.id), (chunk) =>
+    db.select().from(schema.kotItems).where(inArray(schema.kotItems.kotId, chunk)).orderBy(sql`rowid`).all()
+  );
+  const itemsByKot = new Map<string, typeof items>();
+  for (const item of items) {
+    const list = itemsByKot.get(item.kotId);
+    if (list) list.push(item);
+    else itemsByKot.set(item.kotId, [item]);
+  }
+
+  const orders = byIds([...new Set(kots.map((k) => k.orderId))], (chunk) =>
+    db.select().from(schema.orders).where(inArray(schema.orders.id, chunk)).all()
+  );
+  const orderById = new Map(orders.map((o) => [o.id, o]));
+
+  const tableIds = [...new Set(orders.map((o) => o.tableId).filter((id): id is string => !!id))];
+  const tables = tableIds.length
+    ? byIds(tableIds, (chunk) => db.select().from(schema.diningTables).where(inArray(schema.diningTables.id, chunk)).all())
+    : [];
+  const tableNameById = new Map(tables.map((t) => [t.id, t.name]));
+
+  const orderItemIds = [...new Set(items.map((i) => i.orderItemId).filter((id): id is string => !!id))];
+  const orderItems = orderItemIds.length
+    ? byIds(orderItemIds, (chunk) => db.select().from(schema.orderItems).where(inArray(schema.orderItems.id, chunk)).all())
+    : [];
+  const orderItemById = new Map(orderItems.map((oi) => [oi.id, oi]));
+
+  const menuItemIds = [...new Set(orderItems.map((oi) => oi.menuItemId).filter((id): id is string => !!id))];
+  const menuItems = menuItemIds.length
+    ? byIds(menuItemIds, (chunk) => db.select().from(schema.menuItems).where(inArray(schema.menuItems.id, chunk)).all())
+    : [];
+  const categoryByMenuItem = new Map(menuItems.map((m) => [m.id, m.categoryId]));
+
+  // ── Assemble ──
   return kots
     .map((kot) => {
-      const items = db
-        .select()
-        .from(schema.kotItems)
-        .where(eq(schema.kotItems.kotId, kot.id))
-        .all();
+      const order = orderById.get(kot.orderId);
+      const tableName = order?.tableId ? tableNameById.get(order.tableId) : undefined;
 
-      const order = db
-        .select()
-        .from(schema.orders)
-        .where(eq(schema.orders.id, kot.orderId))
-        .get();
-
-      let tableName: string | undefined;
-      if (order?.tableId) {
-        const table = db
-          .select()
-          .from(schema.diningTables)
-          .where(eq(schema.diningTables.id, order.tableId))
-          .get();
-        tableName = table?.name;
-      }
-
-      const validItems = items
+      const validItems = (itemsByKot.get(kot.id) ?? [])
         .map((item) => {
-          const orderItem = item.orderItemId
-            ? db
-                .select()
-                .from(schema.orderItems)
-                .where(eq(schema.orderItems.id, item.orderItemId))
-                .get()
-            : null;
+          const orderItem = item.orderItemId ? orderItemById.get(item.orderItemId) ?? null : null;
 
           // If the linked order item is voided, exclude from kitchen display
           if (orderItem && orderItem.status === "VOIDED") {
             return null;
           }
 
-          const menuItem = orderItem?.menuItemId
-            ? db
-                .select()
-                .from(schema.menuItems)
-                .where(eq(schema.menuItems.id, orderItem.menuItemId))
-                .get()
-            : null;
-
           return {
             ...item,
             quantity: orderItem ? orderItem.quantity : item.quantity,
             variantName: orderItem?.variantName ?? null,
-            categoryId: menuItem?.categoryId ?? null,
-            modifiers: item.modifiers ? JSON.parse(item.modifiers) : [],
+            categoryId: (orderItem?.menuItemId ? categoryByMenuItem.get(orderItem.menuItemId) : null) ?? null,
+            modifiers: jsonList(item.modifiers),
           };
         })
         .filter((i): i is NonNullable<typeof i> => i !== null);
@@ -511,7 +524,7 @@ export function listKOTsForOrder(orderId: string) {
           orderItemId: i.orderItemId,
           name: i.menuItemName,
           quantity: i.quantity,
-          modifiers: i.modifiers ? (JSON.parse(i.modifiers) as string[]) : [],
+          modifiers: jsonList(i.modifiers),
           notes: i.notes ?? null,
         })),
       };
@@ -565,7 +578,7 @@ export const reprintKOT = atomicFn(function reprintKOT(kotId: string) {
     items: activeReprintItems.map((item) => ({
       name: item.menuItemName,
       quantity: item.quantity,
-      modifiers: item.modifiers ? JSON.parse(item.modifiers) : undefined,
+      modifiers: jsonList(item.modifiers),
       notes: item.notes ?? undefined,
     })),
     createdAt: new Date(kot.createdAt),
@@ -596,7 +609,7 @@ export const reprintKOT = atomicFn(function reprintKOT(kotId: string) {
       variantName: item.variantName,
       categoryId: item.categoryId,
       quantity: item.quantity,
-      modifiers: item.modifiers ? JSON.parse(item.modifiers) : [],
+      modifiers: jsonList(item.modifiers),
       notes: item.notes,
     })),
     createdAt: kot.createdAt,
@@ -605,15 +618,39 @@ export const reprintKOT = atomicFn(function reprintKOT(kotId: string) {
   return { kotId, kotNumber: kot.kotNumber, printTemplate };
 });
 
+/** Unvoided items on a ticket, with the order each one is on now. */
+function liveItemsOnTicket(kotId: string) {
+  return db
+    .select({
+      orderItemId: schema.orderItems.id,
+      orderId: schema.orderItems.orderId,
+      name: schema.orderItems.menuItemName,
+      quantity: schema.orderItems.quantity,
+      unitPrice: schema.orderItems.unitPrice,
+      orderStatus: schema.orders.status,
+    })
+    .from(schema.kotItems)
+    .innerJoin(schema.orderItems, eq(schema.orderItems.id, schema.kotItems.orderItemId))
+    .innerJoin(schema.orders, eq(schema.orders.id, schema.orderItems.orderId))
+    .where(and(eq(schema.kotItems.kotId, kotId), ne(schema.orderItems.status, "VOIDED")))
+    .all();
+}
+
 /**
- * Cancel an entire KOT — marks all linked items as voided.
- * Kitchen receives a cancellation alert on KDS.
+ * Cancel an order's part of a KOT — voids its items on the ticket.
+ *
+ * Items can be moved to another order after they were fired, so one ticket may
+ * hold food for several orders. Only the items of `forOrderId` (default: the
+ * order the ticket belongs to) are voided. If another order still has items on
+ * the ticket it stays alive under that order and the kitchen gets a correction
+ * slip; otherwise the whole ticket is cancelled.
  */
 export const cancelKOT = atomicFn(function cancelKOT(
   kotId: string,
   reason: string,
   approvedBy: string,
-  userId?: string
+  userId?: string,
+  forOrderId?: string
 ) {
   const kot = db
     .select()
@@ -622,24 +659,23 @@ export const cancelKOT = atomicFn(function cancelKOT(
     .get();
 
   if (!kot) throw new Error("KOT not found");
+  reason = requiredText(reason, "reason", 300);
+  approvedBy = requiredText(approvedBy, "approvedBy", 120);
+  const orderId = forOrderId ?? kot.orderId;
   if (kot.status === "CANCELLED") throw new Error("KOT is already cancelled");
   if (kot.kotType === "MODIFICATION") throw new Error("Modification slips cannot be cancelled");
-  const kotOrder = db.select().from(schema.orders).where(eq(schema.orders.id, kot.orderId)).get();
+  const kotOrder = db.select().from(schema.orders).where(eq(schema.orders.id, orderId)).get();
   if (kotOrder?.status === "COMPLETED") {
     throw new Error("Order is already paid — void the settled bill instead");
   }
+  const live = liveItemsOnTicket(kotId);
+  const own = live.filter((i) => i.orderId === orderId);
+  const others = live.filter((i) => i.orderId !== orderId && i.orderStatus !== "CANCELLED");
   if (kotOrder) {
-    const value = db
-      .select({ quantity: schema.kotItems.quantity, unitPrice: schema.orderItems.unitPrice, status: schema.orderItems.status })
-      .from(schema.kotItems)
-      .innerJoin(schema.orderItems, eq(schema.orderItems.id, schema.kotItems.orderItemId))
-      .where(eq(schema.kotItems.kotId, kotId))
-      .all()
-      .filter((r) => r.status !== "VOIDED")
-      .reduce((sum, r) => sum + r.quantity * r.unitPrice, 0);
+    const value = own.reduce((sum, i) => sum + i.quantity * i.unitPrice, 0);
     assertDeletionAllowed({
       action: "CANCEL_KOT",
-      orderId: kot.orderId,
+      orderId,
       orderNumber: kotOrder.orderNumber,
       organizationId: kotOrder.organizationId,
       outletId: kotOrder.outletId,
@@ -650,6 +686,57 @@ export const cancelKOT = atomicFn(function cancelKOT(
   }
 
   const now = new Date().toISOString();
+
+  // Items voided earlier keep their original void reason / approver
+  for (const item of own) {
+    db.update(schema.orderItems)
+      .set({
+        status: "VOIDED",
+        voidedAt: now,
+        voidReason: `KOT ${kot.kotNumber} cancelled: ${reason}`,
+        voidApprovedBy: approvedBy,
+        isNcr: true,
+      })
+      .where(eq(schema.orderItems.id, item.orderItemId))
+      .run();
+  }
+
+  if (others.length > 0) {
+    // Someone else's food is on this ticket: it goes on under their order
+    const keeper = others.find((i) => i.orderId === kot.orderId)?.orderId ?? others[0]!.orderId;
+    if (keeper !== kot.orderId) {
+      db.update(schema.kitchenOrderTickets).set({ orderId: keeper }).where(eq(schema.kitchenOrderTickets.id, kotId)).run();
+      db.update(schema.kotStationStatus).set({ orderId: keeper }).where(eq(schema.kotStationStatus.kotId, kotId)).run();
+    }
+    db.insert(schema.eventLog)
+      .values({
+        id: uuid(),
+        orderId,
+        eventType: "KOT_CANCELLED",
+        payload: JSON.stringify({ kotId, kotNumber: kot.kotNumber, reason, approvedBy, itemsCancelled: own.length, ticketKeptFor: keeper }),
+        userId,
+        createdAt: now,
+      })
+      .run();
+    recalculateOrderTotals(orderId);
+    if (own.length > 0) {
+      generateModificationKOT(
+        orderId,
+        own.map((i) => ({
+          orderItemId: i.orderItemId,
+          changeType: "QUANTITY_CHANGE" as const,
+          oldValue: `${i.quantity}x ${i.name}`,
+          newValue: `CANCELLED (${reason})`,
+        })),
+        kot.station ?? undefined,
+        userId
+      );
+    }
+    emitOrderUpdated({ type: "KOT_CANCELLED", kotId, orderId, orderNumber: kotOrder?.orderNumber });
+    if (keeper !== kot.orderId) emitOrderUpdated({ type: "KOT_REASSIGNED", kotId, orderId: keeper });
+    console.log(`\n❌ KOT ${kot.kotNumber}: ${own.length} item(s) cancelled, the rest stays for another order (Reason: ${reason})`);
+    return { kotId, kotNumber: kot.kotNumber, status: "CANCELLED", reason, ticketKept: true };
+  }
 
   // Cancel the KOT
   db.update(schema.kitchenOrderTickets)
@@ -662,40 +749,25 @@ export const cancelKOT = atomicFn(function cancelKOT(
     .where(eq(schema.kitchenOrderTickets.id, kotId))
     .run();
 
-  // Void all items linked to this KOT
   const kotItemsList = db
     .select()
     .from(schema.kotItems)
     .where(eq(schema.kotItems.kotId, kotId))
     .all();
 
-  for (const kotItem of kotItemsList) {
-    // Items voided earlier keep their original void reason / approver
-    db.update(schema.orderItems)
-      .set({
-        status: "VOIDED",
-        voidedAt: now,
-        voidReason: `KOT ${kot.kotNumber} cancelled: ${reason}`,
-        voidApprovedBy: approvedBy,
-        isNcr: true,
-      })
-      .where(and(eq(schema.orderItems.id, kotItem.orderItemId), ne(schema.orderItems.status, "VOIDED")))
-      .run();
-  }
-
   db.delete(schema.kotStationStatus).where(eq(schema.kotStationStatus.kotId, kotId)).run();
 
   const order = db
     .select()
     .from(schema.orders)
-    .where(eq(schema.orders.id, kot.orderId))
+    .where(eq(schema.orders.id, orderId))
     .get();
 
   // Log event
   db.insert(schema.eventLog)
     .values({
       id: uuid(),
-      orderId: kot.orderId,
+      orderId,
       eventType: "KOT_CANCELLED",
       payload: JSON.stringify({
         kotId,
@@ -710,14 +782,14 @@ export const cancelKOT = atomicFn(function cancelKOT(
     .run();
 
   // The voided items no longer count towards the bill
-  recalculateOrderTotals(kot.orderId);
-  emitOrderUpdated({ type: "KOT_CANCELLED", kotId, orderId: kot.orderId, orderNumber: order?.orderNumber });
+  recalculateOrderTotals(orderId);
+  emitOrderUpdated({ type: "KOT_CANCELLED", kotId, orderId, orderNumber: order?.orderNumber });
 
   // Emit cancellation to KDS
   emitKOTCancelled({
     kotId,
     kotNumber: kot.kotNumber,
-    orderId: kot.orderId,
+    orderId,
     orderNumber: order?.orderNumber ?? "",
     reason,
   });
@@ -751,7 +823,7 @@ export const cancelKOT = atomicFn(function cancelKOT(
     console.warn("[Printer] Could not queue cancellation KOT print:", err);
   });
 
-  return { kotId, kotNumber: kot.kotNumber, status: "CANCELLED", reason };
+  return { kotId, kotNumber: kot.kotNumber, status: "CANCELLED", reason, ticketKept: false };
 });
 
 /**
@@ -776,6 +848,19 @@ export const generateModificationKOT = atomicFn(function generateModificationKOT
     .get();
 
   if (!order) throw new Error("Order not found");
+  if (!Array.isArray(modifications) || modifications.length === 0 || modifications.length > 200) {
+    throw new Error("modifications must be a list");
+  }
+  station = optionalText(station, "station", 80);
+  modifications = modifications.map((m) => {
+    if (!m || typeof m.orderItemId !== "string") throw new Error("Each modification needs an orderItemId");
+    if (!["MODIFIER_CHANGE", "QUANTITY_CHANGE", "NOTE_CHANGE"].includes(m.changeType)) throw new Error("changeType is not valid");
+    return {
+      ...m,
+      oldValue: optionalText(m.oldValue, "oldValue", 300),
+      newValue: optionalText(m.newValue, "newValue", 300),
+    };
+  });
 
   const kotId = uuid();
   const kotNumber = getNextKOTNumber();
@@ -969,7 +1054,7 @@ export const markRush = atomicFn(function markRush(kotId: string, userId?: strin
       name: item.menuItemName,
       quantity: item.quantity,
       variantName: item.variantName ?? undefined,
-      modifiers: item.modifiers ? JSON.parse(item.modifiers) : undefined,
+      modifiers: jsonList(item.modifiers),
       notes: item.notes ?? undefined,
     })),
     createdAt: new Date(kot.createdAt),

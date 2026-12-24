@@ -14,6 +14,7 @@ import * as cloudSchema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
 import { isProduction } from "../utils/env.js";
 import { enforceBranchScope } from "../utils/branch-scope.js";
+import { refreshUserSockets } from "../socket/cloud-events.js";
 
 // Shape of the JWT payload we sign & verify
 export interface JWTPayload {
@@ -69,15 +70,23 @@ export function resolveJwtSecret(): string {
 const USER_CACHE_MS = 15_000;
 const userCache = new Map<string, { expires: number; user: { isActive: boolean; role: UserRole; organizationId: string; outletId: string | null } | null }>();
 
-/** Drop a cached user so a change (deactivate, role edit) applies immediately. */
-export function invalidateUserCache(userId: string): void {
+let changes = 0;
+
+/**
+ * A user was moved, changed or deactivated: apply it to their next request and
+ * to their open live-update connections now, not in 15 seconds.
+ */
+export async function userChanged(userId: string): Promise<void> {
+  changes++;
   userCache.delete(userId);
+  await refreshUserSockets(userId);
 }
 
 async function loadUser(userId: string) {
   const cached = userCache.get(userId);
   if (cached && cached.expires > Date.now()) return cached.user;
 
+  const changesBefore = changes;
   const row = await db.query.users.findFirst({
     where: eq(cloudSchema.users.id, userId),
     columns: { isActive: true, role: true, organizationId: true, outletId: true },
@@ -85,7 +94,8 @@ async function loadUser(userId: string) {
   const user = row
     ? { isActive: row.isActive, role: row.role as UserRole, organizationId: row.organizationId, outletId: row.outletId }
     : null;
-  userCache.set(userId, { expires: Date.now() + USER_CACHE_MS, user });
+  // Read before a change that was saved meanwhile: use it once, don't remember it
+  if (changes === changesBefore) userCache.set(userId, { expires: Date.now() + USER_CACHE_MS, user });
   if (userCache.size > 5_000) {
     for (const [k, v] of userCache) if (v.expires < Date.now()) userCache.delete(k);
   }

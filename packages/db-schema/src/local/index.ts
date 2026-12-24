@@ -11,8 +11,9 @@ import {
   integer,
   real,
   uniqueIndex,
+  index,
 } from "drizzle-orm/sqlite-core";
-import { relations } from "drizzle-orm";
+import { relations, sql } from "drizzle-orm";
 
 // ─── Menu (synced from cloud) ───
 
@@ -145,7 +146,12 @@ export const orders = sqliteTable("orders", {
   isSynced: integer("is_synced", { mode: "boolean" }).default(false).notNull(),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
-});
+}, (t) => [
+  // Floor plan, open bills and day history: without these every refresh scans all orders ever made
+  index("orders_table_status_idx").on(t.tableId, t.status),
+  index("orders_status_created_idx").on(t.status, t.createdAt),
+  index("orders_created_idx").on(t.createdAt),
+]);
 
 export const orderItems = sqliteTable("order_items", {
   id: text("id").primaryKey(),
@@ -172,7 +178,7 @@ export const orderItems = sqliteTable("order_items", {
   itemDiscountType: text("item_discount_type"), // PERCENTAGE | FLAT
   itemDiscountValue: real("item_discount_value"),
   itemDiscountReason: text("item_discount_reason"), // e.g. "Late delivery"
-});
+}, (t) => [index("order_items_order_idx").on(t.orderId)]);
 
 // ─── KOTs ───
 
@@ -193,7 +199,13 @@ export const kitchenOrderTickets = sqliteTable("kitchen_order_tickets", {
   // Set when the pass (Expo) sends the finished table order out for pickup
   expoBumpedAt: text("expo_bumped_at"),
   createdAt: text("created_at").notNull(),
-});
+}, (t) => [
+  // Kitchen screens list tickets by status from the last few hours; without
+  // these, every list scans every ticket ever made (POS freezes after months).
+  index("kot_status_created_idx").on(t.status, t.createdAt),
+  index("kot_order_idx").on(t.orderId),
+  index("kot_bumped_idx").on(t.expoBumpedAt),
+]);
 
 /**
  * Per-station readiness of a KOT. A KOT can span several kitchen stations
@@ -226,7 +238,7 @@ export const kotItems = sqliteTable("kot_items", {
   quantity: integer("quantity").notNull(),
   modifiers: text("modifiers"),
   notes: text("notes"),
-});
+}, (t) => [index("kot_items_kot_idx").on(t.kotId), index("kot_items_order_item_idx").on(t.orderItemId)]);
 
 // ─── Invoices ───
 
@@ -253,7 +265,7 @@ export const invoices = sqliteTable("invoices", {
   changeDue: real("change_due"), // Change returned to customer
   isPaid: integer("is_paid", { mode: "boolean" }).default(false).notNull(),
   createdAt: text("created_at").notNull(),
-});
+}, (t) => [index("invoices_order_idx").on(t.orderId), index("invoices_created_idx").on(t.createdAt)]);
 
 // ─── Sequences (daily order/KOT number tracking) ───
 
@@ -272,7 +284,7 @@ export const eventLog = sqliteTable("event_log", {
   payload: text("payload").notNull(), // JSON
   userId: text("user_id"),
   createdAt: text("created_at").notNull(),
-});
+}, (t) => [index("event_log_order_idx").on(t.orderId)]);
 
 // ─── Sync Queue (outbound to cloud) ───
 
@@ -285,7 +297,11 @@ export const syncOutbox = sqliteTable("sync_outbox", {
   lastError: text("last_error"),
   createdAt: text("created_at").notNull(),
   syncedAt: text("synced_at"),
-});
+}, (t) => [
+  index("sync_outbox_status_created_idx").on(t.status, t.createdAt),
+  // Finds an order's snapshot events by their payload prefix {"orderId":"<uuid>"
+  index("sync_outbox_payload_key_idx").on(sql`substr(${t.payload}, 1, 49)`),
+]);
 
 // ─── Outlet Config (synced from cloud, used for receipts) ───
 

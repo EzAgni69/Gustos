@@ -18,6 +18,7 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { User, Lock, Building, Loader2 } from "lucide-react";
 import { apiFetch } from "@/lib/api-client";
+import { pageAfterLogin, startSession } from "@/lib/outlet-context";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -59,8 +60,8 @@ export default function LoginPage() {
         return;
       }
 
-      document.cookie = `gusto_token=${res.data.token}; path=/; max-age=86400; SameSite=Strict${process.env.NODE_ENV === "production" ? "; Secure" : ""}`;
-      router.push("/");
+      startSession(res.data.token);
+      router.push(pageAfterLogin(window.location.search));
     } catch (err) {
       setApiError("An unexpected error occurred during login");
     } finally {
@@ -86,8 +87,8 @@ export default function LoginPage() {
         return;
       }
 
-      document.cookie = `gusto_token=${res.data.token}; path=/; max-age=86400; SameSite=Strict${process.env.NODE_ENV === "production" ? "; Secure" : ""}`;
-      router.push("/");
+      startSession(res.data.token);
+      router.push(pageAfterLogin(window.location.search));
     } catch (err) {
       setApiError("An unexpected error occurred during registration");
     } finally {

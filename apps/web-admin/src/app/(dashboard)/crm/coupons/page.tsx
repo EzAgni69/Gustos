@@ -4,7 +4,7 @@ import { useToast } from "@/lib/toast";
 import { useEffect, useState } from "react";
 import { type Coupon, type CreateCoupon, createCouponSchema } from "@gusto/api-contracts";
 import { useForm } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
+import { z } from "zod";
 import {
   Card, CardContent, CardDescription, CardHeader, CardTitle,
 } from "@/components/ui/card";
@@ -23,11 +23,36 @@ import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
 import { Tag, Plus, Loader2, MoreHorizontal, Edit, Trash2 } from "lucide-react";
+import { formResolver } from "@/lib/form";
+import { useFormRefused } from "@/lib/use-form-refused";
+import { fetchAll } from "@/lib/fetch-all";
+import { localDay } from "@/lib/day";
 import { apiFetch } from "@/lib/api-client";
 import Link from "next/link";
 
+/** The form holds days; the coupon is good from the start of the first to the end of the last one. */
+const couponFormSchema = createCouponSchema
+  .extend({
+    validFrom: z.string({ required_error: "Pick a day" }),
+    validUntil: z.string({ required_error: "Pick a day" }),
+  })
+  .refine((c) => c.validFrom <= c.validUntil, { path: ["validUntil"], message: "The last day is before the first one" })
+  .refine((c) => c.type !== "PERCENTAGE" || c.value <= 100, { path: ["value"], message: "A percentage cannot be more than 100" });
+type CouponForm = z.infer<typeof couponFormSchema>;
+
+const newCoupon = (): CouponForm => ({
+  code: "",
+  description: "",
+  type: "PERCENTAGE",
+  value: undefined as unknown as number,
+  validFrom: localDay(),
+  validUntil: localDay(new Date(Date.now() + 30 * 86_400_000)),
+  isActive: true,
+});
+
 export default function CouponsPage() {
   const { toast } = useToast();
+  const refused = useFormRefused();
   const [coupons, setCoupons] = useState<Coupon[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -35,23 +60,15 @@ export default function CouponsPage() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [editingCoupon, setEditingCoupon] = useState<Coupon | null>(null);
 
-  const form = useForm<CreateCoupon>({
-    resolver: zodResolver(createCouponSchema) as any,
-    defaultValues: {
-      code: "",
-      description: "",
-      type: "PERCENTAGE",
-      value: undefined as unknown as number,
-      validFrom: new Date(),
-      validUntil: new Date(Date.now() + 30 * 86400000),
-      isActive: true,
-    },
+  const form = useForm<CouponForm>({
+    resolver: formResolver(couponFormSchema),
+    defaultValues: newCoupon(),
   });
 
   const loadData = async () => {
     setLoading(true);
     setError("");
-    const res = await apiFetch<Coupon[]>("/crm/coupons?limit=50");
+    const res = await fetchAll<Coupon>("/crm/coupons");
     if (res.success && res.data) {
       setCoupons(res.data);
     } else {
@@ -64,32 +81,38 @@ export default function CouponsPage() {
 
   const openCreateModal = () => {
     setEditingCoupon(null);
-    form.reset({
-      code: "",
-      description: "",
-      type: "PERCENTAGE",
-      value: undefined as unknown as number,
-      validFrom: new Date(),
-      validUntil: new Date(Date.now() + 30 * 86400000),
-      isActive: true,
-    });
+    form.reset(newCoupon());
     setIsModalOpen(true);
   };
 
   const openEditModal = (coupon: Coupon) => {
     setEditingCoupon(coupon);
+    form.reset({
+      code: coupon.code,
+      description: coupon.description ?? "",
+      type: coupon.type,
+      value: Number(coupon.value),
+      validFrom: localDay(coupon.validFrom),
+      validUntil: localDay(coupon.validUntil),
+      isActive: coupon.isActive,
+    });
     setIsModalOpen(true);
   };
 
-  const handleSaveCoupon = async (data: any) => {
+  const handleSaveCoupon = async (form: CouponForm) => {
+    const data = {
+      ...form,
+      validFrom: new Date(`${form.validFrom}T00:00:00`),
+      validUntil: new Date(`${form.validUntil}T23:59:59.999`),
+    };
     setIsSubmitting(true);
     if (editingCoupon) {
       const res = await apiFetch<Coupon>(`/crm/coupons/${editingCoupon.id}`, {
         method: "PUT",
-        body: JSON.stringify({ description: data.description, value: data.value, validFrom: data.validFrom, validUntil: data.validUntil, isActive: data.isActive }),
+        body: JSON.stringify({ description: data.description ?? null, value: data.value, validFrom: data.validFrom, validUntil: data.validUntil, isActive: data.isActive }),
       });
       if (res.success && res.data) {
-        setCoupons(coupons.map(c => c.id === editingCoupon.id ? res.data! : c));
+        setCoupons((prev) => prev.map(c => c.id === editingCoupon.id ? res.data! : c));
         setIsModalOpen(false);
       } else {
         toast({ title: "Update failed", description: res.message, variant: "error" });
@@ -100,7 +123,8 @@ export default function CouponsPage() {
         body: JSON.stringify(data),
       });
       if (res.success && res.data) {
-        setCoupons([res.data, ...coupons]);
+        const created = res.data;
+        setCoupons((prev) => [created, ...prev]);
         setIsModalOpen(false);
       } else {
         toast({ title: "Creation failed", description: res.message, variant: "error" });
@@ -113,7 +137,7 @@ export default function CouponsPage() {
     if (!confirm("Delete this coupon?")) return;
     const res = await apiFetch(`/crm/coupons/${id}`, { method: "DELETE" });
     if (res.success) {
-      setCoupons(coupons.filter(c => c.id !== id));
+      setCoupons((prev) => prev.filter(c => c.id !== id));
     } else {
       toast({ title: "Delete failed", description: res.message, variant: "error" });
     }
@@ -137,7 +161,7 @@ export default function CouponsPage() {
               <Plus className="w-4 h-4 mr-2" />Create Coupon
             </Button>
             <DialogContent className="sm:max-w-[425px]">
-              <form onSubmit={form.handleSubmit(handleSaveCoupon)}>
+              <form onSubmit={form.handleSubmit(handleSaveCoupon, refused)}>
                 <DialogHeader>
                   <DialogTitle>{editingCoupon ? "Edit Coupon" : "Create Coupon"}</DialogTitle>
                   <DialogDescription>{editingCoupon ? "Update coupon details." : "Create a new discount coupon."}</DialogDescription>
@@ -146,8 +170,8 @@ export default function CouponsPage() {
                   {!editingCoupon && (
                     <>
                       <div className="space-y-2">
-                        <Label>Coupon Code</Label>
-                        <Input placeholder="e.g. SAVE20" {...form.register("code")} />
+                        <Label htmlFor="code">Coupon Code</Label>
+                        <Input id="code" placeholder="e.g. SAVE20" {...form.register("code")} />
                         {form.formState.errors.code && <p className="text-red-500 text-xs">{(form.formState.errors.code as any).message}</p>}
                       </div>
                       <div className="space-y-2">
@@ -162,6 +186,7 @@ export default function CouponsPage() {
                   <div className="space-y-2">
                     <Label>Value</Label>
                     <Input type="number" min={0} step="0.01" {...form.register("value", { valueAsNumber: true })} />
+                    {form.formState.errors.value && <p className="text-red-500 text-xs">{form.formState.errors.value.message}</p>}
                   </div>
                   <div className="space-y-2">
                     <Label>Description (optional)</Label>
@@ -170,11 +195,12 @@ export default function CouponsPage() {
                   <div className="grid grid-cols-2 gap-4">
                     <div className="space-y-2">
                       <Label>Valid From</Label>
-                      <Input type="date" {...form.register("validFrom", { valueAsDate: true })} />
+                      <Input type="date" {...form.register("validFrom")} />
                     </div>
                     <div className="space-y-2">
                       <Label>Valid Until</Label>
-                      <Input type="date" {...form.register("validUntil", { valueAsDate: true })} />
+                      <Input type="date" {...form.register("validUntil")} />
+                      {form.formState.errors.validUntil && <p className="text-red-500 text-xs">{form.formState.errors.validUntil.message}</p>}
                     </div>
                   </div>
                   <div className="flex items-center space-x-2">

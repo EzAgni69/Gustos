@@ -5,6 +5,7 @@ import { io, Socket } from "socket.io-client";
 import { useToast } from "@/lib/toast";
 import { apiFetch } from "@/lib/api-client";
 import { getPersistedOutletId } from "@/lib/outlet-context";
+import { useThrottled } from "@/lib/use-latest";
 
 export interface SyncUpdateData {
   eventType: string;
@@ -53,8 +54,46 @@ function getSocketServerUrl(): string {
   return "http://localhost:3001";
 }
 
+/** Sent to listeners when the live connection is back: load again, updates were missed. */
+export const RECONNECTED = "RECONNECTED";
+
+interface OrderNews {
+  kind: "ORDER_COMPLETED" | "ORDER_CREATED" | "ORDER_CANCELLED";
+  number: string;
+}
+
+function orderToast({ kind, number }: OrderNews) {
+  if (kind === "ORDER_COMPLETED")
+    return { title: `Order #${number} Completed`, description: "Sync from POS received and processed successfully.", variant: "success" as const };
+  if (kind === "ORDER_CREATED")
+    return { title: `New Order Placed (#${number})`, description: "A new order was placed at the POS.", variant: "default" as const };
+  return { title: `Order #${number} Cancelled`, description: "Order was cancelled at the POS.", variant: "error" as const };
+}
+
+function ordersToast(news: OrderNews[]) {
+  const count = (kind: OrderNews["kind"]) => news.filter((n) => n.kind === kind).length;
+  const parts = [
+    [count("ORDER_CREATED"), "new"],
+    [count("ORDER_COMPLETED"), "completed"],
+    [count("ORDER_CANCELLED"), "cancelled"],
+  ] as const;
+  return {
+    title: `${news.length} order updates`,
+    description: parts.filter(([n]) => n > 0).map(([n, what]) => `${n} ${what}`).join(", "),
+    variant: count("ORDER_CANCELLED") > 0 ? ("warning" as const) : ("default" as const),
+  };
+}
+
 export function SocketProvider({ children }: { children: React.ReactNode }) {
   const { toast } = useToast();
+  // One pop-up for a rush of orders, not one per order
+  const waitingOrders = useRef<OrderNews[]>([]);
+  const announce = useThrottled(() => {
+    const news = waitingOrders.current;
+    waitingOrders.current = [];
+    if (news.length === 1) return toast(orderToast(news[0]!));
+    if (news.length > 1) toast(ordersToast(news));
+  }, 4_000);
   const [socket, setSocket] = useState<Socket | null>(null);
   const [isConnected, setIsConnected] = useState(false);
   const [lastSyncEvent, setLastSyncEvent] = useState<SyncUpdateData | null>(null);
@@ -90,19 +129,34 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
     const serverUrl = getSocketServerUrl();
     console.log(`[Realtime Socket] Connecting to Cloud ERP Socket at ${serverUrl}`);
 
-    const tokenMatch = typeof document !== "undefined" ? document.cookie.match(/(?:^|; )gusto_token=([^;]*)/) : null;
+    const token = () => {
+      const match = document.cookie.match(/(?:^|; )gusto_token=([^;]*)/);
+      return match?.[1] ? decodeURIComponent(match[1]) : undefined;
+    };
     const newSocket = io(serverUrl, {
       // The gateway only admits authenticated users to their own organization's rooms
-      auth: { token: tokenMatch?.[1] ? decodeURIComponent(tokenMatch[1]) : undefined },
+      auth: (send) => send({ token: token() }),
       transports: ["websocket", "polling"],
       reconnection: true,
       reconnectionDelay: 2000,
       reconnectionDelayMax: 10000,
     });
 
+    const notify = (eventType: string, data: SyncUpdateData) =>
+      listenersRef.current.get(eventType)?.forEach((cb) => {
+        try {
+          cb(data);
+        } catch (e) {
+          console.error(`[Realtime Socket] Listener error for ${eventType}:`, e);
+        }
+      });
+
+    let connectedBefore = false;
     newSocket.on("connect", () => {
-      console.log(`[Realtime Socket] ✅ Connected to Cloud ERP Socket (id: ${newSocket.id})`);
       setIsConnected(true);
+      // Whatever happened while the line was down was never announced
+      if (connectedBefore) notify(RECONNECTED, { eventType: RECONNECTED, payload: {} });
+      connectedBefore = true;
 
       // Join room for this organization / outlet
       const orgId = organizationIdRef.current || "00000000-0000-0000-0000-000000000001";
@@ -113,66 +167,33 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
       });
     });
 
+    let retry: ReturnType<typeof setTimeout> | undefined;
     newSocket.on("disconnect", (reason) => {
+      // The server closed it (a restart or a new version): socket.io only
+      // reconnects by itself after a network problem
+      if (reason === "io server disconnect") retry = setTimeout(() => newSocket.connect(), 2000 + Math.random() * 3000);
       console.log(`[Realtime Socket] ⚠️ Disconnected: ${reason}`);
       setIsConnected(false);
     });
 
     newSocket.on("cloud:sync_update", (data: SyncUpdateData) => {
-      console.log(`[Realtime Socket] ⚡ Received cloud:sync_update:`, data);
       setLastSyncEvent(data);
 
-      // Trigger specific listeners
       const eventType = data?.eventType;
-      if (eventType && listenersRef.current.has(eventType)) {
-        listenersRef.current.get(eventType)?.forEach((cb) => {
-          try {
-            cb(data);
-          } catch (e) {
-            console.error(`[Realtime Socket] Listener error for ${eventType}:`, e);
-          }
-        });
-      }
+      if (eventType) notify(eventType, data);
+      notify("*", data);
 
-      // Trigger wildcard listeners
-      if (listenersRef.current.has("*")) {
-        listenersRef.current.get("*")?.forEach((cb) => {
-          try {
-            cb(data);
-          } catch (e) {
-            console.error(`[Realtime Socket] Wildcard listener error:`, e);
-          }
-        });
-      }
-
-      // Show toast alerts for important events
-      if (eventType === "ORDER_COMPLETED") {
-        const orderNum = data.payload?.orderNumber || data.payload?.orderId?.slice(0, 8);
-        toast({
-          title: `Order #${orderNum} Completed`,
-          description: "Sync from POS received and processed successfully.",
-          variant: "success",
-        });
-      } else if (eventType === "ORDER_CREATED") {
-        const orderNum = data.payload?.orderNumber || data.payload?.orderId?.slice(0, 8);
-        toast({
-          title: `New Order Placed (#${orderNum})`,
-          description: "A new order was placed at the POS.",
-          variant: "default",
-        });
-      } else if (eventType === "ORDER_CANCELLED") {
-        const orderNum = data.payload?.orderNumber || data.payload?.orderId?.slice(0, 8);
-        toast({
-          title: `Order #${orderNum} Cancelled`,
-          description: "Order was cancelled at the POS.",
-          variant: "error",
-        });
+      if (eventType === "ORDER_COMPLETED" || eventType === "ORDER_CREATED" || eventType === "ORDER_CANCELLED") {
+        const number = String(data.payload?.orderNumber || data.payload?.orderId?.slice(0, 8) || "");
+        waitingOrders.current.push({ kind: eventType, number });
+        announce();
       }
     });
 
     setSocket(newSocket);
 
     return () => {
+      clearTimeout(retry);
       newSocket.disconnect();
     };
   }, []);

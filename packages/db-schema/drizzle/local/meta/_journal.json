@@ -99,6 +99,20 @@
       "when": 1797585686839,
       "tag": "0013_table_floor_plan",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1797871391996,
+      "tag": "0014_kitchen_and_sync_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1798092076974,
+      "tag": "0015_screen_indexes",
+      "breakpoints": true
     }
   ]
 }

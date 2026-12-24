@@ -1,54 +1,72 @@
-apply plugin: 'com.android.application'
+plugins {
+    id "com.android.application"
+}
+
+// Version comes from the release tag (kds-v1.2.3) via -PkdsVersion=1.2.3.
+def kdsVersion = (project.findProperty("kdsVersion") ?: "1.0.0").toString()
+def parts = kdsVersion.tokenize(".").collect { it as int }
+def kdsVersionCode = parts[0] * 10000 + parts[1] * 100 + parts[2]
+
+// Release signing. Every APK must be signed with the same key, or a TV
+// refuses to install the new version over the old one.
+// Without the key a release build fails, rather than quietly producing an APK
+// that can't update the installed app. For a local test build on purpose:
+// -PallowDebugSigning
+def keystorePath = System.getenv("KDS_KEYSTORE_PATH")
+def hasReleaseKey = keystorePath != null && file(keystorePath).exists()
+def allowDebugSigning = project.hasProperty("allowDebugSigning")
+gradle.taskGraph.whenReady { graph ->
+    def buildsRelease = graph.allTasks.any { it.project == project && it.name.toLowerCase().contains("release") && it.name.startsWith("assemble") }
+    if (buildsRelease && !hasReleaseKey && !allowDebugSigning) {
+        throw new GradleException("Release signing key not found: set KDS_KEYSTORE_PATH (and KDS_KEYSTORE_PASSWORD, KDS_KEY_ALIAS, KDS_KEY_PASSWORD). " +
+                "An APK signed with another key can't update Gusto KDS on the TVs. Use -PallowDebugSigning for a local test build.")
+    }
+}
 
 android {
     namespace = "com.gusto.kds"
-    compileSdk = rootProject.ext.compileSdkVersion
+    compileSdk = 36
+
     defaultConfig {
         applicationId "com.gusto.kds"
-        minSdkVersion rootProject.ext.minSdkVersion
-        targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0"
-        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
-        aaptOptions {
-             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
-             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
-            ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        minSdk 21          // Android 5.0: covers old kitchen TVs and TV boxes
+        targetSdk 36
+        versionCode kdsVersionCode
+        versionName kdsVersion
+    }
+
+    signingConfigs {
+        if (hasReleaseKey) {
+            release {
+                storeFile file(keystorePath)
+                storePassword System.getenv("KDS_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("KDS_KEY_ALIAS")
+                keyPassword System.getenv("KDS_KEY_PASSWORD")
+            }
         }
     }
+
     buildTypes {
         release {
             minifyEnabled false
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            signingConfig hasReleaseKey ? signingConfigs.release : signingConfigs.debug
         }
     }
-}
 
-repositories {
-    flatDir{
-        dirs '../capacitor-cordova-android-plugins/src/main/libs', 'libs'
+    buildFeatures {
+        buildConfig true
     }
-}
 
-dependencies {
-    implementation fileTree(include: ['*.jar'], dir: 'libs')
-    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
-    implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
-    implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
-    implementation project(':capacitor-android')
-    testImplementation "junit:junit:$junitVersion"
-    androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
-    androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
-    implementation project(':capacitor-cordova-android-plugins')
-}
-
-apply from: 'capacitor.build.gradle'
-
-try {
-    def servicesJSON = file('google-services.json')
-    if (servicesJSON.text) {
-        apply plugin: 'com.google.gms.google-services'
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
     }
-} catch(Exception e) {
-    logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
+
+    lint {
+        // TV-only app: no phone/tablet checks, and old minSdk is deliberate.
+        // GestureBackNavigation: the manifest opts out of predictive back so the
+        // remote's Back key still reaches onKeyDown/onBackPressed.
+        disable "ExpiredTargetSdkVersion", "GestureBackNavigation", "AndroidGradlePluginVersion"
+        abortOnError true
+    }
 }

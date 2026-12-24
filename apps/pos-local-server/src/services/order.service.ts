@@ -5,15 +5,17 @@
  * All operations hit local SQLite — zero cloud dependency.
  */
 
-import { eq, and, notInArray, desc } from "drizzle-orm";
+import { eq, and, or, ne, inArray, desc, like } from "drizzle-orm";
 import { v4 as uuid } from "uuid";
 import * as schema from "@gusto/db-schema/local";
 import { db } from "../db/index.js";
 import { atomicFn } from "../db/tx.js";
 import {
   calculateCartTotals,
+  calculateDiscountAmount,
   calculateLineGross,
   isOrderEditable,
+  roundCurrency,
   type CartItem,
   type DiscountConfig,
   type GSTRate,
@@ -32,6 +34,7 @@ import { cancelKOT, generateModificationKOT, kitchenModifiers } from "./kot.serv
 import { captureUndoSnapshot, clearUndoStack } from "./undo.service.js";
 import { assertDeletionAllowed, orderHasReachedKitchen, withDeletionApproval } from "./deletion-approval.service.js";
 import { platformMarkerLabel } from "./order-channel.js";
+import { jsonList, optionalText, requiredText } from "../utils/input.js";
 
 // ─── Types ───
 
@@ -76,8 +79,11 @@ export type OrderModeValue = (typeof ORDER_MODES)[number];
 const GST_RATES: readonly string[] = ["0", "5", "12", "18", "28"];
 /** Orders in these states are closed — nothing about them may change. */
 export const TERMINAL_STATUSES = ["COMPLETED", "CANCELLED", "MERGED"];
+/** Every state of a bill that is still open (a list, so the status index can be used). */
+export const OPEN_STATUSES = ["DRAFT", "PLACED", "IN_PROGRESS", "READY", "SERVED"];
 const MAX_ITEM_QUANTITY = 999;
 const MAX_UNIT_PRICE = 1_000_000;
+const MAX_LISTED_ORDERS = 500;
 
 // ─── Config (should come from outlet settings) ───
 
@@ -126,6 +132,106 @@ export function getOrderDiscount(order: Pick<OrderRow, "discountType" | "discoun
   return { type: order.discountType as "PERCENTAGE" | "FLAT", value: order.discountValue };
 }
 
+/**
+ * What the guest pays for these items: the one calculation behind the printed
+ * bill, the pre-check and the payment, so the three can never differ.
+ */
+export function billTotals(order: Pick<OrderRow, "isComplimentary" | "discountType" | "discountValue">, items: OrderItemRow[]) {
+  return calculateCartTotals(toCartItems(items), order.isComplimentary ? { type: "PERCENTAGE", value: 100 } : getOrderDiscount(order));
+}
+
+/** Does this order still have food on it? */
+export function hasLiveItems(orderId: string): boolean {
+  return !!db
+    .select({ id: schema.orderItems.id })
+    .from(schema.orderItems)
+    .where(and(eq(schema.orderItems.orderId, orderId), ne(schema.orderItems.status, "VOIDED")))
+    .get();
+}
+
+/** Open orders on a table, newest first, optionally leaving one out. */
+export function openOrdersOnTable(tableId: string, exceptOrderId?: string): OrderRow[] {
+  return db
+    .select()
+    .from(schema.orders)
+    .where(and(eq(schema.orders.tableId, tableId), inArray(schema.orders.status, OPEN_STATUSES)))
+    .orderBy(desc(schema.orders.createdAt))
+    .all()
+    .filter((o) => o.id !== exceptOrderId);
+}
+
+function closeEmptyOrder(orderId: string, userId?: string): void {
+  db.update(schema.orders)
+    .set({ status: "CANCELLED", updatedAt: new Date().toISOString() })
+    .where(eq(schema.orders.id, orderId))
+    .run();
+  logEvent(orderId, "ORDER_CANCELLED", { reason: "Empty order closed with the table" }, userId);
+  syncOrderToCloud(orderId);
+}
+
+/**
+ * Another bill is moving onto this table: close orders that were started here
+ * and never got an item. Left open, they could be filled later and the table
+ * would have two bills.
+ */
+export function closeEmptyOrdersOnTable(tableId: string, exceptOrderId?: string, userId?: string): void {
+  for (const o of openOrdersOnTable(tableId, exceptOrderId)) if (!hasLiveItems(o.id)) closeEmptyOrder(o.id, userId);
+}
+
+/**
+ * A table's bill is finished (paid, cancelled, moved away). Empty leftovers on
+ * the table are closed; if another bill with food on it is there, the table
+ * goes to that bill instead of being freed: unpaid food is never dropped.
+ */
+export function settleTableAfter(
+  order: Pick<OrderRow, "id" | "tableId" | "organizationId" | "outletId">,
+  userId?: string,
+  options: { closeEmpty?: boolean } = {}
+): void {
+  if (!order.tableId) return;
+  const table = db.select().from(schema.diningTables).where(eq(schema.diningTables.id, order.tableId)).get();
+  if (!table) return;
+
+  let next: OrderRow | undefined;
+  for (const other of openOrdersOnTable(order.tableId, order.id)) {
+    if (hasLiveItems(other.id)) {
+      if (!next || other.id === table.currentOrderId) next = other;
+      continue;
+    }
+    // Someone else's order was just started here and has no items yet
+    if (!options.closeEmpty && other.id === table.currentOrderId && other.orderMode === "DINE_IN") {
+      next ??= other;
+      continue;
+    }
+    closeEmptyOrder(other.id, userId);
+  }
+  // The table may point at an order that does not name the table itself
+  if (!next && table.currentOrderId && table.currentOrderId !== order.id && hasLiveItems(table.currentOrderId)) {
+    const current = db.select().from(schema.orders).where(eq(schema.orders.id, table.currentOrderId)).get();
+    if (current && OPEN_STATUSES.includes(current.status)) next = current;
+  }
+
+  const status = next ? "OCCUPIED" : "AVAILABLE";
+  const nextId = next?.id ?? null;
+  // Reserved or being cleaned, and this order was not the one sitting there
+  if (!next && !table.currentOrderId && !["OCCUPIED", "BILLED"].includes(table.status)) return;
+  // Another bill's table: nothing changed for it
+  if (next && table.currentOrderId === nextId) return;
+  db.update(schema.diningTables)
+    .set({ status, currentOrderId: nextId })
+    .where(eq(schema.diningTables.id, table.id))
+    .run();
+  emitTableStatusChanged({ tableId: table.id, tableName: table.name, status, ...(nextId ? { orderId: nextId } : {}) });
+  queueSyncEvent("TABLE_STATUS_CHANGED", {
+    tableId: table.id,
+    tableName: table.name,
+    status,
+    ...(nextId ? { orderId: nextId } : {}),
+    outletId: order.outletId,
+    organizationId: order.organizationId,
+  });
+}
+
 function requireOrder(orderId: string): OrderRow {
   const order = db.select().from(schema.orders).where(eq(schema.orders.id, orderId)).get();
   if (!order) throw new Error("Order not found");
@@ -155,32 +261,9 @@ function requireWholeQuantity(value: unknown, label = "Quantity"): number {
   return value;
 }
 
-/**
- * Free a table that this order was occupying. A table that has since been
- * given to a different live order is left alone.
- */
+/** Free a table that this order was occupying (or hand it to another open bill on it). */
 function releaseTableIfHeldBy(tableId: string | null, orderId: string, order: Pick<OrderRow, "organizationId" | "outletId">): void {
-  if (!tableId) return;
-  const table = db.select().from(schema.diningTables).where(eq(schema.diningTables.id, tableId)).get();
-  if (!table) return;
-  if (table.currentOrderId && table.currentOrderId !== orderId) {
-    const other = db.select().from(schema.orders).where(eq(schema.orders.id, table.currentOrderId)).get();
-    if (other && !TERMINAL_STATUSES.includes(other.status)) return;
-  }
-
-  db.update(schema.diningTables)
-    .set({ status: "AVAILABLE", currentOrderId: null })
-    .where(eq(schema.diningTables.id, tableId))
-    .run();
-
-  emitTableStatusChanged({ tableId, tableName: table.name, status: "AVAILABLE" });
-  queueSyncEvent("TABLE_STATUS_CHANGED", {
-    tableId,
-    tableName: table.name,
-    status: "AVAILABLE",
-    organizationId: order.organizationId,
-    outletId: order.outletId,
-  });
+  settleTableAfter({ id: orderId, tableId, organizationId: order.organizationId, outletId: order.outletId });
 }
 
 export function recalculateOrderTotals(orderId: string): void {
@@ -240,6 +323,18 @@ export const createOrder = atomicFn(function createOrder(input: CreateOrderInput
   if (!input || !ORDER_MODES.includes(input.orderMode)) {
     throw new Error(`orderMode must be one of ${ORDER_MODES.join(", ")}`);
   }
+  const tableId = optionalText(input.tableId, "tableId", 64);
+  const text = {
+    waiterId: optionalText(input.waiterId, "waiterId", 64),
+    waiterName: optionalText(input.waiterName, "waiterName", 120),
+    cashierId: optionalText(input.cashierId, "cashierId", 64),
+    cashierName: optionalText(input.cashierName, "cashierName", 120),
+    customerId: optionalText(input.customerId, "customerId", 64),
+    customerName: optionalText(input.customerName, "customerName", 120),
+    customerPhone: optionalText(input.customerPhone, "customerPhone", 30),
+    notes: optionalText(input.notes, "notes", 1000),
+  };
+  input = { ...input, ...text, tableId, paxCount: input.paxCount ?? undefined, tokenNumbers: input.tokenNumbers ?? undefined };
   if (input.tableId) {
     const table = db.select({ id: schema.diningTables.id }).from(schema.diningTables).where(eq(schema.diningTables.id, input.tableId)).get();
     if (!table) throw new Error("Table not found");
@@ -247,8 +342,11 @@ export const createOrder = atomicFn(function createOrder(input: CreateOrderInput
   if (input.paxCount !== undefined && (!Number.isInteger(input.paxCount) || input.paxCount < 1 || input.paxCount > 500)) {
     throw new Error("paxCount must be a whole number between 1 and 500");
   }
-  if (input.tokenNumbers !== undefined && !Array.isArray(input.tokenNumbers)) {
-    throw new Error("tokenNumbers must be an array");
+  if (
+    input.tokenNumbers !== undefined &&
+    (!Array.isArray(input.tokenNumbers) || input.tokenNumbers.length > 50 || input.tokenNumbers.some((n) => !Number.isSafeInteger(n)))
+  ) {
+    throw new Error("tokenNumbers must be a list of whole numbers");
   }
 
   // A create repeated after its answer was lost: hand back the order it made
@@ -266,7 +364,8 @@ export const createOrder = atomicFn(function createOrder(input: CreateOrderInput
       .where(
         and(
           eq(schema.orders.tableId, input.tableId),
-          notInArray(schema.orders.status, ["COMPLETED", "CANCELLED", "MERGED"])
+          eq(schema.orders.orderMode, "DINE_IN"),
+          inArray(schema.orders.status, OPEN_STATUSES)
         )
       )
       .orderBy(desc(schema.orders.createdAt))
@@ -389,8 +488,8 @@ export function getOrderById(orderId: string) {
     ...order,
     items: items.map((item) => ({
       ...item,
-      modifiers: item.modifiers ? (typeof item.modifiers === "string" ? JSON.parse(item.modifiers) : item.modifiers) : [],
-      addOns: item.addOns ? (typeof item.addOns === "string" ? JSON.parse(item.addOns) : item.addOns) : [],
+      modifiers: jsonList<any>(item.modifiers),
+      addOns: jsonList<any>(item.addOns),
     })),
     kots,
   };
@@ -419,7 +518,7 @@ export const createOnlineOrderFromWebhook = atomicFn(function createOnlineOrderF
     const existing = db
       .select({ id: schema.orders.id, notes: schema.orders.notes })
       .from(schema.orders)
-      .where(eq(schema.orders.orderMode, "ONLINE"))
+      .where(and(eq(schema.orders.orderMode, "ONLINE"), like(schema.orders.notes, `onlineOrderId:${onlineOrderId.replace(/[%_]/g, "_")}%`)))
       .all()
       .find((o) => getOnlineOrderId(o.notes) === onlineOrderId);
     if (existing) return { order: getOrderById(existing.id), created: false };
@@ -599,37 +698,44 @@ export function listOrders(filters?: {
     conditions.push(eq(schema.orders.isComplimentary, filters.isComplimentary));
   }
   if (filters?.activeOnly) {
-    conditions.push(notInArray(schema.orders.status, ["COMPLETED", "CANCELLED", "MERGED"]));
+    conditions.push(inArray(schema.orders.status, OPEN_STATUSES));
   }
 
-  const orders = conditions.length > 0
-    ? db.select().from(schema.orders).where(and(...conditions)).all()
-    : db.select().from(schema.orders).all();
+  // Newest first. Without a limit only the latest bills are sent: a till holds
+  // years of them, and loading all of them stops every other device meanwhile.
+  const limit = filters?.limit && Number.isFinite(filters.limit) && filters.limit > 0 ? Math.floor(filters.limit) : MAX_LISTED_ORDERS;
+  const orders = db
+    .select()
+    .from(schema.orders)
+    .where(conditions.length > 0 ? and(...conditions) : undefined)
+    .orderBy(desc(schema.orders.createdAt))
+    .limit(limit)
+    .all();
 
-  // Sort by createdAt descending
-  orders.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-
-  const limit = filters?.limit && Number.isFinite(filters.limit) && filters.limit > 0 ? Math.floor(filters.limit) : undefined;
-  const resultOrders = limit ? orders.slice(0, limit) : orders;
-
-  return resultOrders.map(order => {
-    const items = db
+  const itemsByOrder = new Map<string, OrderItemRow[]>();
+  for (let i = 0; i < orders.length; i += 500) {
+    const rows = db
       .select()
       .from(schema.orderItems)
-      .where(eq(schema.orderItems.orderId, order.id))
-      .all()
-      .filter((item) => item.status !== "VOIDED");
+      .where(inArray(schema.orderItems.orderId, orders.slice(i, i + 500).map((o) => o.id)))
+      .all();
+    for (const row of rows) {
+      if (row.status === "VOIDED") continue;
+      const list = itemsByOrder.get(row.orderId);
+      if (list) list.push(row);
+      else itemsByOrder.set(row.orderId, [row]);
+    }
+  }
 
-    return {
-      ...order,
-      items: items.map((item) => ({
-        ...item,
-        modifiers: item.modifiers ? (typeof item.modifiers === "string" ? JSON.parse(item.modifiers) : item.modifiers) : [],
-        addOns: item.addOns ? (typeof item.addOns === "string" ? JSON.parse(item.addOns) : item.addOns) : [],
-      })),
-      kots: [], // Return empty array or fetch if needed, UI only needs items for count
-    };
-  });
+  return orders.map((order) => ({
+    ...order,
+    items: (itemsByOrder.get(order.id) ?? []).map((item) => ({
+      ...item,
+      modifiers: jsonList<any>(item.modifiers),
+      addOns: jsonList<any>(item.addOns),
+    })),
+    kots: [], // Return empty array or fetch if needed, UI only needs items for count
+  }));
 }
 
 /**
@@ -657,8 +763,16 @@ export const addItemsToOrder = atomicFn(function addItemsToOrder(
   }
   if (items.length > 200) throw new Error("Too many items in one request");
 
+  items = items.map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("Invalid item");
+    return {
+      ...item,
+      menuItemName: requiredText(item.menuItemName, "Each item's menuItemName", 200),
+      variantName: optionalText(item.variantName, "variantName", 120),
+      notes: optionalText(item.notes, "notes", 500),
+    };
+  });
   for (const item of items) {
-    if (!item || typeof item !== "object") throw new Error("Invalid item");
     const label = typeof item.menuItemName === "string" && item.menuItemName.trim() ? item.menuItemName.trim() : "";
     if (!label) throw new Error("Each item needs a menuItemName");
     if (typeof item.menuItemId !== "string" || !item.menuItemId) throw new Error(`${label}: menuItemId is required`);
@@ -677,6 +791,8 @@ export const addItemsToOrder = atomicFn(function addItemsToOrder(
     if (item.modifiers?.some((m) => typeof m !== "string")) {
       throw new Error(`${label}: modifiers must be a list of texts`);
     }
+    if (item.modifiers) item.modifiers = item.modifiers.map((m) => m.slice(0, 200)).slice(0, 50);
+    if (item.addOns && item.addOns.length > 50) throw new Error(`${label}: too many add-ons`);
     if (item.addOns !== undefined && item.addOns !== null) {
       if (!Array.isArray(item.addOns)) throw new Error(`${label}: addOns must be an array`);
       for (const addOn of item.addOns) {
@@ -687,7 +803,9 @@ export const addItemsToOrder = atomicFn(function addItemsToOrder(
           addOn.quantity <= 0 ||
           typeof addOn.unitPrice !== "number" ||
           !Number.isFinite(addOn.unitPrice) ||
-          addOn.unitPrice < 0
+          addOn.unitPrice < 0 ||
+          addOn.unitPrice > MAX_UNIT_PRICE ||
+          addOn.quantity > MAX_ITEM_QUANTITY
         ) {
           throw new Error(`${label}: add-on is invalid`);
         }
@@ -708,13 +826,16 @@ export const addItemsToOrder = atomicFn(function addItemsToOrder(
   }
 
   // Drop lines this order already has (same client id) — a repeated save must not duplicate them
+  const seenLines = new Set<string>();
   const toInsert = items.filter((item) => {
-    if (!item.clientItemId || !CLIENT_ITEM_ID_RE.test(item.clientItemId)) return true;
+    if (typeof item.clientItemId !== "string" || !CLIENT_ITEM_ID_RE.test(item.clientItemId)) return true;
     const existing = db
       .select({ id: schema.orderItems.id, orderId: schema.orderItems.orderId })
       .from(schema.orderItems)
       .where(eq(schema.orderItems.id, item.clientItemId))
       .get();
+    if (seenLines.has(item.clientItemId)) return false; // the same line twice in one save
+    seenLines.add(item.clientItemId);
     if (existing && existing.orderId !== orderId) {
       // Same id on another order (e.g. items moved) — insert under a fresh id
       item.clientItemId = undefined;
@@ -730,7 +851,7 @@ export const addItemsToOrder = atomicFn(function addItemsToOrder(
   for (const item of toInsert) {
     db.insert(schema.orderItems)
       .values({
-        id: item.clientItemId && CLIENT_ITEM_ID_RE.test(item.clientItemId) ? item.clientItemId : uuid(),
+        id: typeof item.clientItemId === "string" && CLIENT_ITEM_ID_RE.test(item.clientItemId) ? item.clientItemId : uuid(),
         orderId,
         menuItemId: item.menuItemId,
         menuItemName: item.menuItemName,
@@ -980,8 +1101,8 @@ export const applyDiscount = atomicFn(function applyDiscount(
 ) {
   requireOpenOrder(orderId, "change the discount");
 
-  if (discount) {
-    if (discount.type !== "PERCENTAGE" && discount.type !== "FLAT") {
+  if (discount !== null) {
+    if (typeof discount !== "object" || (discount.type !== "PERCENTAGE" && discount.type !== "FLAT")) {
       throw new Error("Discount type must be PERCENTAGE or FLAT");
     }
     if (typeof discount.value !== "number" || !Number.isFinite(discount.value) || discount.value < 0) {
@@ -1032,13 +1153,14 @@ export const attachCustomer = atomicFn(function attachCustomer(
   userId?: string
 ) {
   requireOrder(orderId);
+  const customerId = optionalText(customer?.id, "id", 64);
   const name = typeof customer?.name === "string" ? customer.name.trim().slice(0, 120) : "";
   const phone = typeof customer?.phone === "string" ? customer.phone.replace(/[^\d+]/g, "").slice(0, 20) : "";
   if (!name && !phone) throw new Error("Customer name or phone is required");
 
   db.update(schema.orders)
     .set({
-      customerId: customer.id ?? null,
+      customerId: customerId ?? null,
       customerName: name || null,
       customerPhone: phone || null,
       updatedAt: new Date().toISOString(),
@@ -1046,7 +1168,7 @@ export const attachCustomer = atomicFn(function attachCustomer(
     .where(eq(schema.orders.id, orderId))
     .run();
 
-  logEvent(orderId, "CUSTOMER_ATTACHED", { customer: { id: customer.id, name, phone } }, userId);
+  logEvent(orderId, "CUSTOMER_ATTACHED", { customer: { id: customerId, name, phone } }, userId);
 
   const updated = getOrderById(orderId);
   emitOrderUpdated({ type: "CUSTOMER_ATTACHED", order: updated });
@@ -1114,17 +1236,25 @@ export const cancelOrder = atomicFn(function cancelOrder(
   const reason = options.reason?.trim() || "Order cancelled";
   const now = new Date().toISOString();
 
-  // Stop the kitchen: cancel every ticket that has not gone out yet
+  // Stop the kitchen: cancel every ticket that has not gone out yet,
+  // or, for items moved here from another order, take them off its ticket
+  const firedOn = db
+    .select({ kotId: schema.orderItems.kotId })
+    .from(schema.orderItems)
+    .where(and(eq(schema.orderItems.orderId, orderId), ne(schema.orderItems.status, "VOIDED")))
+    .all()
+    .map((i) => i.kotId)
+    .filter((id): id is string => !!id);
   const liveKots = db
     .select()
     .from(schema.kitchenOrderTickets)
-    .where(eq(schema.kitchenOrderTickets.orderId, orderId))
+    .where(or(eq(schema.kitchenOrderTickets.orderId, orderId), inArray(schema.kitchenOrderTickets.id, [...new Set(firedOn)])))
     .all()
     .filter((k) => k.kotType !== "MODIFICATION" && ["PENDING", "IN_PROGRESS", "READY"].includes(k.status));
   // Already approved (or not needed) as part of cancelling the order
   withDeletionApproval(() => {
     for (const kot of liveKots) {
-      cancelKOT(kot.id, reason, userId || "Staff", userId);
+      cancelKOT(kot.id, reason, userId || "Staff", userId, orderId);
     }
   });
 
@@ -1274,24 +1404,23 @@ export const voidItem = atomicFn(function voidItem(
       .run();
 
     if (item.kotId) {
-      // Check if all items in this KOT are now voided
-      const allOrderItemsInOrder = db.select().from(schema.orderItems)
-        .where(eq(schema.orderItems.orderId, orderId))
+      // Is anything of this order left on the ticket? (cancelKOT looks after
+      // items that were moved to another order.)
+      const activeInSameKOT = db.select().from(schema.orderItems)
+        .where(and(eq(schema.orderItems.orderId, orderId), eq(schema.orderItems.kotId, item.kotId), ne(schema.orderItems.status, "VOIDED")))
         .all();
 
-      const activeInSameKOT = allOrderItemsInOrder.filter(
-        (i) => i.kotId === item.kotId && i.id !== itemId && i.status !== "VOIDED"
-      );
-
-      if (activeInSameKOT.length === 0) {
-        // Entire KOT is now voided, cancel the KOT ticket
+      let ticketGoesOn = activeInSameKOT.length > 0;
+      if (!ticketGoesOn) {
+        // Nothing of this order is left on it: cancel the KOT ticket
         try {
           // Part of this (already allowed) void
-          withDeletionApproval(() => cancelKOT(item.kotId!, reason, approvedBy, userId));
+          ticketGoesOn = withDeletionApproval(() => cancelKOT(item.kotId!, reason, approvedBy, userId, orderId)).ticketKept;
         } catch (e) {
           console.warn("[KOT] KOT cancellation notice:", e);
         }
-      } else {
+      }
+      if (ticketGoesOn) {
         // Send modification slip to kitchen for the cancelled item
         try {
           generateModificationKOT(
@@ -1346,6 +1475,47 @@ export const voidItem = atomicFn(function voidItem(
 });
 
 /**
+ * Turn an order-level discount into the same discount on each of its items, so
+ * it stays with them when they join another bill.
+ */
+function carryDiscountToItems(order: OrderRow): void {
+  const discount = getOrderDiscount(order);
+  if (!discount) return;
+  const items = db
+    .select()
+    .from(schema.orderItems)
+    .where(and(eq(schema.orderItems.orderId, order.id), ne(schema.orderItems.status, "VOIDED")))
+    .all();
+  const totals = calculateCartTotals(toCartItems(items), discount);
+  const net = totals.subtotal - totals.itemDiscountAmount;
+  let left = roundCurrency(totals.discountAmount - totals.itemDiscountAmount);
+  if (left <= 0 || net <= 0) return;
+  const orderShare = left;
+  const reason = order.discountLabel ?? "Discount";
+
+  items.forEach((item, i) => {
+    const line = toCartItems([item])[0]!;
+    const gross = calculateLineGross(line);
+    const own = calculateDiscountAmount(gross, line.discount);
+    let type: "PERCENTAGE" | "FLAT" = "FLAT";
+    let value: number;
+    if (discount.type === "PERCENTAGE" && own === 0) {
+      type = "PERCENTAGE";
+      value = discount.value;
+    } else {
+      const share = i === items.length - 1 ? left : roundCurrency((orderShare * (gross - own)) / net);
+      left = roundCurrency(left - share);
+      value = roundCurrency(own + share);
+    }
+    if (value <= 0) return;
+    db.update(schema.orderItems)
+      .set({ itemDiscountType: type, itemDiscountValue: value, itemDiscountReason: item.itemDiscountReason ?? reason })
+      .where(eq(schema.orderItems.id, item.id))
+      .run();
+  });
+}
+
+/**
  * Merge all items from source order into target order.
  * Source order is marked as MERGED, its table is released.
  */
@@ -1367,7 +1537,15 @@ export const mergeOrders = atomicFn(function mergeOrders(
     throw new Error(`Target order is ${targetOrder.status} — cannot merge into it`);
   }
 
+  if (!!sourceOrder.isComplimentary !== !!targetOrder.isComplimentary) {
+    const free = sourceOrder.isComplimentary ? sourceOrder : targetOrder;
+    throw new Error(`Order ${free.orderNumber} is complimentary and the other is not — bill them separately`);
+  }
+
   const now = new Date().toISOString();
+
+  // The guests keep the discount they were given (unless the bill they join has its own)
+  if (!getOrderDiscount(targetOrder)) carryDiscountToItems(sourceOrder);
 
   // Move all items from source to target
   const sourceItems = db.select().from(schema.orderItems)
@@ -1469,7 +1647,10 @@ export const moveItemsToOrder = atomicFn(function moveItemsToOrder(
 ) {
   const sourceOrder = requireOpenOrder(sourceOrderId, "move items");
   if (!Array.isArray(itemIds) || itemIds.length === 0) throw new Error("itemIds array is required");
+  if (itemIds.length > 500 || itemIds.some((id) => typeof id !== "string")) throw new Error("itemIds must be a list of item ids");
   itemIds = [...new Set(itemIds)];
+  targetOrderId = optionalText(targetOrderId, "targetOrderId", 64);
+  targetTableId = optionalText(targetTableId, "targetTableId", 64);
   if (targetOrderId && targetOrderId === sourceOrderId) throw new Error("Items are already on this order");
 
   // Validate items belong to source order
@@ -1485,7 +1666,10 @@ export const moveItemsToOrder = atomicFn(function moveItemsToOrder(
   let targetOrder;
 
   // Create new order if no target specified
+  let isNewBill = false;
   if (!targetOrderId) {
+    const already = targetTableId && sourceOrder.orderMode === "DINE_IN" ? openOrdersOnTable(targetTableId).length > 0 : false;
+    isNewBill = !already;
     const newOrderInput: CreateOrderInput = {
       orderMode: sourceOrder.orderMode as "DINE_IN" | "TAKEAWAY" | "DELIVERY" | "ONLINE",
       tableId: targetTableId,
@@ -1506,6 +1690,10 @@ export const moveItemsToOrder = atomicFn(function moveItemsToOrder(
     }
   }
 
+  if (!isNewBill && !!sourceOrder.isComplimentary !== !!targetOrder.isComplimentary) {
+    throw new Error("One of the two orders is complimentary and the other is not — items cannot be moved between them");
+  }
+
   // Move each item
   for (const item of itemsToMove) {
     db.update(schema.orderItems)
@@ -1514,17 +1702,19 @@ export const moveItemsToOrder = atomicFn(function moveItemsToOrder(
       .run();
   }
 
-  // A kitchen ticket whose live items have all moved now belongs to the target
+  // A kitchen ticket whose own order has nothing live on it now belongs to the target
   // order, so the kitchen / pass keep tracking it under the right table.
   const affectedKotIds = [...new Set(itemsToMove.map((i) => i.kotId).filter((id): id is string => !!id))];
   for (const kotId of affectedKotIds) {
-    const stillOnSource = db
+    const kot = db.select().from(schema.kitchenOrderTickets).where(eq(schema.kitchenOrderTickets.id, kotId)).get();
+    if (!kot) continue;
+    const stillOnOwner = db
       .select({ id: schema.orderItems.id })
       .from(schema.orderItems)
-      .where(and(eq(schema.orderItems.kotId, kotId), eq(schema.orderItems.orderId, sourceOrderId)))
+      .where(and(eq(schema.orderItems.kotId, kotId), eq(schema.orderItems.orderId, kot.orderId), ne(schema.orderItems.status, "VOIDED")))
       .all()
       .length;
-    if (stillOnSource === 0) {
+    if (stillOnOwner === 0) {
       db.update(schema.kitchenOrderTickets).set({ orderId: targetOrderId }).where(eq(schema.kitchenOrderTickets.id, kotId)).run();
       db.update(schema.kotStationStatus).set({ orderId: targetOrderId! }).where(eq(schema.kotStationStatus.kotId, kotId)).run();
     }
@@ -1538,6 +1728,23 @@ export const moveItemsToOrder = atomicFn(function moveItemsToOrder(
   if (anyFired && targetStatus === "PLACED") targetStatus = "IN_PROGRESS";
   if (targetStatus !== targetNow.status) {
     db.update(schema.orders).set({ status: targetStatus, updatedAt: now }).where(eq(schema.orders.id, targetOrderId!)).run();
+  }
+
+  // A split bill keeps what the guests were promised: the same percentage off, or
+  // free of charge. A flat amount stays on the first bill, unless that is now empty.
+  if (isNewBill) {
+    const keepsDiscount = sourceOrder.discountType === "PERCENTAGE" || !hasLiveItems(sourceOrderId);
+    db.update(schema.orders)
+      .set({
+        ...(keepsDiscount
+          ? { discountType: sourceOrder.discountType, discountValue: sourceOrder.discountValue, discountLabel: sourceOrder.discountLabel }
+          : {}),
+        isComplimentary: sourceOrder.isComplimentary,
+        complimentaryReason: sourceOrder.complimentaryReason,
+        complimentaryApprovedBy: sourceOrder.complimentaryApprovedBy,
+      })
+      .where(eq(schema.orders.id, targetOrderId!))
+      .run();
   }
 
   // Recalculate both orders
@@ -1601,6 +1808,7 @@ export const reorderFromPast = atomicFn(function reorderFromPast(
 ) {
   const sourceOrder = db.select().from(schema.orders).where(eq(schema.orders.id, sourceOrderId)).get();
   if (!sourceOrder) throw new Error("Source order not found");
+  newTableId = optionalText(newTableId, "tableId", 64);
 
   const sourceItems = db.select().from(schema.orderItems)
     .where(eq(schema.orderItems.orderId, sourceOrderId))
@@ -1659,6 +1867,7 @@ export const changeOrderMode = atomicFn(function changeOrderMode(
   if (!ORDER_MODES.includes(newMode)) {
     throw new Error(`mode must be one of ${ORDER_MODES.join(", ")}`);
   }
+  newTableId = optionalText(newTableId, "tableId", 64);
   const order = requireOpenOrder(orderId, "change the order mode");
 
   const oldMode = order.orderMode;
@@ -1672,7 +1881,8 @@ export const changeOrderMode = atomicFn(function changeOrderMode(
     if (wantsTable !== order.tableId) {
       const targetTable = db.select().from(schema.diningTables).where(eq(schema.diningTables.id, wantsTable)).get();
       if (!targetTable) throw new Error("Target table not found");
-      if (targetTable.status !== "AVAILABLE") throw new Error("Target table is not available");
+      if (targetTable.status !== "AVAILABLE" || openOrdersOnTable(wantsTable, orderId).some((o) => hasLiveItems(o.id))) throw new Error("Target table is not available");
+    closeEmptyOrdersOnTable(wantsTable, orderId, userId);
 
       // Leaving the previous table (dine-in → dine-in on another table)
       releaseTableIfHeldBy(order.tableId, orderId, order);
@@ -1752,6 +1962,8 @@ export const reassignWaiter = atomicFn(function reassignWaiter(
   userId?: string
 ) {
   const order = requireOpenOrder(orderId, "reassign the waiter");
+  newWaiterId = requiredText(newWaiterId, "waiterId", 64);
+  newWaiterName = requiredText(newWaiterName, "waiterName", 120);
 
   const oldWaiterName = order.waiterName;
 
@@ -1790,6 +2002,7 @@ export const applyItemDiscount = atomicFn(function applyItemDiscount(
   if (item.status === "VOIDED") throw new Error("Cannot discount a voided item");
 
   // A zero discount clears it
+  if (discount !== null && (typeof discount !== "object" || Array.isArray(discount))) throw new Error("discount must have a type and a value");
   if (discount && discount.value === 0) discount = null;
 
   if (discount) {
@@ -1816,7 +2029,7 @@ export const applyItemDiscount = atomicFn(function applyItemDiscount(
       .set({
         itemDiscountType: discount.type,
         itemDiscountValue: discount.value,
-        itemDiscountReason: discount.reason ?? null,
+        itemDiscountReason: optionalText(discount.reason, "reason", 200) ?? null,
       })
       .where(eq(schema.orderItems.id, itemId))
       .run();

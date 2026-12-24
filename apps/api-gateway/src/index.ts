@@ -28,9 +28,13 @@ Sentry.init({
 
 import { authPlugin } from "./plugins/auth.js";
 import { errorHandlerPlugin } from "./plugins/error-handler.js";
+import { outageGuardPlugin } from "./plugins/outage-guard.js";
+import { cleanInputPlugin } from "./plugins/clean-input.js";
 import { Server as SocketServer } from "socket.io";
 import { initCloudSocket, closeCloudSocket } from "./socket/cloud-events.js";
-import { redisConnection, posSyncQueue, webhookQueue } from "./config/queue.js";
+import { redisConnection, posSyncQueue, webhookQueue, inventoryQueue } from "./config/queue.js";
+import { trustedProxies } from "./utils/client-ip.js";
+import { requeueRecentErpOrders } from "./services/stock-catch-up.js";
 import { authRoutes } from "./routes/auth.routes.js";
 import { organizationRoutes } from "./routes/organization.routes.js";
 import { franchiseRoutes } from "./routes/franchise.routes.js";
@@ -53,15 +57,17 @@ import { stockRoutes } from "./routes/stock.routes.js";
 import { vendorRoutes } from "./routes/vendor.routes.js";
 import { procurementRoutes } from "./routes/procurement.routes.js";
 import { deletionRequestRoutes } from "./routes/deletion-request.routes.js";
-import { pgClient } from "./db/index.js";
+import { closeDb, databaseAnswers } from "./db/index.js";
 
 
 
 const fastify = Fastify({
-  // Behind a load balancer / Railway edge the client address is in X-Forwarded-For;
-  // rate limiting and audit logs need the real one.
-  trustProxy: process.env.TRUST_PROXY !== "false",
+  // See utils/client-ip.ts
+  trustProxy: trustedProxies(),
   bodyLimit: 1024 * 1024,
+  // On shutdown requests already on their way are still answered, idle connections are closed
+  forceCloseConnections: "idle",
+  return503OnClosing: false,
   logger: {
     level: process.env.LOG_LEVEL || "info",
     transport:
@@ -69,6 +75,12 @@ const fastify = Fastify({
         ? { target: "pino-pretty", options: { colorize: true } }
         : undefined, // fallback to standard JSON
   },
+});
+
+let shuttingDown = false;
+// A kept-alive connection would otherwise hold up the shutdown after its last answer
+fastify.addHook("onSend", async (_request, reply) => {
+  if (shuttingDown) reply.header("Connection", "close");
 });
 
 // ─── CORS Configuration ───
@@ -135,8 +147,10 @@ await fastify.register(cors, {
     "X-POS-API-Key",
   ],
 });
-await fastify.register(authPlugin);
 await fastify.register(errorHandlerPlugin);
+await fastify.register(outageGuardPlugin);
+await fastify.register(cleanInputPlugin);
+await fastify.register(authPlugin);
 
 // Realtime hub — needs the JWT plugin to authenticate ERP users
 initCloudSocket(io, (token) => fastify.jwt.verify(token));
@@ -196,11 +210,7 @@ fastify.get("/health", async (_request, reply) => {
 
   let database = "ok";
   let redis = "ok";
-  try {
-    await withTimeout(pgClient`select 1`);
-  } catch {
-    database = "error";
-  }
+  if (!(await databaseAnswers(2_000))) database = "error";
   try {
     await withTimeout(redisConnection.ping());
   } catch {
@@ -239,9 +249,12 @@ try {
   fastify.log.error(err);
   process.exit(1);
 }
+const recheckStock = () =>
+  requeueRecentErpOrders().catch((err) => fastify.log.error({ err }, "Could not re-check stock of recent ERP orders"));
+void recheckStock();
+redisConnection.on("ready", () => void recheckStock()); // Redis was away and may have lost its queue
 
 // ─── Graceful Shutdown ───
-let shuttingDown = false;
 const shutdown = async (signal: string, exitCode = 0) => {
   if (shuttingDown) return;
   shuttingDown = true;
@@ -250,20 +263,26 @@ const shutdown = async (signal: string, exitCode = 0) => {
   // Never hang forever on a stuck connection
   setTimeout(() => process.exit(exitCode || 1), 10_000).unref();
 
-  const step = async (name: string, fn: () => Promise<unknown>) => {
+  const step = async (name: string, fn: () => Promise<unknown>, limitMs = 2_000) => {
     try {
-      await fn();
+      await Promise.race([
+        fn(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("took too long")), limitMs).unref()),
+      ]);
     } catch (err) {
       fastify.log.error({ err }, `Shutdown step failed: ${name}`);
     }
   };
 
+  // Live-update connections never end by themselves. Close the line without a
+  // goodbye: a socket.io client that is told to disconnect does not come back.
+  for (const socket of io.sockets.sockets.values()) socket.conn.close();
+  await step("http", () => fastify.close(), 8_000);
   await step("socket.io", () => new Promise<void>((resolve) => io.close(() => resolve())));
-  await step("http", () => fastify.close());
   await step("redis subscriber", () => closeCloudSocket());
-  await step("queues", () => Promise.all([posSyncQueue.close(), webhookQueue.close()]));
+  await step("queues", () => Promise.all([posSyncQueue.close(), webhookQueue.close(), inventoryQueue.close()]));
   await step("redis", () => redisConnection.quit());
-  await step("postgres", () => pgClient.end({ timeout: 5 }));
+  await step("postgres", () => closeDb());
   await Sentry.close(2_000).catch(() => undefined);
   process.exit(exitCode);
 };

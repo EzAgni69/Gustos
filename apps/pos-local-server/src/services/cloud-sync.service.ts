@@ -13,9 +13,10 @@
  * operating with its cached local data.
  */
 
-import { eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import * as schema from "@gusto/db-schema/local";
 import { db } from "../db/index.js";
+import { hasLiveItems, openOrdersOnTable } from "./order.service.js";
 
 const OUTLET_ID = process.env.OUTLET_ID || "local-outlet";
 const ORGANIZATION_ID = process.env.ORGANIZATION_ID || "";
@@ -108,6 +109,67 @@ function addOnSnapshot(rows: { groups: AddOnGroupRow[]; options: AddOnOptionRow[
     g: [...rows.groups].sort(byId).map((g) => [g.id, g.outletId, g.name, g.categoryIds, g.menuItemIds, g.variantNames, g.maxSelections, g.sortOrder, !!g.isActive]),
     o: [...rows.options].sort(byId).map((o) => [o.id, o.groupId, o.name, o.price, o.variantPrices, o.maxQty, !!o.isAvailable, o.sortOrder]),
   });
+}
+
+const GST_RATES = ["0", "5", "12", "18", "28"];
+const str = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
+const int = (v: unknown, fallback: number) => (Number.isFinite(Number(v)) && v !== null ? Math.trunc(Number(v)) : fallback);
+
+/**
+ * One unusable row in a download must not stop the rest (new prices, new staff)
+ * from arriving. Such rows are left out, and what the POS already has for them
+ * stays; `ids` still lists them, so they are not mistaken for deleted ones.
+ */
+function usableRows(raw: any, sort: (row: any) => any | null): { rows: any[]; ids: Set<string>; skipped: number } | null {
+  if (!Array.isArray(raw)) return null;
+  const ids = new Set<string>();
+  const rows: any[] = [];
+  for (const row of raw) {
+    if (!row || typeof row !== "object" || !str(row.id)) continue;
+    ids.add(row.id);
+    const good = sort(row);
+    if (good) rows.push(good);
+  }
+  return { rows, ids, skipped: raw.length - rows.length };
+}
+
+function checkPull(data: any) {
+  const now = new Date().toISOString();
+  const text = (v: unknown) => (typeof v === "string" ? v : null);
+  const outletId = (v: unknown) => (str(v) ? v : OUTLET_ID);
+  const categories = usableRows(data.menuCategories, (c) =>
+    str(c.name) ? { ...c, outletId: outletId(c.outletId), sortOrder: int(c.sortOrder, 0), isActive: c.isActive !== false } : null
+  );
+  const known = new Set<string>([
+    ...(categories?.rows.map((c) => c.id) ?? []),
+    ...db.select({ id: schema.menuCategories.id }).from(schema.menuCategories).all().map((c) => c.id),
+  ]);
+  const items = usableRows(data.menuItems, (i) => {
+    const price = i.price === null || i.price === "" ? NaN : Number(i.price);
+    const gstRate = String(i.gstRate ?? "");
+    if (!str(i.name) || !Number.isFinite(price) || price < 0 || !GST_RATES.includes(gstRate) || !known.has(i.categoryId)) return null;
+    return {
+      ...i, price, gstRate, outletId: outletId(i.outletId), description: text(i.description), sortOrder: int(i.sortOrder, 0),
+      isVeg: i.isVeg !== false, isAvailable: i.isAvailable !== false, createdAt: text(i.createdAt) ?? now, updatedAt: text(i.updatedAt) ?? now,
+    };
+  });
+  const tables = usableRows(data.diningTables, (t) =>
+    str(t.name) ? { ...t, outletId: outletId(t.outletId), capacity: int(t.capacity, 4), section: text(t.section), sortOrder: int(t.sortOrder, 0) } : null
+  );
+  const users = usableRows(data.users, (u) => (str(u.name) && str(u.role) ? u : null));
+  const skipped = [categories, items, tables, users].reduce((n, r) => n + (r?.skipped ?? 0), 0);
+  if (skipped > 0) console.warn(`[CloudSync] ⚠️ Left out ${skipped} unusable row(s) of the download`);
+  return { categories, items, tables, users };
+}
+
+/** Items switched on or off here that the cloud has not heard about yet: ours counts. */
+function availabilityNotYetSent(): Set<string> {
+  const rows = db
+    .select({ payload: schema.syncOutbox.payload })
+    .from(schema.syncOutbox)
+    .where(and(inArray(schema.syncOutbox.status, ["PENDING", "FAILED"]), eq(schema.syncOutbox.eventType, "MENU_ITEM_AVAILABILITY")))
+    .all();
+  return new Set(rows.map((r) => /"menuItemId":"([^"]+)"/.exec(r.payload)?.[1] ?? ""));
 }
 
 /**
@@ -208,7 +270,7 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
     // added or removed in the ERP), pruning would delete local items and new
     // categories would arrive empty — so fall back to a full pull.
     if (since && Array.isArray(data.menuCategories)) {
-      const cloudCatIds = new Set<string>(data.menuCategories.map((c: any) => c.id));
+      const cloudCatIds = new Set<string>(data.menuCategories.map((c: any) => c?.id).filter(str));
       const localCatIds = new Set<string>(
         db.select({ id: schema.menuCategories.id }).from(schema.menuCategories).all().map((c) => c.id)
       );
@@ -222,6 +284,8 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
         if (!data) return null;
       }
     }
+    const pulled = checkPull(data);
+    const keepAvailability = availabilityNotYetSent();
     const summary: SyncChangeSummary = {
       menuCategoriesUpdated: 0,
       menuCategoriesPruned: 0,
@@ -239,8 +303,8 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
     // Apply changes in a transaction
     db.transaction((tx) => {
       // 1. Reconcile menu categories (cloudCategories is always the full authoritative list for the outlet)
-      if (data.menuCategories && Array.isArray(data.menuCategories) && data.menuCategories.length > 0) {
-        const cloudCatIds = new Set(data.menuCategories.map((c: any) => c.id));
+      if (pulled.categories && pulled.categories.rows.length > 0) {
+        const cloudCatIds = pulled.categories.ids;
         const localCats = tx.select().from(schema.menuCategories).all();
 
         // Prune local categories that no longer exist in cloud
@@ -261,7 +325,7 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
         }
 
         // Upsert cloud categories
-        for (const cat of data.menuCategories) {
+        for (const cat of pulled.categories.rows) {
           const existing = tx.select().from(schema.menuCategories)
             .where(eq(schema.menuCategories.id, cat.id)).get();
           if (existing) {
@@ -294,10 +358,10 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
       }
 
       // 2. Upsert and reconcile menu items
-      if (data.menuItems && Array.isArray(data.menuItems) && data.menuItems.length > 0) {
+      if (pulled.items && pulled.items.rows.length > 0) {
         // If full sync (no since query), prune any local items not present in cloud
         if (!since) {
-          const cloudItemIds = new Set(data.menuItems.map((item: any) => item.id));
+          const cloudItemIds = pulled.items.ids;
           const localItems = tx.select().from(schema.menuItems).all();
           for (const locItem of localItems) {
             if (!cloudItemIds.has(locItem.id)) {
@@ -310,7 +374,7 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
           }
         }
 
-        for (const item of data.menuItems) {
+        for (const item of pulled.items.rows) {
           const existing = tx.select().from(schema.menuItems)
             .where(eq(schema.menuItems.id, item.id)).get();
           const variantsStr = item.variants
@@ -329,7 +393,7 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
                 price: item.price,
                 gstRate: item.gstRate,
                 isVeg: item.isVeg,
-                isAvailable: item.isAvailable,
+                isAvailable: keepAvailability.has(item.id) ? existing.isAvailable : item.isAvailable,
                 sortOrder: item.sortOrder,
                 updatedAt: item.updatedAt,
               })
@@ -391,17 +455,21 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
       }
 
       // 3. Reconcile dining tables (cloud is authoritative for this outlet's tables)
-      if (data.diningTables && Array.isArray(data.diningTables)) {
-        const cloudTableIds = new Set(data.diningTables.map((t: any) => t.id));
+      // An empty list is treated as "no data", as for menu and staff.
+      if (pulled.tables && pulled.tables.rows.length > 0) {
+        const cloudTableIds = pulled.tables.ids;
         const localTables = tx.select().from(schema.diningTables)
           .where(eq(schema.diningTables.outletId, OUTLET_ID))
           .all();
 
         // Map matching cloud tables by name to handle migrating local dummy table IDs to authoritative cloud UUIDs
-        const cloudTablesByName = new Map<string, any>(data.diningTables.map((t: any) => [t.name, t]));
+        const cloudTablesByName = new Map<string, any>(pulled.tables.rows.map((t: any) => [t.name, t]));
 
         // Local tables that no longer exist in cloud (by ID)
-        const staleLocalTables = localTables.filter((t) => !cloudTableIds.has(t.id));
+        // (one with an unpaid bill stays until that is settled, or the bill would drop off the floor plan)
+        const staleLocalTables = localTables.filter(
+          (t) => !cloudTableIds.has(t.id) && (cloudTablesByName.has(t.name) || !openOrdersOnTable(t.id).some((o) => hasLiveItems(o.id)))
+        );
 
         // Carry over live local state (OCCUPIED / current order) to the matching cloud table
         // BEFORE the cloud rows are inserted, so the insert below picks it up.
@@ -416,7 +484,7 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
         // Upsert cloud tables FIRST. Rows referencing stale local tables (orders,
         // reservations) are re-pointed below, and SQLite enforces foreign keys
         // immediately (foreign_keys = ON), so the target rows must already exist.
-        for (const table of data.diningTables) {
+        for (const table of pulled.tables.rows) {
           const existing = tx.select().from(schema.diningTables)
             .where(eq(schema.diningTables.id, table.id)).get();
 
@@ -530,8 +598,8 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
       // 4. Reconcile local users (PIN-based auth, cloud is authoritative)
       // An empty list is treated as "no data" — wiping every local login would
       // lock the restaurant out of its own POS.
-      if (data.users && Array.isArray(data.users) && data.users.length > 0) {
-        const cloudUserIds = new Set(data.users.map((u: any) => u.id));
+      if (pulled.users && pulled.users.rows.length > 0) {
+        const cloudUserIds = pulled.users.ids;
         const localUsers = tx.select().from(schema.localUsers).all();
 
         // Prune local users that no longer exist in cloud (e.g. mock users, stale removed accounts)
@@ -548,7 +616,7 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
         // Upsert cloud users. A user without a PIN cannot sign in on the POS:
         // they are stored inactive with an unguessable placeholder rather than
         // a default PIN, which would be a shared back door.
-        for (const user of data.users) {
+        for (const user of pulled.users.rows) {
           const hasPin = typeof user.pin === "string" && /^\d{4,8}$/.test(user.pin);
           const values = {
             name: user.name,
@@ -576,7 +644,7 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
       }
 
       // 5. Upsert outlet config
-      if (data.outletConfig) {
+      if (str(data.outletConfig?.outletId) && str(data.outletConfig?.outletName)) {
         const cfg = data.outletConfig;
         const existing = tx.select().from(schema.outletConfig)
           .where(eq(schema.outletConfig.outletId, cfg.outletId)).get();
@@ -621,7 +689,7 @@ export async function pullFromCloud(fullSync = false): Promise<SyncChangeSummary
     });
 
     // Update sync timestamp
-    setLastSyncTimestamp(data.lastSyncTimestamp);
+    if (str(data.lastSyncTimestamp)) setLastSyncTimestamp(data.lastSyncTimestamp);
 
     const hasChanges =
       summary.menuCategoriesUpdated > 0 ||

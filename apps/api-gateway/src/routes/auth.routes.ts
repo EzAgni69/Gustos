@@ -17,10 +17,15 @@ import { db } from "../db/index.js";
 import { hashPassword, verifyPassword } from "../utils/password.js";
 import { success, error } from "../utils/response.js";
 import { createRateLimiter } from "../utils/rate-limit.js";
+import { clientIp } from "../utils/client-ip.js";
 
-// Brute-force protection for the unauthenticated endpoints
+// Brute-force protection for the unauthenticated endpoints. Only wrong passwords
+// count, so a whole office behind one address can sign in. The strict limit is per
+// account and address: a stranger guessing elsewhere does not lock the owner out.
+// The one for the account alone stops guessing spread over many addresses.
 const loginIpLimiter = createRateLimiter({ name: "login-ip", max: 30, windowMs: 15 * 60_000 });
 const loginAccountLimiter = createRateLimiter({ name: "login-account", max: 10, windowMs: 15 * 60_000 });
+const loginAnywhereLimiter = createRateLimiter({ name: "login-anywhere", max: 100, windowMs: 15 * 60_000 });
 const registerLimiter = createRateLimiter({ name: "register", max: 5, windowMs: 60 * 60_000 });
 
 // A real bcrypt hash to compare against when the account does not exist, so
@@ -112,17 +117,22 @@ export async function authRoutes(fastify: FastifyInstance) {
   });
 
   // ─── Login ───
-  fastify.post("/api/v1/auth/login", { preHandler: [loginIpLimiter.byIp] }, async (request, reply) => {
+  fastify.post("/api/v1/auth/login", async (request, reply) => {
     const parsed = loginRequestSchema.parse(request.body);
     const email = parsed.email.trim().toLowerCase();
 
-    const accountKey = `${email}`;
-    const wait = loginAccountLimiter.hit(accountKey);
-    if (wait > 0) {
+    // Counted before the check, so many guesses sent at once do not slip through
+    const ip = clientIp(request);
+    const accountKey = `${email} ${ip}`;
+    const wait = Math.max(loginIpLimiter.hit(ip), loginAccountLimiter.hit(accountKey));
+    // Refused attempts do not count against the account itself
+    const waitAnywhere = wait > 0 ? 0 : loginAnywhereLimiter.hit(email);
+    if (wait > 0 || waitAnywhere > 0) {
+      const seconds = Math.max(wait, waitAnywhere);
       return reply
-        .header("Retry-After", String(wait))
+        .header("Retry-After", String(seconds))
         .status(429)
-        .send(error(`Too many sign-in attempts for this account. Try again in ${Math.ceil(wait / 60)} minute(s).`));
+        .send(error(`Too many wrong sign-in attempts. Try again in ${Math.ceil(seconds / 60)} minute(s).`));
     }
 
     // Find user by email (stored emails may predate lower-casing)
@@ -136,6 +146,8 @@ export async function authRoutes(fastify: FastifyInstance) {
       return reply.status(401).send(error("Invalid email or password"));
     }
     loginAccountLimiter.reset(accountKey);
+    loginIpLimiter.undo(ip);
+    loginAnywhereLimiter.undo(email);
 
     // Check if user is active
     if (!user.isActive) {

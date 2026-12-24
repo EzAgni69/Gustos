@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { unlink, writeFile } from "node:fs/promises";
 import { v4 as uuid } from "uuid";
-import { eq, and, asc, inArray, lt } from "drizzle-orm";
+import { eq, and, asc, inArray, lt, sql } from "drizzle-orm";
 import { renderToConsole, renderToEscPos, generateCashDrawerKick, type ReceiptLine } from "@gusto/printer";
 import * as schema from "@gusto/db-schema/local";
 import { db } from "../db/index.js";
@@ -44,6 +44,30 @@ interface PrinterConfig {
 
 let retryIntervalHandle: ReturnType<typeof setInterval> | null = null;
 let isRetrying = false;
+/** Jobs being printed or waiting their turn: the retry loop must not print them a second time. */
+const inHand = new Set<string>();
+/** Most thermal printers take one connection at a time, so each printer gets its jobs one by one. */
+const lines = new Map<string, { tail: Promise<unknown>; failedAt: number }>();
+
+/** Run a job when the printer is free. Jobs already waiting when it fails are not each made to time out too. */
+function whenPrinterFree<T>(source: PrintSource, work: () => Promise<T>): Promise<T> {
+  const c = getPrinterConfig(source);
+  const key = `${c.transport}|${c.host ?? ""}|${c.port}|${c.queue ?? ""}|${c.device ?? ""}`;
+  const line = lines.get(key) ?? { tail: Promise.resolve(), failedAt: 0 };
+  lines.set(key, line);
+  const askedAt = performance.now();
+  const run = line.tail.then(async () => {
+    if (line.failedAt > askedAt) throw new Error("Printer is not answering");
+    try {
+      return await work();
+    } catch (err) {
+      line.failedAt = performance.now();
+      throw err;
+    }
+  });
+  line.tail = run.catch(() => undefined);
+  return run;
+}
 
 /** A kitchen ticket that could not print within this window is no longer useful. */
 const KOT_JOB_MAX_AGE_MS = Number(process.env.KOT_PRINT_MAX_AGE_MINUTES ?? 20) * 60_000;
@@ -146,6 +170,8 @@ async function executePrintJob(
   template: ReceiptLine[],
   source: PrintSource
 ): Promise<void> {
+  if (inHand.has(jobId)) return;
+  inHand.add(jobId);
   try {
     // Mark as PRINTING
     db.update(schema.printQueue)
@@ -154,7 +180,7 @@ async function executePrintJob(
       .run();
 
     // Perform actual print transport
-    await printBillTemplate(template, source);
+    await whenPrinterFree(source, () => printBillTemplate(template, source));
 
     // Mark COMPLETED
     db.update(schema.printQueue)
@@ -177,6 +203,8 @@ async function executePrintJob(
         .run();
     }
     throw err;
+  } finally {
+    inHand.delete(jobId);
   }
 }
 
@@ -201,24 +229,28 @@ export async function retryFailedPrints(): Promise<void> {
       )
       .run();
 
-    // Find all PENDING or FAILED jobs that haven't exceeded maxRetries
+    // Keep trying until a job is too old to be useful (above, and prunePrintQueue):
+    // a printer that was out of paper for ten minutes must still print what waited.
     const jobs = db
       .select()
       .from(schema.printQueue)
       .where(inArray(schema.printQueue.status, ["PENDING", "FAILED"]))
-      .orderBy(asc(schema.printQueue.createdAt))
+      .orderBy(asc(schema.printQueue.createdAt), sql`rowid`)
       .all()
-      .filter((j) => j.retryCount < j.maxRetries);
+      .filter((j) => !inHand.has(j.id));
 
     if (jobs.length > 0) {
       console.log(`[Printer] Retrying ${jobs.length} queued print job(s)...`);
       
+      const silent = new Set<string>(); // printers that failed in this round
       for (const job of jobs) {
+        if (silent.has(job.printerTarget)) continue;
         try {
           const template = JSON.parse(job.templateData) as ReceiptLine[];
           await executePrintJob(job.id, template, job.printerTarget as PrintSource);
           console.log(`[Printer] ✅ Successfully recovered print job ${job.id}`);
         } catch (err) {
+          silent.add(job.printerTarget);
           console.error(`[Printer] ❌ Retry failed for job ${job.id}:`, err instanceof Error ? err.message : err);
         }
       }
@@ -229,9 +261,9 @@ export async function retryFailedPrints(): Promise<void> {
 }
 
 /**
- * Start the background print retry poller (e.g. every 30 seconds).
+ * Start the background print retry poller (every 10 seconds).
  */
-export function startPrintRetryLoop(intervalMs = 30_000): void {
+export function startPrintRetryLoop(intervalMs = Number(process.env.PRINT_RETRY_MS) || 10_000): void {
   if (retryIntervalHandle) return;
   const recovered = recoverInterruptedPrintJobs();
   if (recovered > 0) console.log(`[Printer] Requeued ${recovered} print job(s) interrupted by the last shutdown`);
@@ -265,14 +297,14 @@ export function getPrintQueueStatus() {
     pending: jobs.filter((j) => j.status === "PENDING").length,
     printing: jobs.filter((j) => j.status === "PRINTING").length,
     failed: jobs.filter((j) => j.status === "FAILED").length,
-    /** Failed jobs that used up their automatic retries — need a manual retry */
+    /** Jobs that failed several times already: the printer needs a look */
     stuck: jobs.filter((j) => j.status === "FAILED" && j.retryCount >= j.maxRetries).length,
     expired: jobs.filter((j) => j.status === "EXPIRED").length,
     completed: jobs.filter((j) => j.status === "COMPLETED").length,
   };
 }
 
-/** Manual retry from the POS: give exhausted jobs a fresh set of attempts, then run the queue. */
+/** Manual retry from the POS: run the queue now. */
 export async function retryAllFailedPrints(): Promise<void> {
   db.update(schema.printQueue).set({ retryCount: 0 }).where(eq(schema.printQueue.status, "FAILED")).run();
   await retryFailedPrints();
@@ -354,7 +386,11 @@ export async function printBillTemplate(
 /**
  * Triggers the hardware cash drawer via printer kick command.
  */
-export async function triggerCashDrawer(source: PrintSource = "pos"): Promise<PrintResult> {
+export function triggerCashDrawer(source: PrintSource = "pos"): Promise<PrintResult> {
+  return whenPrinterFree(source, () => kickDrawer(source));
+}
+
+async function kickDrawer(source: PrintSource): Promise<PrintResult> {
   const config = getPrinterConfig(source);
   const buffer = Buffer.from(generateCashDrawerKick());
 
@@ -406,7 +442,7 @@ function writeToNetworkPrinter(buffer: Buffer, host: string, port: number): Prom
 }
 
 async function writeToSystemQueue(buffer: Buffer, queue?: string): Promise<void> {
-  const tempPath = join(tmpdir(), `gusto-bill-${process.pid}-${Date.now()}.bin`);
+  const tempPath = join(tmpdir(), `gusto-bill-${uuid()}.bin`);
   await writeFile(tempPath, buffer);
 
   try {

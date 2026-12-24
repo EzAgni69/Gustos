@@ -94,6 +94,15 @@ export function requireRole(...roles: readonly string[]) {
   };
 }
 
+/** Cooks sign in to see and finish tickets; money and bills are not theirs to touch. */
+export function notKitchen<P>(req: Request<P>, res: Response, next: NextFunction): void {
+  if (req.currentUser && ["KITCHEN", "CHEF"].includes(req.currentUser.role)) {
+    res.status(403).json({ success: false, message: "Kitchen logins cannot change or settle bills" });
+    return;
+  }
+  next();
+}
+
 /**
  * Middleware that requires any authenticated user.
  */

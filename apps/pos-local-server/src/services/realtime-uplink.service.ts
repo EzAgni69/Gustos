@@ -23,6 +23,7 @@ const CLOUD_SYNC_ENABLED =
   API_URL !== "";
 
 let hasLoggedUplinkOffline = false;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
 export function initRealtimeUplink() {
   if (!CLOUD_SYNC_ENABLED) {
@@ -46,6 +47,18 @@ export function initRealtimeUplink() {
     },
   });
 
+  // socket.io reconnects by itself after a lost line, but not after the cloud
+  // refused or closed the connection (a restart, a key that is being changed).
+  // Without this the till would get no online orders until it is restarted.
+  const tryAgainLater = () => {
+    const current = socket;
+    if (!current || current.active || retryTimer) return;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (socket === current && !current.connected) current.connect();
+    }, 5_000 + Math.random() * 5_000);
+  };
+
   socket.on("connect", () => {
     hasLoggedUplinkOffline = false;
     console.log(`[Realtime Uplink] Connected to Cloud ERP!`);
@@ -64,6 +77,7 @@ export function initRealtimeUplink() {
 
   // Suppress noisy reconnection errors — log once then go silent
   socket.on("connect_error", () => {
+    tryAgainLater();
     if (!hasLoggedUplinkOffline) {
       console.log(`[Realtime Uplink] Cloud ERP unreachable — operating in offline mode (retrying silently)`);
       hasLoggedUplinkOffline = true;
@@ -121,6 +135,7 @@ export function initRealtimeUplink() {
   });
 
   socket.on("disconnect", () => {
+    tryAgainLater();
     console.log(`[Realtime Uplink] Disconnected from Cloud ERP. Falling back to offline mode.`);
   });
 }
@@ -172,6 +187,8 @@ export function stopRealtimeUplink(): void {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
   }
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = null;
   socket?.removeAllListeners();
   socket?.disconnect();
   socket = null;

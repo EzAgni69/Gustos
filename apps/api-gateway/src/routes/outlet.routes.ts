@@ -5,7 +5,7 @@
  * POST   /api/v1/outlets     — Create outlet
  * GET    /api/v1/outlets/:id — Get outlet
  * PUT    /api/v1/outlets/:id — Update outlet
- * DELETE /api/v1/outlets/:id — Delete outlet
+ * DELETE /api/v1/outlets/:id — Delete outlet (only one that was never used; close it with isActive=false otherwise)
  * POST   /api/v1/outlets/:id/pos-key — Issue this branch's own POS key (owner; shown once)
  * DELETE /api/v1/outlets/:id/pos-key — Withdraw it (owner)
  *
@@ -14,12 +14,13 @@
 
 import type { FastifyInstance } from "fastify";
 import { createHash, randomBytes } from "node:crypto";
-import { eq, and, count, like, isNull, notInArray } from "drizzle-orm";
+import { eq, and, count, like, isNull, notInArray, sql } from "drizzle-orm";
 import {
   createOutletSchema,
   updateOutletSchema,
   listOutletsQuerySchema,
 } from "@gusto/api-contracts";
+import { reconnectTills } from "../socket/cloud-events.js";
 import * as cloudSchema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
 import { requireMinRole, getOrganizationId } from "../middleware/auth.js";
@@ -29,7 +30,10 @@ import { inBranch, requireAllBranches } from "../utils/branch-scope.js";
 import { forgetOutletPosKey } from "../utils/pos-auth.js";
 import { copyMenu, type MenuCopySummary } from "../services/menu-copy.service.js";
 import { HEAD_OFFICE_POS_ROLES } from "../utils/branch-staff.js";
-import { invalidateUserCache } from "../plugins/auth.js";
+import { userChanged } from "../plugins/auth.js";
+import { isUniqueViolation } from "../utils/pg-errors.js";
+import { HttpError } from "../utils/http-error.js";
+import { lockFor, type Tx } from "../utils/locks.js";
 
 type OutletRow = typeof cloudSchema.outlets.$inferSelect;
 
@@ -39,11 +43,9 @@ function formatOutlet<T extends OutletRow>(outlet: T) {
   return { ...rest, hasPosKey: !!posKeyHash };
 }
 
-const isUniqueViolation = (err: unknown) => (err as { code?: string } | null)?.code === "23505";
-
-/** Next free "B<n>" prefix for a new branch. */
-async function nextBillPrefix(orgId: string): Promise<string> {
-  const rows = await db
+/** Next free "B<n>" prefix for a new branch. Hold the organization's branch lock. */
+async function nextBillPrefix(tx: Tx, orgId: string): Promise<string> {
+  const rows = await tx
     .select({ prefix: cloudSchema.outlets.billPrefix })
     .from(cloudSchema.outlets)
     .where(and(eq(cloudSchema.outlets.organizationId, orgId), like(cloudSchema.outlets.billPrefix, "B%")));
@@ -51,6 +53,28 @@ async function nextBillPrefix(orgId: string): Promise<string> {
   let n = 1;
   while (used.has(`B${n}`)) n++;
   return `B${n}`;
+}
+
+/**
+ * What a branch has done that must not disappear with it. Deleting a branch
+ * deletes everything that belongs to it, so only an unused one may go.
+ */
+async function branchHistory(tx: Tx, outletId: string): Promise<string | null> {
+  const records = [
+    ["orders", cloudSchema.orders],
+    ["online orders", cloudSchema.onlineOrders],
+    ["stock movements", cloudSchema.stockTransactions],
+    ["purchase orders", cloudSchema.purchaseOrders],
+    ["goods received", cloudSchema.goodsReceivedNotes],
+    ["salaries", cloudSchema.payrolls],
+    ["attendance", cloudSchema.attendances],
+    ["deletion requests", cloudSchema.deletionRequests],
+  ] as const;
+  for (const [label, table] of records) {
+    const found = await tx.select({ one: sql`1` }).from(table).where(eq(table.outletId, outletId)).limit(1);
+    if (found.length > 0) return label;
+  }
+  return null;
 }
 
 const isOwnerRole = (role: string) => role === "OWNER" || role === "SUPER_ADMIN";
@@ -79,7 +103,7 @@ export async function outletRoutes(fastify: FastifyInstance) {
         where,
         limit: query.limit,
         offset: (query.page - 1) * query.limit,
-        orderBy: (o, { asc }) => [asc(o.name)],
+        orderBy: (o, { asc }) => [asc(o.name), asc(o.id)],
       }),
       db.select({ count: count() }).from(cloudSchema.outlets).where(where),
     ]);
@@ -121,7 +145,6 @@ export async function outletRoutes(fastify: FastifyInstance) {
         }
       }
 
-      const billPrefix = body.billPrefix ?? (await nextBillPrefix(orgId));
       let outlet: OutletRow;
       let menuCopied: MenuCopySummary | null = null;
       let staffAssigned: string[] = [];
@@ -129,6 +152,10 @@ export async function outletRoutes(fastify: FastifyInstance) {
       try {
         // The branch and its copied menu are created together or not at all
         outlet = await db.transaction(async (tx) => {
+          // One new branch at a time per organization: the next free bill prefix
+          // and "is this the second branch?" both depend on the others
+          await lockFor(tx, "branches", orgId);
+          const billPrefix = body.billPrefix ?? (await nextBillPrefix(tx, orgId));
           const [created] = await tx
             .insert(cloudSchema.outlets)
             .values({
@@ -169,7 +196,7 @@ export async function outletRoutes(fastify: FastifyInstance) {
           }
           return created!;
         });
-        for (const id of staffAssigned) invalidateUserCache(id);
+        for (const id of staffAssigned) await userChanged(id);
         if (firstBranchId && staffAssigned.length > 0) await publishSyncUpdate(orgId, firstBranchId, "USER_UPDATED");
       } catch (err) {
         if (isUniqueViolation(err)) return reply.status(409).send(error("Another branch already uses this bill prefix"));
@@ -224,6 +251,9 @@ export async function outletRoutes(fastify: FastifyInstance) {
       // Bill numbers must stay unique across branches; a branch can't rename its own series
       if (body.billPrefix !== undefined && requireAllBranches(request, reply)) return;
 
+      // Closing or reopening a branch is not the branch's own decision
+      if (body.isActive !== undefined && requireAllBranches(request, reply)) return;
+
       let results: OutletRow[];
       try {
         results = await db
@@ -261,20 +291,29 @@ export async function outletRoutes(fastify: FastifyInstance) {
       const { id } = request.params as { id: string };
       const orgId = getOrganizationId(request);
 
-      const results = await db
-        .delete(cloudSchema.outlets)
-        .where(
-          and(
-            eq(cloudSchema.outlets.id, id),
-            eq(cloudSchema.outlets.organizationId, orgId)
-          )
-        )
-        .returning();
+      await db.transaction(async (tx) => {
+        await lockFor(tx, "branches", orgId);
+        // Locked, so no order or staff member can be added while we look
+        const [outlet] = await tx
+          .select({ id: cloudSchema.outlets.id, name: cloudSchema.outlets.name })
+          .from(cloudSchema.outlets)
+          .where(and(eq(cloudSchema.outlets.id, id), eq(cloudSchema.outlets.organizationId, orgId)))
+          .for("update");
+        if (!outlet) throw new HttpError(404, "Outlet not found");
 
-      const deleted = results[0];
-      if (!deleted) {
-        return reply.status(404).send(error("Outlet not found"));
-      }
+        const history = await branchHistory(tx, id);
+        if (history) {
+          throw new HttpError(409, `${outlet.name} has ${history} on record, which would be lost. Deactivate the branch instead: it keeps its history and takes no new orders.`);
+        }
+        // Someone without a branch counts as head office and sees every branch
+        const staff = await tx.$count(cloudSchema.users, eq(cloudSchema.users.outletId, id));
+        if (staff > 0) {
+          throw new HttpError(409, `${staff} staff ${staff === 1 ? "member belongs" : "members belong"} to ${outlet.name}. Move them to another branch first, or deactivate the branch.`);
+        }
+        await tx.delete(cloudSchema.outlets).where(eq(cloudSchema.outlets.id, id));
+      });
+      forgetOutletPosKey(id);
+      reconnectTills(id);
 
       return reply.send(success(null, "Outlet deleted"));
     }
@@ -303,6 +342,7 @@ export async function outletRoutes(fastify: FastifyInstance) {
         .returning({ id: cloudSchema.outlets.id, name: cloudSchema.outlets.name });
       if (!updated) return reply.status(404).send(error("Outlet not found"));
       forgetOutletPosKey(updated.id);
+      reconnectTills(updated.id);
 
       return reply.send(
         success(
@@ -328,6 +368,7 @@ export async function outletRoutes(fastify: FastifyInstance) {
         .returning({ id: cloudSchema.outlets.id });
       if (!updated) return reply.status(404).send(error("Outlet not found"));
       forgetOutletPosKey(updated.id);
+      reconnectTills(updated.id);
 
       return reply.send(success(null, "Branch POS key withdrawn"));
     }

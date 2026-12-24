@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/kds_background"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingLeft="64dp"
+        android:paddingTop="40dp"
+        android:paddingRight="64dp"
+        android:paddingBottom="40dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Gusto KDS"
+            android:textColor="@color/kds_accent"
+            android:textSize="34sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="Connect this screen to the POS"
+            android:textColor="@color/kds_text"
+            android:textSize="22sp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:maxWidth="760dp"
+            android:text="Type the POS address. It is shown at the top of the POS screen, for example 192.168.1.50:8080. The POS computer and this TV must be on the same Wi-Fi or network."
+            android:textColor="@color/kds_muted"
+            android:textSize="17sp" />
+
+        <EditText
+            android:id="@+id/address"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:maxWidth="760dp"
+            android:hint="192.168.1.50:8080"
+            android:imeOptions="actionGo"
+            android:inputType="textUri"
+            android:singleLine="true"
+            android:textColor="@color/kds_text"
+            android:textColorHint="#FF52525B"
+            android:textSize="24sp" />
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/connect"
+                style="@style/KdsButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Connect" />
+
+            <Button
+                android:id="@+id/find"
+                style="@style/KdsButton.Plain"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Find POS automatically" />
+
+            <Button
+                android:id="@+id/saveAnyway"
+                style="@style/KdsButton.Plain"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Use this address anyway"
+                android:visibility="gone" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/status"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:maxWidth="760dp"
+            android:textColor="@color/kds_text"
+            android:textSize="18sp" />
+
+        <CheckBox
+            android:id="@+id/openAtBoot"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:text="Open Gusto KDS when the TV turns on"
+            android:textColor="@color/kds_text"
+            android:textSize="18sp" />
+
+        <Button
+            android:id="@+id/allowBoot"
+            style="@style/KdsButton.Plain"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="Allow opening at TV start"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/version"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:textColor="#FF52525B"
+            android:textSize="14sp" />
+    </LinearLayout>
+</ScrollView>

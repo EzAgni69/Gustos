@@ -11,9 +11,9 @@
  */
 
 import type { FastifyInstance } from "fastify";
-import { eq, and, sql, lt, gte } from "drizzle-orm";
+import { eq, and, desc, sql, lt, gte, lte, notInArray, type SQL } from "drizzle-orm";
 import { z } from "zod";
-import { getOrgTimeZone, localDayRange, localDateKey, localToday, localWeekStartKey } from "../utils/business-time.js";
+import { getOrgTimeZone, localDayRange, localToday, weekStartKey } from "../utils/business-time.js";
 import {
   salesReportQuerySchema,
   inventoryReportQuerySchema,
@@ -22,14 +22,109 @@ import {
 import * as schema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
 import { getOrganizationId, requireMinRole } from "../middleware/auth.js";
+import { heavyReport } from "../utils/heavy.js";
 import { success, error } from "../utils/response.js";
 import { buildTallyDailySummary, renderTallyXml, TallyExportError } from "../services/tally-export.js";
 
 const tallyExportQuerySchema = z.object({
   outletId: z.string().uuid(),
-  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "date must be YYYY-MM-DD"),
+  date: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "date must be YYYY-MM-DD")
+    .refine((v) => !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) && new Date(`${v}T00:00:00Z`).toISOString().startsWith(v), "This date does not exist"),
   company: z.string().trim().min(1).max(200).optional(),
 });
+
+const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
+
+interface SalesFigures {
+  orderCount: number;
+  totalRevenue: number;
+  totalTax: number;
+  totalDiscount: number;
+  itemsSold: number;
+}
+const noSales = (): SalesFigures => ({ orderCount: 0, totalRevenue: 0, totalTax: 0, totalDiscount: 0, itemsSold: 0 });
+
+function add(to: SalesFigures, from: SalesFigures): void {
+  to.orderCount += from.orderCount;
+  to.totalRevenue += from.totalRevenue;
+  to.totalTax += from.totalTax;
+  to.totalDiscount += from.totalDiscount;
+  to.itemsSold += from.itemsSold;
+}
+
+const average = (s: SalesFigures) => (s.orderCount > 0 ? round2(s.totalRevenue / s.orderCount) : 0);
+
+/**
+ * Sales per branch and business-local day. The database adds them up: loading
+ * a busy year's orders into this process would take gigabytes and stall
+ * everybody else.
+ */
+async function salesPerDay(where: SQL | undefined, tz: string): Promise<(SalesFigures & { outletId: string; day: string })[]> {
+  const { orders, orderItems } = schema;
+  const day = sql<string>`to_char(${orders.createdAt} at time zone 'UTC' at time zone ${tz}, 'YYYY-MM-DD')`;
+  const [money, items] = await Promise.all([
+    db
+      .select({
+        outletId: orders.outletId,
+        day,
+        orderCount: sql<string>`count(*)`,
+        totalRevenue: sql<string>`coalesce(sum(${orders.totalAmount}), 0)`,
+        totalTax: sql<string>`coalesce(sum(${orders.taxAmount}), 0)`,
+        totalDiscount: sql<string>`coalesce(sum(${orders.discountAmount}), 0)`,
+      })
+      .from(orders)
+      .where(where)
+      .groupBy(sql`1`, sql`2`),
+    db
+      .select({ outletId: orders.outletId, day, itemsSold: sql<string>`sum(${orderItems.quantity})` })
+      .from(orders)
+      .innerJoin(orderItems, eq(orderItems.orderId, orders.id))
+      .where(where)
+      .groupBy(sql`1`, sql`2`),
+  ]);
+  const sold = new Map(items.map((i) => [`${i.outletId} ${i.day}`, Number(i.itemsSold)]));
+  return money.map((m) => ({
+    outletId: m.outletId,
+    day: m.day,
+    orderCount: Number(m.orderCount),
+    totalRevenue: Number(m.totalRevenue),
+    totalTax: Number(m.totalTax),
+    totalDiscount: Number(m.totalDiscount),
+    itemsSold: sold.get(`${m.outletId} ${m.day}`) ?? 0,
+  }));
+}
+
+/**
+ * The ten best-selling dishes. By name: every branch has its own copy of the
+ * menu, and the same dish at three branches is one best seller, not three.
+ */
+async function topSellers(where: SQL | undefined): Promise<{ name: string; quantity: number; revenue: number }[]> {
+  const { orders, orderItems } = schema;
+  const rows = await db
+    .select({
+      name: orderItems.menuItemName,
+      quantity: sql<string>`sum(${orderItems.quantity})`,
+      revenue: sql<string>`sum(${orderItems.unitPrice} * ${orderItems.quantity})`,
+    })
+    .from(orders)
+    .innerJoin(orderItems, eq(orderItems.orderId, orders.id))
+    .where(where)
+    .groupBy(orderItems.menuItemName)
+    .orderBy(desc(sql`3`))
+    .limit(10);
+  return rows.map((r) => ({ name: r.name, quantity: Number(r.quantity), revenue: round2(Number(r.revenue)) }));
+}
+
+/** How much of a month (YYYY-MM) lies between two days, 0…1. */
+function shareOfMonth(month: string, startDate: string, endDate: string): number {
+  const [year, m] = month.split("-").map(Number) as [number, number];
+  const days = new Date(Date.UTC(year, m, 0)).getUTCDate();
+  const first = startDate.slice(0, 7) < month ? 1 : Number(startDate.slice(8));
+  const last = endDate.slice(0, 7) > month ? days : Number(endDate.slice(8));
+  return Math.max(0, last - first + 1) / days;
+}
 
 export async function reportingRoutes(fastify: FastifyInstance) {
   fastify.addHook("preHandler", fastify.authenticate);
@@ -37,7 +132,7 @@ export async function reportingRoutes(fastify: FastifyInstance) {
   // ─── Sales Report ───
   fastify.get(
     "/api/v1/reports/sales",
-    { preHandler: [requireMinRole("MANAGER")] },
+    { preHandler: [requireMinRole("MANAGER"), heavyReport] },
     async (request, reply) => {
       const orgId = getOrganizationId(request);
       const query = salesReportQuerySchema.parse(request.query);
@@ -58,121 +153,64 @@ export async function reportingRoutes(fastify: FastifyInstance) {
         conditions.push(eq(schema.orders.outletId, query.outletId));
       }
 
-      const orders = await db.query.orders.findMany({
-        where: and(...conditions),
-        with: { items: true },
-      });
+      const [days, topSellingItems, outletRows] = await Promise.all([
+        salesPerDay(and(...conditions), tz),
+        topSellers(and(...conditions)),
+        db
+          .select({ id: schema.outlets.id, name: schema.outlets.name })
+          .from(schema.outlets)
+          .where(
+            and(
+              eq(schema.outlets.organizationId, orgId),
+              query.outletId && query.outletId !== "all" ? eq(schema.outlets.id, query.outletId) : undefined
+            )
+          ),
+      ]);
 
-      // Aggregate by date grouping
-      const grouped = new Map<
-        string,
-        {
-          period: string;
-          orderCount: number;
-          totalRevenue: number;
-          totalTax: number;
-          totalDiscount: number;
-          avgOrderValue: number;
-          itemsSold: number;
-        }
-      >();
-
-      for (const order of orders) {
-        let periodKey: string;
-
-        if (query.groupBy === "day") {
-          periodKey = localDateKey(order.createdAt, tz);
-        } else if (query.groupBy === "week") {
-          periodKey = `W-${localWeekStartKey(order.createdAt, tz)}`;
-        } else {
-          // month
-          periodKey = localDateKey(order.createdAt, tz).slice(0, 7);
-        }
-
-        const existing = grouped.get(periodKey) || {
-          period: periodKey,
-          orderCount: 0,
-          totalRevenue: 0,
-          totalTax: 0,
-          totalDiscount: 0,
-          avgOrderValue: 0,
-          itemsSold: 0,
-        };
-
-        existing.orderCount += 1;
-        existing.totalRevenue += Number(order.totalAmount);
-        existing.totalTax += Number(order.taxAmount);
-        existing.totalDiscount += Number(order.discountAmount);
-        existing.itemsSold += order.items.reduce(
-          (sum, item) => sum + item.quantity,
-          0
-        );
-
-        grouped.set(periodKey, existing);
+      const all = noSales();
+      const byPeriod = new Map<string, SalesFigures>();
+      // Branch-by-branch totals, so the owner can compare branches side by side
+      const byBranch = new Map<string, SalesFigures>(outletRows.map((o) => [o.id, noSales()]));
+      for (const d of days) {
+        const period = query.groupBy === "day" ? d.day : query.groupBy === "week" ? `W-${weekStartKey(d.day)}` : d.day.slice(0, 7);
+        if (!byPeriod.has(period)) byPeriod.set(period, noSales());
+        add(all, d);
+        add(byPeriod.get(period)!, d);
+        const branch = byBranch.get(d.outletId);
+        if (branch) add(branch, d);
       }
 
-      // Calculate averages
-      const report = Array.from(grouped.values())
-        .map((g) => ({
-          ...g,
-          totalRevenue: Math.round(g.totalRevenue * 100) / 100,
-          totalTax: Math.round(g.totalTax * 100) / 100,
-          totalDiscount: Math.round(g.totalDiscount * 100) / 100,
-          avgOrderValue:
-            g.orderCount > 0
-              ? Math.round((g.totalRevenue / g.orderCount) * 100) / 100
-              : 0,
+      const report = [...byPeriod.entries()]
+        .map(([period, s]) => ({
+          period,
+          orderCount: s.orderCount,
+          totalRevenue: round2(s.totalRevenue),
+          totalTax: round2(s.totalTax),
+          totalDiscount: round2(s.totalDiscount),
+          avgOrderValue: average(s),
+          itemsSold: s.itemsSold,
         }))
         .sort((a, b) => a.period.localeCompare(b.period));
 
-      // Summary totals
       const summary = {
-        totalOrders: orders.length,
-        totalRevenue:
-          Math.round(
-            orders.reduce((s, o) => s + Number(o.totalAmount), 0) * 100
-          ) / 100,
-        totalTax:
-          Math.round(
-            orders.reduce((s, o) => s + Number(o.taxAmount), 0) * 100
-          ) / 100,
-        totalDiscount:
-          Math.round(
-            orders.reduce((s, o) => s + Number(o.discountAmount), 0) * 100
-          ) / 100,
-        avgOrderValue: 0 as number,
-        totalItemsSold: orders.reduce(
-          (s, o) => s + o.items.reduce((is, i) => is + i.quantity, 0),
-          0
-        ),
+        totalOrders: all.orderCount,
+        totalRevenue: round2(all.totalRevenue),
+        totalTax: round2(all.totalTax),
+        totalDiscount: round2(all.totalDiscount),
+        avgOrderValue: average(all),
+        totalItemsSold: all.itemsSold,
       };
-      summary.avgOrderValue =
-        summary.totalOrders > 0
-          ? Math.round(
-              (summary.totalRevenue / summary.totalOrders) * 100
-            ) / 100
-          : 0;
 
-      // Branch-by-branch totals, so the owner can compare branches side by side
-      const outletRows = await db
-        .select({ id: schema.outlets.id, name: schema.outlets.name })
-        .from(schema.outlets)
-        .where(
-          query.outletId && query.outletId !== "all"
-            ? and(eq(schema.outlets.organizationId, orgId), eq(schema.outlets.id, query.outletId))
-            : eq(schema.outlets.organizationId, orgId)
-        );
       const byOutlet = outletRows
         .map((o) => {
-          const branchOrders = orders.filter((ord) => ord.outletId === o.id);
-          const revenue = branchOrders.reduce((s, ord) => s + Number(ord.totalAmount), 0);
+          const s = byBranch.get(o.id)!;
           return {
             outletId: o.id,
             outletName: o.name,
-            orderCount: branchOrders.length,
-            totalRevenue: Math.round(revenue * 100) / 100,
-            avgOrderValue: branchOrders.length > 0 ? Math.round((revenue / branchOrders.length) * 100) / 100 : 0,
-            itemsSold: branchOrders.reduce((s, ord) => s + ord.items.reduce((is, i) => is + i.quantity, 0), 0),
+            orderCount: s.orderCount,
+            totalRevenue: round2(s.totalRevenue),
+            avgOrderValue: average(s),
+            itemsSold: s.itemsSold,
           };
         })
         .sort((a, b) => b.totalRevenue - a.totalRevenue);
@@ -185,6 +223,7 @@ export async function reportingRoutes(fastify: FastifyInstance) {
           summary,
           breakdown: report,
           byOutlet,
+          topSellingItems,
         })
       );
     }
@@ -225,8 +264,15 @@ export async function reportingRoutes(fastify: FastifyInstance) {
           ),
       ]);
 
+      const byItem = new Map<string, typeof stockRows>();
+      for (const r of stockRows) {
+        const known = byItem.get(r.inventoryItemId);
+        if (known) known.push(r);
+        else byItem.set(r.inventoryItemId, [r]);
+      }
+
       const all = items.map((item) => {
-        const rows = stockRows.filter((r) => r.inventoryItemId === item.id);
+        const rows = byItem.get(item.id) ?? [];
         const current = rows.reduce((sum, r) => sum + Number(r.currentStock), 0);
         const minimum = outletId
           ? Number(rows[0]?.minimumStock ?? item.minimumStock)
@@ -283,7 +329,7 @@ export async function reportingRoutes(fastify: FastifyInstance) {
   // ─── Profitability Report ───
   fastify.get(
     "/api/v1/reports/profitability",
-    { preHandler: [requireMinRole("OWNER")] },
+    { preHandler: [requireMinRole("OWNER"), heavyReport] },
     async (request, reply) => {
       const orgId = getOrganizationId(request);
       const query = profitabilityReportQuerySchema.parse(request.query);
@@ -304,71 +350,44 @@ export async function reportingRoutes(fastify: FastifyInstance) {
         orderConditions.push(eq(schema.orders.outletId, query.outletId));
       }
 
-      const orders = await db.query.orders.findMany({
-        where: and(...orderConditions),
-        with: { items: true },
-      });
-
-      const totalRevenue = orders.reduce(
-        (s, o) => s + Number(o.totalAmount),
-        0
-      );
-      const totalTax = orders.reduce(
-        (s, o) => s + Number(o.taxAmount),
-        0
-      );
-      const totalDiscounts = orders.reduce(
-        (s, o) => s + Number(o.discountAmount),
-        0
-      );
-
-      // Estimated food cost based on recipes
-      // For now, calculate using item-level cost estimates
-      // In a future phase, this should deduct from recipe ingredient costs
-      const itemsSold: { name: string; quantity: number; revenue: number }[] =
-        [];
-      const itemMap = new Map<
-        string,
-        { name: string; quantity: number; revenue: number }
-      >();
-
-      for (const order of orders) {
-        for (const item of order.items) {
-          const key = item.menuItemId;
-          const existing = itemMap.get(key) || {
-            name: item.menuItemName,
-            quantity: 0,
-            revenue: 0,
-          };
-          existing.quantity += item.quantity;
-          existing.revenue += Number(item.unitPrice) * item.quantity;
-          itemMap.set(key, existing);
-        }
-      }
-
-      const topItems = Array.from(itemMap.values())
-        .sort((a, b) => b.revenue - a.revenue)
-        .slice(0, 10)
-        .map((i) => ({
-          ...i,
-          revenue: Math.round(i.revenue * 100) / 100,
-        }));
+      const { orders } = schema;
+      const [[money], topItems] = await Promise.all([
+        db
+          .select({
+            orderCount: sql<string>`count(*)`,
+            totalRevenue: sql<string>`coalesce(sum(${orders.totalAmount}), 0)`,
+            totalTax: sql<string>`coalesce(sum(${orders.taxAmount}), 0)`,
+            totalDiscounts: sql<string>`coalesce(sum(${orders.discountAmount}), 0)`,
+          })
+          .from(orders)
+          .where(and(...orderConditions)),
+        topSellers(and(...orderConditions)),
+      ]);
+      const orderCount = Number(money!.orderCount);
+      const totalRevenue = Number(money!.totalRevenue);
+      const totalTax = Number(money!.totalTax);
+      const totalDiscounts = Number(money!.totalDiscounts);
 
       // Payroll costs for the period
       const payrollConditions = [
         eq(schema.payrolls.organizationId, orgId),
+        gte(schema.payrolls.month, query.startDate.slice(0, 7)),
+        lte(schema.payrolls.month, query.endDate.slice(0, 7)),
       ];
 
       if (query.outletId && query.outletId !== "all") {
         payrollConditions.push(eq(schema.payrolls.outletId, query.outletId));
       }
 
-      const payrollCosts = await db.query.payrolls.findMany({
-        where: and(...payrollConditions),
-      });
+      const payrollCosts = await db
+        .select({ month: schema.payrolls.month, total: sql<string>`sum(${schema.payrolls.netSalary})` })
+        .from(schema.payrolls)
+        .where(and(...payrollConditions))
+        .groupBy(schema.payrolls.month);
 
+      // Half a month's report carries half of that month's salaries
       const totalLabourCost = payrollCosts.reduce(
-        (s, p) => s + Number(p.netSalary),
+        (s, p) => s + Number(p.total) * shareOfMonth(p.month, query.startDate, query.endDate),
         0
       );
 
@@ -377,24 +396,24 @@ export async function reportingRoutes(fastify: FastifyInstance) {
         eq(schema.onlineOrders.organizationId, orgId),
         gte(schema.onlineOrders.createdAt, startTs),
         lt(schema.onlineOrders.createdAt, endTs),
+        // Refused and cancelled orders bring in nothing and cost no commission
+        notInArray(schema.onlineOrders.status, ["REJECTED", "CANCELLED"]),
       ];
 
       if (query.outletId && query.outletId !== "all") {
         onlineConditions.push(eq(schema.onlineOrders.outletId, query.outletId));
       }
 
-      const onlineOrders = await db.query.onlineOrders.findMany({
-        where: and(...onlineConditions),
-      });
-
-      const totalCommissions = onlineOrders.reduce(
-        (s, o) => s + Number(o.commissionAmount),
-        0
-      );
-      const onlineRevenue = onlineOrders.reduce(
-        (s, o) => s + Number(o.totalAmount),
-        0
-      );
+      const [online] = await db
+        .select({
+          orderCount: sql<string>`count(*)`,
+          revenue: sql<string>`coalesce(sum(${schema.onlineOrders.totalAmount}), 0)`,
+          commissions: sql<string>`coalesce(sum(${schema.onlineOrders.commissionAmount}), 0)`,
+        })
+        .from(schema.onlineOrders)
+        .where(and(...onlineConditions));
+      const totalCommissions = Number(online!.commissions);
+      const onlineRevenue = Number(online!.revenue);
 
       const netRevenueBeforeTax = totalRevenue - totalTax;
 
@@ -410,16 +429,11 @@ export async function reportingRoutes(fastify: FastifyInstance) {
             totalDiscounts: Math.round(totalDiscounts * 100) / 100,
             netRevenueBeforeTax:
               Math.round(netRevenueBeforeTax * 100) / 100,
-            orderCount: orders.length,
-            avgOrderValue:
-              orders.length > 0
-                ? Math.round(
-                    (totalRevenue / orders.length) * 100
-                  ) / 100
-                : 0,
+            orderCount,
+            avgOrderValue: orderCount > 0 ? round2(totalRevenue / orderCount) : 0,
           },
           online: {
-            orderCount: onlineOrders.length,
+            orderCount: Number(online!.orderCount),
             revenue: Math.round(onlineRevenue * 100) / 100,
             commissions: Math.round(totalCommissions * 100) / 100,
           },
@@ -456,19 +470,16 @@ export async function reportingRoutes(fastify: FastifyInstance) {
         orderConditions.push(eq(schema.orders.outletId, outletId));
       }
 
-      const todayOrders = await db.query.orders.findMany({
-        where: and(...orderConditions),
-      });
-
-      const todayRevenue = todayOrders
-        .filter((o) => o.status === "COMPLETED")
-        .reduce((s, o) => s + Number(o.totalAmount), 0);
-
-      const activeOrders = todayOrders.filter(
-        (o) =>
-          o.status !== "COMPLETED" &&
-          o.status !== "CANCELLED"
-      ).length;
+      const { orders, attendances } = schema;
+      const [today] = await db
+        .select({
+          totalOrders: sql<string>`count(*)`,
+          completed: sql<string>`count(*) filter (where ${orders.status} = 'COMPLETED')`,
+          active: sql<string>`count(*) filter (where ${orders.status} not in ('COMPLETED', 'CANCELLED'))`,
+          revenue: sql<string>`coalesce(sum(${orders.totalAmount}) filter (where ${orders.status} = 'COMPLETED'), 0)`,
+        })
+        .from(orders)
+        .where(and(...orderConditions));
 
       // Low stock count
       // Items running low (at the chosen branch, or at any branch)
@@ -494,9 +505,13 @@ export async function reportingRoutes(fastify: FastifyInstance) {
         attendanceConditions.push(eq(schema.attendances.outletId, outletId));
       }
 
-      const todayAttendance = await db.query.attendances.findMany({
-        where: and(...attendanceConditions),
-      });
+      const [staff] = await db
+        .select({
+          checkedIn: sql<string>`count(*)`,
+          present: sql<string>`count(*) filter (where ${attendances.status} = 'PRESENT')`,
+        })
+        .from(attendances)
+        .where(and(...attendanceConditions));
 
       // Pending online orders
       const onlineConditions = [
@@ -508,34 +523,29 @@ export async function reportingRoutes(fastify: FastifyInstance) {
         onlineConditions.push(eq(schema.onlineOrders.outletId, outletId));
       }
 
-      const pendingOnline = await db.query.onlineOrders.findMany({
-        where: and(...onlineConditions),
-      });
+      const pendingOnlineOrders = await db.$count(schema.onlineOrders, and(...onlineConditions));
 
       return reply.send(
         success({
           today: {
-            totalOrders: todayOrders.length,
-            activeOrders,
-            revenue: Math.round(todayRevenue * 100) / 100,
-            completedOrders: todayOrders.filter(
-              (o) => o.status === "COMPLETED"
-            ).length,
+            totalOrders: Number(today!.totalOrders),
+            activeOrders: Number(today!.active),
+            revenue: round2(Number(today!.revenue)),
+            completedOrders: Number(today!.completed),
           },
           alerts: {
             lowStockItems: lowStockItems.length,
-            pendingOnlineOrders: pendingOnline.length,
+            pendingOnlineOrders,
           },
           staff: {
-            presentToday: todayAttendance.filter(
-              (a) => a.status === "PRESENT"
-            ).length,
-            totalCheckedIn: todayAttendance.length,
+            presentToday: Number(staff!.present),
+            totalCheckedIn: Number(staff!.checkedIn),
           },
         })
       );
     }
   );
+
   // ─── Tally Accounting Export (XML) ───
   fastify.get(
     "/api/v1/reports/tally-export",

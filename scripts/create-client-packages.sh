@@ -548,22 +548,42 @@ The Gusto KDS displays incoming food orders in real-time for kitchen chefs, with
 
 ---
 
-## 📺 Option 1: On Any Smart TV / Android TV / Tablet (Recommended)
+## 📺 Option 1: Gusto KDS app on an Android TV (Recommended)
 
-No installation required!
-1. Ensure the Smart TV or Tablet is connected to the restaurant Wi-Fi.
-2. Open the built-in browser (Chrome, Silk, or Firefox) on the Smart TV or tablet.
-3. Navigate to:
-   ```
-   http://<POS_SERVER_IP>:8080/kds
-   ```
-   *(Example: `http://192.168.1.50:8080/kds` or your Railway Cloud URL)*
-4. Press **F11** on keyboard or tap **Full Screen** on TV.
-5. Done! The screen will stay awake, ping the server, and chime whenever a new KOT arrives.
+Install once from a pendrive. The app shows the KDS from the POS, so it updates
+itself whenever the POS updates; you never need to reinstall it for KDS changes.
+
+1. Get `Gusto-KDS.apk` (in this folder, or from the latest `kds-v…` release on GitHub).
+2. Copy it to a pendrive and plug the pendrive into the TV.
+3. Open the APK with the TV's file manager. If the TV has none, install
+   **File Commander** from the Play Store first.
+4. When the TV asks, allow **Install unknown apps** for the file manager.
+5. Open **Gusto KDS** from the TV home screen. It searches the network for the POS.
+   If it can't find it, type the address shown at the top of the POS screen
+   (for example `192.168.1.50:8080`) and press **Connect**.
+6. Done. The screen stays on, chimes for new KOTs, and reconnects by itself.
+   Press **Back** on the remote for the menu (reload, change POS address, exit).
+
+Tips:
+- The TV and the POS computer must be on the same Wi-Fi or network.
+- Give the POS computer a fixed IP address in the router, so the TV always finds it.
+- If the screen stays blank, update **Android System WebView** from the Play Store on the TV.
 
 ---
 
-## 📦 Option 2: Standalone Local Runner
+## 🌐 Option 2: Any Smart TV or tablet browser
+
+1. Ensure the TV or tablet is connected to the restaurant Wi-Fi.
+2. Open the browser and go to:
+   ```
+   http://<POS_SERVER_IP>:8080/kds
+   ```
+   *(Example: `http://192.168.1.50:8080/kds`)*
+3. Switch the browser to full screen.
+
+---
+
+## 📦 Option 3: Standalone Local Runner
 
 1. Open Terminal in `dist-packages/gusto-kds/web`.
 2. Run any static server (or double-click `start-kds.sh`):
@@ -571,15 +591,14 @@ No installation required!
    npx serve . -p 3002
    ```
 3. Open `http://localhost:3002?server=http://<POS_SERVER_IP>:8080` in browser.
-
----
-
-## 📱 Option 3: Android TV APK (.apk file)
-
-1. Open `apps/kds-tv/android` in Android Studio.
-2. Select **Build > Build Bundle(s) / APK(s) > Build APK(s)**.
-3. Transfer the generated `app-debug.apk` to the Android TV using a USB stick or "Send Files to TV" app.
 EOF
+
+# The signed KDS TV app (from the kds-v… GitHub release): KDS_APK=/path/to/gusto-kds-1.0.0.apk
+if [ -n "${KDS_APK:-}" ]; then
+  cp "$KDS_APK" "$DIST_DIR/gusto-kds/Gusto-KDS.apk"
+else
+  echo "Note: KDS_APK not set, so gusto-kds.zip has no Gusto-KDS.apk (download it from the kds-v… release)."
+fi
 
 cat << 'EOF' > "$DIST_DIR/gusto-kds/start-kds.sh"
 #!/usr/bin/env bash

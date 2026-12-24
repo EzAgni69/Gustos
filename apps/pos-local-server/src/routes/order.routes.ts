@@ -41,7 +41,8 @@ import {
   type PaymentCorrectionInput,
   type SettledVoidInput,
 } from "../services/settlement.service.js";
-import { requireRole, CASHIER_ROLES, MANAGER_ROLES } from "../middleware/auth.js";
+import { queryText } from "../utils/input.js";
+import { requireRole, notKitchen, CASHIER_ROLES, MANAGER_ROLES } from "../middleware/auth.js";
 import { respondIfApprovalRequired } from "./approval-response.js";
 
 /** Post-settlement edits are cashier/manager operations — never waiters/captains. */
@@ -73,11 +74,11 @@ router.post("/", (req, res) => {
 router.get("/", (req, res) => {
   const { status, tableId, waiterId, orderMode, customerPhone, isComplimentary, limit, active } = req.query;
   const orders = listOrders({
-    status: status as string | undefined,
-    tableId: tableId as string | undefined,
-    waiterId: waiterId as string | undefined,
-    orderMode: orderMode as string | undefined,
-    customerPhone: customerPhone as string | undefined,
+    status: queryText(status),
+    tableId: queryText(tableId),
+    waiterId: queryText(waiterId),
+    orderMode: queryText(orderMode),
+    customerPhone: queryText(customerPhone),
     isComplimentary: isComplimentary !== undefined ? isComplimentary === "true" : undefined,
     limit: limit ? Math.min(Math.max(Number(limit) || 0, 0), 1000) || undefined : undefined,
     activeOnly: active === "true",
@@ -93,7 +94,13 @@ router.get("/", (req, res) => {
  */
 router.get("/history", (req, res) => {
   try {
-    const data = getDayHistory(req.query.date as string | undefined);
+    const date = queryText(req.query.date);
+    const day = date ? new Date(`${date}T00:00:00Z`) : null;
+    if (req.query.date && (!day || !/^\d{4}-\d{2}-\d{2}$/.test(date!) || Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== date)) {
+      res.status(400).json({ success: false, message: "date must be a real day, written as YYYY-MM-DD" });
+      return;
+    }
+    const data = getDayHistory(date);
     res.json({ success: true, data });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "Failed to load day history";
@@ -193,7 +200,7 @@ router.patch("/:id/items/:itemId", (req, res) => {
  * DELETE /api/orders/:id/items/:itemId
  * Remove an item from an order.
  */
-router.delete("/:id/items/:itemId", (req, res) => {
+router.delete("/:id/items/:itemId", notKitchen, (req, res) => {
   try {
     const order = removeItem(req.params.id!, req.params.itemId!, req.currentUser?.id);
     res.json({ success: true, data: order, message: "Item removed" });
@@ -271,7 +278,7 @@ router.post("/:id/hold", (req, res) => {
  * POST /api/orders/:id/cancel
  * Cancel order (within 48-hour edit window).
  */
-router.post("/:id/cancel", (req, res) => {
+router.post("/:id/cancel", notKitchen, (req, res) => {
   try {
     const reason = typeof req.body?.reason === "string" ? req.body.reason : undefined;
     const order = cancelOrder(req.params.id!, req.currentUser?.id, { reason });
@@ -289,7 +296,7 @@ router.post("/:id/cancel", (req, res) => {
  * POST /api/orders/:id/items/:itemId/void
  * Void / NCR an item (after KOT, requires reason + manager approval).
  */
-router.post("/:id/items/:itemId/void", (req, res) => {
+router.post("/:id/items/:itemId/void", notKitchen, (req, res) => {
   try {
     const { reason, approvedBy, voidQuantity } = req.body as {
       reason: string;

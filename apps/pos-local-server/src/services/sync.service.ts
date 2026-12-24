@@ -59,7 +59,7 @@ export function queueSyncEvent(
 /**
  * Events still waiting to reach the cloud, oldest first.
  */
-export function getUnsyncedEvents(limit: number = BATCH_SIZE) {
+export function getUnsyncedEvents(limit: number = BATCH_SIZE, offset = 0) {
   return db
     .select()
     .from(schema.syncOutbox)
@@ -69,9 +69,25 @@ export function getUnsyncedEvents(limit: number = BATCH_SIZE) {
         lt(schema.syncOutbox.retryCount, MAX_RETRIES)
       )
     )
-    .orderBy(schema.syncOutbox.createdAt)
+    // Several events can share one millisecond: the row order settles those
+    .orderBy(schema.syncOutbox.createdAt, sql`rowid`)
     .limit(limit)
+    .offset(offset)
     .all();
+}
+
+/**
+ * The next events to send. Rejected ones waiting for their next attempt are
+ * stepped over, so a page full of them cannot hold back newer sales.
+ */
+function nextBatch() {
+  const batch: ReturnType<typeof getUnsyncedEvents> = [];
+  for (let offset = 0; batch.length < BATCH_SIZE; offset += 200) {
+    const page = getUnsyncedEvents(200, offset);
+    batch.push(...page.filter((e) => isDueForRetry(e, lastAttemptAt, e.id)));
+    if (page.length < 200) break;
+  }
+  return batch.slice(0, BATCH_SIZE);
 }
 
 /** Events the cloud kept rejecting — parked so they cannot block the queue. */
@@ -142,6 +158,7 @@ export function markEventFailed(eventId: string, errorMessage?: string): void {
     .run();
 
   if (dead) {
+    lastAttemptAt.delete(eventId);
     console.error(
       `[Sync] ☠️ Event ${event.eventType} (${eventId}) parked after ${retryCount} failed attempts: ${errorMessage ?? "unknown error"}`
     );
@@ -206,7 +223,7 @@ export async function pushToCloud(): Promise<number> {
     let cloudReachable = true;
     while (cloudReachable) {
       pushRequestedWhileBusy = false;
-      const events = getUnsyncedEvents().filter((e) => isDueForRetry(e, lastAttemptAt, e.id));
+      const events = nextBatch();
       if (events.length === 0) break;
 
       for (const event of events) {

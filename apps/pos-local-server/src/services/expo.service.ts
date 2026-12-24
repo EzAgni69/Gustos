@@ -8,7 +8,7 @@
  * notifies the Captain app / POS.
  */
 
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import { v4 as uuid } from "uuid";
 import * as schema from "@gusto/db-schema/local";
 import { KDS_STATIONS, getItemStationId, getRequiredStations, getStationConfig } from "@gusto/api-contracts";
@@ -355,9 +355,10 @@ export function getRecentExpoBumps(limit = 20) {
   const kots = db
     .select()
     .from(schema.kitchenOrderTickets)
-    .all()
-    .filter((k) => k.expoBumpedAt)
-    .sort((a, b) => b.expoBumpedAt!.localeCompare(a.expoBumpedAt!));
+    .where(isNotNull(schema.kitchenOrderTickets.expoBumpedAt))
+    .orderBy(desc(schema.kitchenOrderTickets.expoBumpedAt))
+    .limit(limit * 20) // one bump can cover several tickets
+    .all();
 
   const seen = new Map<string, { orderId: string; bumpedAt: string; kotNumbers: string[] }>();
   for (const k of kots) {

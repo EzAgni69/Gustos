@@ -4,7 +4,6 @@ import { useToast } from "@/lib/toast";
 
 import { useEffect, useState } from "react";
 import { useForm } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
 import { createUserSchema, type CreateUser, type User, type Outlet } from "@gusto/api-contracts";
 import {
   Card,
@@ -42,19 +41,23 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Users, Plus, MoreHorizontal, Loader2, Edit, Trash2, ShieldCheck } from "lucide-react";
+import { formResolver } from "@/lib/form";
+import { useFormRefused } from "@/lib/use-form-refused";
 import { apiFetch } from "@/lib/api-client";
+import { fetchAll } from "@/lib/fetch-all";
+import { useCurrentUser } from "@/lib/use-current-user";
 import { PermissionMatrix } from "@/components/staff/PermissionMatrix";
 import { getRoleBadgeClass, resolveOutletName, filterStaff } from "@/lib/staff-utils";
 import { EmptyState } from "@/components/shared/EmptyState";
 
 export default function StaffPage() {
   const { toast } = useToast();
+  const refused = useFormRefused();
+  const { user, seesAllBranches } = useCurrentUser();
   const [staff, setStaff] = useState<User[]>([]);
   const [outlets, setOutlets] = useState<Outlet[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [page, setPage] = useState(1);
-  const [totalPages, setTotalPages] = useState(1);
 
   const [query, setQuery] = useState("");
 
@@ -64,7 +67,7 @@ export default function StaffPage() {
   const [editingUser, setEditingUser] = useState<User | null>(null);
 
   const form = useForm<CreateUser & { isActive?: boolean }>({
-    resolver: zodResolver(createUserSchema) as any, // bypass strict schema check to allow isActive for edits
+    resolver: formResolver(createUserSchema), // bypass strict schema check to allow isActive for edits
     defaultValues: {
       name: "",
       email: "",
@@ -80,7 +83,7 @@ export default function StaffPage() {
     setLoading(true);
     setError("");
     const [staffRes, outletsRes] = await Promise.all([
-      apiFetch<User[]>(`/users?page=${page}&limit=20`),
+      fetchAll<User>("/users"),
       apiFetch<Outlet[]>("/outlets")
     ]);
 
@@ -90,9 +93,6 @@ export default function StaffPage() {
 
     if (staffRes.success && staffRes.data) {
       setStaff(staffRes.data);
-      if ((staffRes as any).pagination) {
-        setTotalPages((staffRes as any).pagination.totalPages);
-      }
     } else {
       setError(staffRes.message || "Failed to load staff members. Please check your connection.");
     }
@@ -101,7 +101,7 @@ export default function StaffPage() {
 
   useEffect(() => {
     loadData();
-  }, [page]);
+  }, []);
 
   const openCreateModal = () => {
     setEditingUser(null);
@@ -111,7 +111,8 @@ export default function StaffPage() {
       phone: "",
       role: "CASHIER",
       pin: "",
-      outletId: "",
+      // A cashier belongs to a branch: never start with "every branch" by accident
+      outletId: user?.outletId ?? outlets.find((o) => o.isActive)?.id ?? "",
       isActive: true,
     });
     setIsModalOpen(true);
@@ -140,8 +141,8 @@ export default function StaffPage() {
         method: "PUT",
         body: JSON.stringify({
           name: data.name,
-          email: data.email || undefined,
-          phone: data.phone || undefined,
+          email: data.email || null,
+          phone: data.phone || null,
           role: data.role,
           pin: data.pin || undefined,
           outletId: data.outletId || null,
@@ -150,7 +151,7 @@ export default function StaffPage() {
       });
 
       if (res.success && res.data) {
-        setStaff(staff.map(s => s.id === editingUser.id ? res.data! : s));
+        setStaff((prev) => prev.map(s => s.id === editingUser.id ? res.data! : s));
         setIsModalOpen(false);
       } else {
         toast({ title: "Update failed", description: res.message || "Failed to update employee", variant: "error" });
@@ -169,7 +170,8 @@ export default function StaffPage() {
       });
 
       if (res.success && res.data) {
-        setStaff([...staff, res.data]);
+        const created = res.data;
+        setStaff((prev) => [...prev, created]);
         setIsModalOpen(false);
       } else {
         toast({ title: "Creation failed", description: res.message || "Failed to create employee", variant: "error" });
@@ -185,7 +187,7 @@ export default function StaffPage() {
     const res = await apiFetch(`/users/${id}`, { method: "DELETE" });
     if (res.success) {
       // Update status to inactive locally since it's a soft delete
-      setStaff(staff.map(s => s.id === id ? { ...s, isActive: false } : s));
+      setStaff((prev) => prev.map(s => s.id === id ? { ...s, isActive: false } : s));
     } else {
       toast({ title: "Deactivation failed", description: res.message || "Failed to deactivate employee", variant: "error" });
     }
@@ -205,7 +207,7 @@ export default function StaffPage() {
             Add Employee
           </Button>
           <DialogContent className="sm:max-w-[425px]">
-            <form onSubmit={form.handleSubmit(handleSaveEmployee)}>
+            <form onSubmit={form.handleSubmit(handleSaveEmployee, refused)}>
               <DialogHeader>
                 <DialogTitle>{editingUser ? "Edit Employee" : "Add New Employee"}</DialogTitle>
                 <DialogDescription>
@@ -274,9 +276,9 @@ export default function StaffPage() {
                     className="flex h-10 w-full items-center justify-between rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
                     {...form.register("outletId")}
                   >
-                    <option value="">Head office: every branch</option>
-                    {outlets.map(o => (
-                      <option key={o.id} value={o.id}>{o.name}</option>
+                    {seesAllBranches && <option value="">Head office: every branch</option>}
+                    {outlets.filter(o => o.isActive || o.id === editingUser?.outletId).map(o => (
+                      <option key={o.id} value={o.id}>{o.name}{o.isActive ? "" : " (closed)"}</option>
                     ))}
                   </select>
                   {outlets.length > 1 && (
@@ -422,27 +424,6 @@ export default function StaffPage() {
                 </>
               )}
             </CardContent>
-            {totalPages > 1 && (
-              <div className="flex items-center justify-between px-6 py-3 border-t border-gray-100">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setPage(p => Math.max(1, p - 1))}
-                  disabled={page === 1}
-                >
-                  Previous
-                </Button>
-                <span className="text-sm text-gray-500">Page {page} of {totalPages}</span>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setPage(p => Math.min(totalPages, p + 1))}
-                  disabled={page === totalPages}
-                >
-                  Next
-                </Button>
-              </div>
-            )}
           </Card>
         </TabsContent>
 

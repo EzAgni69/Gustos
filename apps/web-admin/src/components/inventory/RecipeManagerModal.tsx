@@ -2,7 +2,6 @@
 
 import { useState, useEffect } from "react";
 import { useForm, useFieldArray } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import {
   Dialog,
@@ -16,7 +15,10 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Loader2, Plus, Trash2 } from "lucide-react";
+import { formResolver } from "@/lib/form";
+import { useFormRefused } from "@/lib/use-form-refused";
 import { apiFetch } from "@/lib/api-client";
+import { fetchAll } from "@/lib/fetch-all";
 import { useToast } from "@/lib/toast";
 import { InventoryItem, Recipe, createRecipeSchema } from "@gusto/api-contracts";
 import { calculateRecipeCost } from "@/lib/recipe-utils";
@@ -39,6 +41,7 @@ export function RecipeManagerModal({
   onSave,
 }: RecipeManagerModalProps) {
   const { toast } = useToast();
+  const refused = useFormRefused();
   const [inventoryItems, setInventoryItems] = useState<InventoryItem[]>([]);
   const [isLoadingItems, setIsLoadingItems] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -53,7 +56,7 @@ interface RecipeFormValues {
 }
 
   const form = useForm<RecipeFormValues>({
-    resolver: zodResolver(createRecipeSchema),
+    resolver: formResolver(createRecipeSchema),
     defaultValues: {
       menuItemId: menuItemId,
       ingredients: [],
@@ -100,9 +103,11 @@ interface RecipeFormValues {
 
   const loadInventoryItems = async () => {
     setIsLoadingItems(true);
-    const res = await apiFetch<InventoryItem[]>("/inventory");
+    const res = await fetchAll<InventoryItem>("/inventory");
     if (res.success && res.data) {
       setInventoryItems(res.data);
+    } else {
+      toast({ title: "Could not load the materials", description: res.message, variant: "error" });
     }
     setIsLoadingItems(false);
   };
@@ -138,7 +143,7 @@ interface RecipeFormValues {
           </p>
         </DialogHeader>
 
-        <form onSubmit={form.handleSubmit(handleSave)} className="space-y-6 py-4">
+        <form onSubmit={form.handleSubmit(handleSave, refused)} className="space-y-6 py-4">
           <div className="space-y-4">
             <div className="flex items-center justify-between">
               <h4 className="text-sm font-medium">Ingredients List</h4>
@@ -167,7 +172,8 @@ interface RecipeFormValues {
               </div>
             )}
 
-            {fields.map((field, index) => (
+            {/* Not before the materials are here: a list without its options shows the first one, not the saved one */}
+            {!isLoadingItems && fields.map((field, index) => (
               <div key={field.id} className="flex gap-3 items-start bg-gray-50 p-3 rounded-md border border-gray-100">
                 <div className="flex-1 space-y-2">
                   <Label>Ingredient</Label>

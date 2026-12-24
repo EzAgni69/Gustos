@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useMemo } from "react";
+import { useCallback, useEffect, useRef, useState, useMemo } from "react";
 import Link from "next/link";
 import {
   Card,
@@ -25,22 +25,36 @@ import {
   ShoppingCart,
   AlertTriangle,
 } from "lucide-react";
+import { useThrottled } from "@/lib/use-latest";
 import { apiFetch } from "@/lib/api-client";
-import { useRealtimeEvent } from "@/lib/socket-context";
-import type { Organization, Outlet, User, Order } from "@gusto/api-contracts";
+import { fetchAll } from "@/lib/fetch-all";
+import { RECONNECTED, useRealtimeEvent } from "@/lib/socket-context";
+import type { Organization, Outlet, Order } from "@gusto/api-contracts";
 
 // ─── ViewMode ───────────────────────────────────────────────────────────────
 type ViewMode = "Daily" | "Weekly";
 
-// ─── getDayBounds ────────────────────────────────────────────────────────────
-// Returns the local-midnight start and end of a day that is `daysAgo` days
-// before today. `daysAgo = 0` → today; `daysAgo = 1` → yesterday, etc.
-function getDayBounds(daysAgo: number): { start: Date; end: Date } {
+// ─── Days ────────────────────────────────────────────────────────────────────
+/** Local calendar day, `daysAgo` days before today (0 = today). */
+function dayBefore(daysAgo: number): Date {
   const now = new Date();
-  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysAgo);
-  const end = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 1);
-  return { start, end };
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysAgo);
 }
+
+/** YYYY-MM-DD, the way the sales report names its days. */
+function dayKey(date: Date): string {
+  const two = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}`;
+}
+
+/** Completed sales of one day, added up by the server over every order. */
+interface DaySales {
+  revenue: number;
+  orders: number;
+}
+
+/** While orders keep arriving, refresh at most this often. */
+const REFRESH_EVERY_MS = 5_000;
 
 // ─── computeChange ───────────────────────────────────────────────────────────
 // Returns the percentage change from `prev` to `curr`.
@@ -238,70 +252,65 @@ export default function DashboardOverviewPage() {
   const [loading, setLoading] = useState(true);
   const [org, setOrg] = useState<Organization | null>(null);
   const [outlets, setOutlets] = useState<Outlet[]>([]);
-  const [staff, setStaff] = useState<User[]>([]);
-  const [recentOrders, setRecentOrders] = useState<Order[]>([]);
+  const [sales, setSales] = useState<Map<string, DaySales>>(new Map());
+  const [activeOrderCount, setActiveOrderCount] = useState(0);
+  const [latestOrders, setLatestOrders] = useState<Order[]>([]);
+  const [loadError, setLoadError] = useState("");
   const [lowStockItems, setLowStockItems] = useState<LowStockItem[]>([]);
   const [viewMode, setViewMode] = useState<ViewMode>("Daily");
 
+  // Two weeks of sales, today's counters and the latest orders. The server adds
+  // the figures up: a busy branch has more orders than a page could load.
+  const loadSales = useCallback(async () => {
+    const [salesRes, todayRes, ordersRes] = await Promise.all([
+      apiFetch<{ breakdown: { period: string; orderCount: number; totalRevenue: number }[] }>(
+        `/reports/sales?startDate=${dayKey(dayBefore(13))}&endDate=${dayKey(dayBefore(0))}&groupBy=day`
+      ),
+      apiFetch<{ today: { activeOrders: number } }>("/reports/dashboard"),
+      apiFetch<Order[]>("/orders?limit=5"),
+    ]);
+    if (salesRes.success && salesRes.data?.breakdown) {
+      setSales(new Map(salesRes.data.breakdown.map((d) => [d.period, { revenue: d.totalRevenue, orders: d.orderCount }])));
+    }
+    if (todayRes.success && todayRes.data?.today) setActiveOrderCount(todayRes.data.today.activeOrders);
+    if (ordersRes.success && ordersRes.data) setLatestOrders(ordersRes.data);
+    const failed = [salesRes, todayRes, ordersRes].find((r) => !r.success);
+    // Never let a failed load pass for a day without sales
+    setLoadError(failed ? failed.message || "Could not load the latest figures." : "");
+  }, []);
+
   const loadDashboardData = async () => {
     setLoading(true);
-
-    const [orgRes, outletsRes, staffRes, invRes] = await Promise.all([
+    const [orgRes, outletsRes, invRes] = await Promise.all([
       apiFetch<Organization>("/organizations/me"),
       apiFetch<Outlet[]>("/outlets"),
-      apiFetch<User[]>("/users"),
-      apiFetch<LowStockItem[] | { items: LowStockItem[] }>("/inventory?limit=100"),
+      fetchAll<LowStockItem>("/inventory"),
+      loadSales(),
     ]);
 
-    if (orgRes.success && orgRes.data) {
-      setOrg(orgRes.data);
-    }
-
+    if (orgRes.success && orgRes.data) setOrg(orgRes.data);
+    if (outletsRes.success && outletsRes.data) setOutlets(outletsRes.data);
     if (invRes.success && invRes.data) {
-      const items: LowStockItem[] = Array.isArray(invRes.data)
-        ? invRes.data
-        : (invRes.data as { items?: LowStockItem[] }).items || [];
       // Each branch has its own stock: low anywhere counts as low
-      const lows = items.filter((i) =>
-        i.byOutlet && i.byOutlet.length > 0
-          ? i.byOutlet.some((b) => b.currentStock <= b.minimumStock)
-          : Number(i.currentStock) <= Number(i.minimumStock)
+      setLowStockItems(
+        invRes.data.filter((i) =>
+          i.byOutlet && i.byOutlet.length > 0
+            ? i.byOutlet.some((b) => b.currentStock <= b.minimumStock)
+            : Number(i.currentStock) <= Number(i.minimumStock)
+        )
       );
-      setLowStockItems(lows);
     }
-
-    const allOrders: Order[] = [];
-
-    if (outletsRes.success && outletsRes.data) {
-      setOutlets(outletsRes.data);
-
-      // Fetch orders from each outlet for the revenue chart + activity feed
-      for (const outlet of outletsRes.data) {
-        const ordersRes = await apiFetch<Order[]>(
-          `/orders?outletId=${outlet.id}&limit=50`
-        );
-        if (ordersRes.success && ordersRes.data) {
-          allOrders.push(...ordersRes.data);
-        }
-      }
-
-      // Sort by date desc
-      allOrders.sort(
-        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-      );
-      setRecentOrders(allOrders);
-    }
-
-    if (staffRes.success && staffRes.data) {
-      setStaff(staffRes.data);
-    }
-
     setLoading(false);
   };
 
   useEffect(() => {
     loadDashboardData();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Orders of every branch arrive here. Refresh at once, then at most every few
+  // seconds, and without replacing the figures by spinners.
+  const refreshSales = useThrottled(() => void loadSales(), REFRESH_EVERY_MS);
 
   useRealtimeEvent(
     [
@@ -312,55 +321,24 @@ export default function DashboardOverviewPage() {
       "ORDERS_MERGED",
       "ORDER_MODE_CHANGED",
       "ORDER_COMPLIMENTARY",
+      RECONNECTED,
     ],
-    () => {
-      loadDashboardData();
-    }
+    refreshSales
   );
 
+  const salesOn = useCallback((date: Date): DaySales => sales.get(dayKey(date)) ?? { revenue: 0, orders: 0 }, [sales]);
+
   // ─── Daily Bar Data (today's single-bar) ────────────────────────────────
-  const dailyBarData = useMemo(() => {
-    const { start, end } = getDayBounds(0);
-    const revenue = recentOrders
-      .filter((o) => o.status === "COMPLETED" && new Date(o.createdAt) >= start && new Date(o.createdAt) < end)
-      .reduce((s, o) => s + o.totalAmount, 0);
-    return [{ day: "Today", value: revenue }];
-  }, [recentOrders]);
+  const dailyBarData = useMemo(() => [{ day: "Today", value: salesOn(dayBefore(0)).revenue }], [salesOn]);
 
-  // ─── Revenue Chart Data (real data: last 7 days + prior 7 days) ───
-  const { revenueData, lastWeekRevenueData } = useMemo(() => {
-    const now = new Date();
+  // ─── Revenue Chart Data (last 7 days) ───
+  const revenueData = useMemo(() => {
     const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const thisWeekDays: { day: string; value: number }[] = [];
-    const lastWeekDays: { day: string; value: number }[] = [];
-
-    for (let i = 6; i >= 0; i--) {
-      // This week: days 0–6 ago
-      const dateThis = new Date(now.getTime() - i * 86400000);
-      const dayStartThis = new Date(dateThis.getFullYear(), dateThis.getMonth(), dateThis.getDate());
-      const dayEndThis = new Date(dayStartThis.getTime() + 86400000);
-      const dayRevenueThis = recentOrders
-        .filter((o) => {
-          const oDate = new Date(o.createdAt);
-          return o.status === "COMPLETED" && oDate >= dayStartThis && oDate < dayEndThis;
-        })
-        .reduce((acc, o) => acc + o.totalAmount, 0);
-      thisWeekDays.push({ day: dayNames[dateThis.getDay()]!, value: dayRevenueThis });
-
-      // Last week: days 7–13 ago (same weekday, one week earlier)
-      const dateLast = new Date(now.getTime() - (i + 7) * 86400000);
-      const dayStartLast = new Date(dateLast.getFullYear(), dateLast.getMonth(), dateLast.getDate());
-      const dayEndLast = new Date(dayStartLast.getTime() + 86400000);
-      const dayRevenueLast = recentOrders
-        .filter((o) => {
-          const oDate = new Date(o.createdAt);
-          return o.status === "COMPLETED" && oDate >= dayStartLast && oDate < dayEndLast;
-        })
-        .reduce((acc, o) => acc + o.totalAmount, 0);
-      lastWeekDays.push({ day: dayNames[dateLast.getDay()]!, value: dayRevenueLast });
-    }
-    return { revenueData: thisWeekDays, lastWeekRevenueData: lastWeekDays };
-  }, [recentOrders]);
+    return [6, 5, 4, 3, 2, 1, 0].map((i) => {
+      const date = dayBefore(i);
+      return { day: dayNames[date.getDay()]!, value: salesOn(date).revenue };
+    });
+  }, [salesOn]);
 
   const totalWeekRevenue = revenueData.reduce((acc, d) => acc + d.value, 0);
 
@@ -373,117 +351,44 @@ export default function DashboardOverviewPage() {
       : "Sales performance across all outlets (last 7 days)";
   const maxChartValue = Math.max(...chartData.map((d) => d.value), 1);
 
-  // ─── Daily KPI Metrics (today vs yesterday completed orders) ───
-  const dailyMetrics = useMemo((): KpiMetrics => {
-    const todayBounds = getDayBounds(0);
-    const yesterdayBounds = getDayBounds(1);
-
-    const todayOrders = recentOrders.filter(
-      (o) =>
-        o.status === "COMPLETED" &&
-        new Date(o.createdAt) >= todayBounds.start &&
-        new Date(o.createdAt) < todayBounds.end
-    );
-    const yesterdayOrders = recentOrders.filter(
-      (o) =>
-        o.status === "COMPLETED" &&
-        new Date(o.createdAt) >= yesterdayBounds.start &&
-        new Date(o.createdAt) < yesterdayBounds.end
-    );
-
-    const currRevenue = todayOrders.reduce((acc, o) => acc + o.totalAmount, 0);
-    const prevRevenue = yesterdayOrders.reduce((acc, o) => acc + o.totalAmount, 0);
-    const currCount = todayOrders.length;
-    const prevCount = yesterdayOrders.length;
-    const currAvg = currCount > 0 ? currRevenue / currCount : 0;
-    const prevAvg = prevCount > 0 ? prevRevenue / prevCount : 0;
-
-    return {
-      revenue: currRevenue,
-      orders: currCount,
-      avgOrderValue: currAvg,
-      revenueChange: computeChange(currRevenue, prevRevenue),
-      ordersChange: computeChange(currCount, prevCount),
-      avgChange: computeChange(currAvg, prevAvg),
-    };
-  }, [recentOrders]);
-
-  // ─── Weekly KPI Metrics (last 7 days vs prior 7 days completed orders) ───
-  const weeklyMetrics = useMemo((): KpiMetrics => {
-    const now = new Date();
-    const last7Start = getDayBounds(6).start;
-    const prior7Start = getDayBounds(13).start;
-    const prior7End = last7Start;
-
-    const last7Orders = recentOrders.filter(
-      (o) =>
-        o.status === "COMPLETED" &&
-        new Date(o.createdAt) >= last7Start &&
-        new Date(o.createdAt) < now
-    );
-    const prior7Orders = recentOrders.filter(
-      (o) =>
-        o.status === "COMPLETED" &&
-        new Date(o.createdAt) >= prior7Start &&
-        new Date(o.createdAt) < prior7End
-    );
-
-    const currRevenue = last7Orders.reduce((acc, o) => acc + o.totalAmount, 0);
-    const prevRevenue = prior7Orders.reduce((acc, o) => acc + o.totalAmount, 0);
-    const currCount = last7Orders.length;
-    const prevCount = prior7Orders.length;
-    const currAvg = currCount > 0 ? currRevenue / currCount : 0;
-    const prevAvg = prevCount > 0 ? prevRevenue / prevCount : 0;
-
-    return {
-      revenue: currRevenue,
-      orders: currCount,
-      avgOrderValue: currAvg,
-      revenueChange: computeChange(currRevenue, prevRevenue),
-      ordersChange: computeChange(currCount, prevCount),
-      avgChange: computeChange(currAvg, prevAvg),
-    };
-  }, [recentOrders]);
+  // ─── KPI Metrics: today vs yesterday, and the last 7 days vs the 7 before ───
+  const compare = useCallback(
+    (current: number[], previous: number[]): KpiMetrics => {
+      const total = (days: number[]) =>
+        days.map((d) => salesOn(dayBefore(d))).reduce((a, b) => ({ revenue: a.revenue + b.revenue, orders: a.orders + b.orders }), { revenue: 0, orders: 0 });
+      const curr = total(current);
+      const prev = total(previous);
+      const currAvg = curr.orders > 0 ? curr.revenue / curr.orders : 0;
+      const prevAvg = prev.orders > 0 ? prev.revenue / prev.orders : 0;
+      return {
+        revenue: curr.revenue,
+        orders: curr.orders,
+        avgOrderValue: currAvg,
+        revenueChange: computeChange(curr.revenue, prev.revenue),
+        ordersChange: computeChange(curr.orders, prev.orders),
+        avgChange: computeChange(currAvg, prevAvg),
+      };
+    },
+    [salesOn]
+  );
+  const dailyMetrics = useMemo(() => compare([0], [1]), [compare]);
+  const weeklyMetrics = useMemo(() => compare([0, 1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12, 13]), [compare]);
 
   // ─── Weekly Trend Data (Mon–Sun this week vs last week) ───
   const weeklyTrendData = useMemo(() => {
-    const now = new Date();
-    const currentDayOfWeek = now.getDay(); // 0=Sun, 1=Mon … 6=Sat
-    const mondayOffset = currentDayOfWeek === 0 ? 6 : currentDayOfWeek - 1;
-    const thisMonday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - mondayOffset);
-    const lastMonday = new Date(thisMonday.getTime() - 7 * 86_400_000);
-
-    const series = (weekStart: Date) =>
-      Array.from({ length: 7 }, (_, i) => {
-        const dayStart = new Date(weekStart.getTime() + i * 86_400_000);
-        const dayEnd = new Date(dayStart.getTime() + 86_400_000);
-        return recentOrders
-          .filter((o) => {
-            const d = new Date(o.createdAt);
-            return o.status === "COMPLETED" && d >= dayStart && d < dayEnd;
-          })
-          .reduce((s, o) => s + o.totalAmount, 0);
-      });
+    const sinceMonday = (new Date().getDay() + 6) % 7;
+    const series = (monday: number) => Array.from({ length: 7 }, (_, i) => salesOn(dayBefore(monday - i)).revenue);
 
     return {
-      thisWeek: series(thisMonday),
-      lastWeek: series(lastMonday),
+      thisWeek: series(sinceMonday),
+      lastWeek: series(sinceMonday + 7),
       labels: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
     };
-  }, [recentOrders]);
+  }, [salesOn]);
 
   // ─── Active metrics derived from viewMode ───
   const activeMetrics: KpiMetrics = viewMode === "Daily" ? dailyMetrics : weeklyMetrics;
   const period: string = viewMode === "Daily" ? "yesterday" : "last week";
-
-  // Active/in-progress orders count
-  // (Any order still open on the POS/Captain app: placed, cooking, ready, served or held.)
-  const activeOrderCount = recentOrders.filter(
-    (o) => o.status !== "COMPLETED" && o.status !== "CANCELLED"
-  ).length;
-
-  // ─── Recent activity (latest 5 orders) ───
-  const latestOrders = recentOrders.slice(0, 5);
 
   const timeAgo = (date: Date) => {
     const diff = Date.now() - new Date(date).getTime();
@@ -525,6 +430,14 @@ export default function DashboardOverviewPage() {
       </div>
 
       {/* Low Stock Warning Banner */}
+      {loadError && !loading && (
+        <div role="alert" className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm font-medium flex items-center gap-2">
+          <span>{loadError} The figures below may be out of date.</span>
+          <Button variant="ghost" size="sm" onClick={() => loadDashboardData()} className="ml-auto text-red-700 hover:text-red-900">
+            Retry
+          </Button>
+        </div>
+      )}
       {lowStockItems.length > 0 && (
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 bg-amber-50 border border-amber-200 rounded-xl shadow-xs animate-in fade-in-50 duration-200">
           <div className="flex items-center gap-3">

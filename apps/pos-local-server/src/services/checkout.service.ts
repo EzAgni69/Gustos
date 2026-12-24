@@ -4,35 +4,32 @@
  * Payment processing, invoice generation, and order completion.
  */
 
-import { eq, and, ne, notInArray } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { v4 as uuid } from "uuid";
 import * as schema from "@gusto/db-schema/local";
 import { db } from "../db/index.js";
 import { atomicFn } from "../db/tx.js";
 import {
-  calculateCartTotals,
   validatePaymentSplits,
   buildReceiptFromOrder,
   roundCurrency,
   getUniformHalfRate,
   type PaymentSplitInput,
-  type DiscountConfig,
 } from "@gusto/core-logic";
 import { buildBillReceipt } from "@gusto/printer";
-import { toCartItems, getOrderDiscount } from "./order.service.js";
+import { cleanSplitLegs, cleanSubMethod } from "./payment-legs.js";
+import { billTotals, settleTableAfter } from "./order.service.js";
 import { clearUndoStack } from "./undo.service.js";
 import { getNextInvoiceNumber } from "./sequence.service.js";
 import { queueSyncEvent } from "./sync.service.js";
-import { syncOrderToCloud } from "./order-sync.service.js";
 import { getActiveShift } from "./shift.service.js";
-import { emitOrderUpdated, emitTableStatusChanged } from "../socket/events.js";
+import { emitOrderUpdated } from "../socket/events.js";
 import { generateKOT } from "./kot.service.js";
 
 const OUTLET_ID = process.env.OUTLET_ID || "local-outlet";
 
 export const PAYMENT_MODES = ["CASH", "CARD", "UPI", "ONLINE", "SPLIT", "OTHER"] as const;
 export type PaymentMode = (typeof PAYMENT_MODES)[number];
-const SPLIT_LEG_MODES: readonly string[] = ["CASH", "CARD", "UPI", "ONLINE", "OTHER"];
 
 export interface CheckoutInput {
   paymentMode: PaymentMode;
@@ -42,10 +39,6 @@ export interface CheckoutInput {
   tenderedAmount?: number; // Cash tendered by customer
   /** Ignored — change is always computed by the server from tendered − payable */
   changeDue?: number;
-}
-
-function cleanSubMethod(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim().toUpperCase().slice(0, 40) : null;
 }
 
 /**
@@ -101,12 +94,8 @@ export const processCheckout = atomicFn(function processCheckout(
   // Calculate final totals. A complimentary (NC) order is billed at ₹0: the
   // full value is recorded as discount so sales, tax and cash figures stay true.
   const isComplimentary = order.isComplimentary;
-  const discount: DiscountConfig | undefined = isComplimentary
-    ? { type: "PERCENTAGE", value: 100 }
-    : getOrderDiscount(order);
   const discountLabel = isComplimentary ? "Complimentary" : order.discountLabel;
-
-  const totals = calculateCartTotals(toCartItems(activeItems), discount);
+  const totals = billTotals(order, activeItems);
 
   if (input.tipAmount !== undefined && input.tipAmount !== null) {
     if (typeof input.tipAmount !== "number" || !Number.isFinite(input.tipAmount) || input.tipAmount < 0) {
@@ -127,23 +116,7 @@ export const processCheckout = atomicFn(function processCheckout(
     paymentMode = "OTHER";
     paymentSubMethod = isComplimentary ? "COMPLIMENTARY" : "NO_CHARGE";
   } else if (paymentMode === "SPLIT") {
-    if (!Array.isArray(input.paymentSplits) || input.paymentSplits.length === 0) {
-      throw new Error("Split payment requires paymentSplits to be provided");
-    }
-    paymentSplits = input.paymentSplits.map((leg, i) => {
-      const mode = String(leg?.mode ?? "").toUpperCase();
-      if (!SPLIT_LEG_MODES.includes(mode)) {
-        throw new Error(`Payment leg ${i + 1} has an invalid mode: ${leg?.mode}`);
-      }
-      const sub = cleanSubMethod(leg.subMethod);
-      const reference = typeof leg.reference === "string" && leg.reference.trim() ? leg.reference.trim().slice(0, 80) : undefined;
-      return {
-        mode,
-        ...(sub ? { subMethod: sub } : {}),
-        amount: roundCurrency(Number(leg.amount)),
-        ...(reference ? { reference } : {}),
-      };
-    });
+    paymentSplits = cleanSplitLegs(input.paymentSplits);
     const validation = validatePaymentSplits(paymentSplits, payableTotal);
     if (!validation.valid) {
       throw new Error(validation.error);
@@ -214,56 +187,11 @@ export const processCheckout = atomicFn(function processCheckout(
     .where(eq(schema.orders.id, orderId))
     .run();
 
-  // Release table if dine-in
+  // The table is free again, unless another unpaid bill is on it
   let checkoutTableName: string | undefined = undefined;
   if (order.tableId) {
-    db.update(schema.diningTables)
-      .set({ status: "AVAILABLE", currentOrderId: null })
-      .where(eq(schema.diningTables.id, order.tableId))
-      .run();
-
-    const tableObj = db.select().from(schema.diningTables).where(eq(schema.diningTables.id, order.tableId)).get();
-    checkoutTableName = tableObj?.name;
-
-    // Cancel any stale, abandoned, or lingering orders on this table so table status doesn't revert to OCCUPIED
-    const staleOrderIds = db
-      .select({ id: schema.orders.id })
-      .from(schema.orders)
-      .where(
-        and(
-          eq(schema.orders.tableId, order.tableId),
-          notInArray(schema.orders.status, ["COMPLETED", "CANCELLED", "MERGED"]),
-          ne(schema.orders.id, orderId)
-        )
-      )
-      .all()
-      .map((o) => o.id);
-    db.update(schema.orders)
-      .set({ status: "CANCELLED", updatedAt: now })
-      .where(
-        and(
-          eq(schema.orders.tableId, order.tableId),
-          notInArray(schema.orders.status, ["COMPLETED", "CANCELLED", "MERGED"]),
-          ne(schema.orders.id, orderId)
-        )
-      )
-      .run();
-    // Mirror the implicit cancellations to the Cloud ERP
-    staleOrderIds.forEach((id) => syncOrderToCloud(id));
-
-    emitTableStatusChanged({
-      tableId: order.tableId,
-      tableName: checkoutTableName,
-      status: "AVAILABLE",
-    });
-
-    queueSyncEvent("TABLE_STATUS_CHANGED", {
-      tableId: order.tableId,
-      tableName: checkoutTableName,
-      status: "AVAILABLE",
-      outletId: order.outletId,
-      organizationId: order.organizationId,
-    });
+    checkoutTableName = db.select().from(schema.diningTables).where(eq(schema.diningTables.id, order.tableId)).get()?.name;
+    settleTableAfter(order, userId);
   }
 
   // Log event

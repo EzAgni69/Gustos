@@ -9,7 +9,7 @@
  */
 
 import type { FastifyInstance } from "fastify";
-import { eq, and, count, sql } from "drizzle-orm";
+import { eq, and, count, ne, sql } from "drizzle-orm";
 import {
   createUserSchema,
   updateUserSchema,
@@ -20,10 +20,13 @@ import * as cloudSchema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
 import { requireMinRole, getOrganizationId } from "../middleware/auth.js";
 import { hashPassword } from "../utils/password.js";
-import { invalidateUserCache } from "../plugins/auth.js";
+import { userChanged } from "../plugins/auth.js";
 import { success, paginated, error } from "../utils/response.js";
 import { publishSyncUpdate } from "../utils/sync-publisher.js";
 import { branchScope, inBranch, OTHER_BRANCH_MESSAGE } from "../utils/branch-scope.js";
+import { HttpError } from "../utils/http-error.js";
+import { lockFor, type Tx } from "../utils/locks.js";
+import { requireOpenOutlet } from "../utils/outlets.js";
 import { lacksRequiredBranch, BRANCH_REQUIRED_MESSAGE } from "../utils/branch-staff.js";
 
 /** Strip sensitive fields from user objects before sending to client */
@@ -57,6 +60,24 @@ async function notifyUserSync(orgId: string, outletId?: string | null) {
   }
 }
 
+/**
+ * The organization must always keep at least one active owner. Owners are
+ * removed one at a time, so two owners removing each other cannot both succeed.
+ */
+async function keepAnOwner(tx: Tx, orgId: string, leavingUserId: string): Promise<void> {
+  await lockFor(tx, "owners", orgId);
+  const others = await tx.$count(
+    cloudSchema.users,
+    and(
+      eq(cloudSchema.users.organizationId, orgId),
+      eq(cloudSchema.users.role, "OWNER"),
+      eq(cloudSchema.users.isActive, true),
+      ne(cloudSchema.users.id, leavingUserId)
+    )
+  );
+  if (others === 0) throw new HttpError(400, "An organization needs at least one active owner");
+}
+
 export async function userRoutes(fastify: FastifyInstance) {
   fastify.addHook("preHandler", fastify.authenticate);
 
@@ -87,7 +108,7 @@ export async function userRoutes(fastify: FastifyInstance) {
           where,
           limit: query.limit,
           offset: (query.page - 1) * query.limit,
-          orderBy: (u, { asc }) => [asc(u.name)],
+          orderBy: (u, { asc }) => [asc(u.name), asc(u.id)],
         }),
         db.select({ count: count() }).from(cloudSchema.users).where(where),
       ]);
@@ -124,18 +145,8 @@ export async function userRoutes(fastify: FastifyInstance) {
         }
       }
 
-      // If outlet specified, verify it belongs to this org
-      if (body.outletId) {
-        const outlet = await db.query.outlets.findFirst({
-          where: and(
-            eq(cloudSchema.outlets.id, body.outletId),
-            eq(cloudSchema.outlets.organizationId, orgId)
-          ),
-        });
-        if (!outlet) {
-          return reply.status(400).send(error("Outlet not found in your organization"));
-        }
-      }
+      // If outlet specified, verify it belongs to this org and is open
+      if (body.outletId) await requireOpenOutlet(orgId, body.outletId);
 
       if (await lacksRequiredBranch(orgId, body.role, body.outletId)) {
         return reply.status(400).send(error(BRANCH_REQUIRED_MESSAGE));
@@ -175,7 +186,7 @@ export async function userRoutes(fastify: FastifyInstance) {
   );
 
   // ─── Get User ───
-  fastify.get("/api/v1/users/:id", async (request, reply) => {
+  fastify.get("/api/v1/users/:id", { preHandler: [requireMinRole("MANAGER")] }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const orgId = getOrganizationId(request);
 
@@ -240,24 +251,10 @@ export async function userRoutes(fastify: FastifyInstance) {
         return reply.status(400).send(error("Cannot deactivate your own account"));
       }
 
-      // The organization must always keep at least one active owner
       const losesOwner =
         target.role === "OWNER" &&
         target.isActive &&
         ((body.role !== undefined && body.role !== "OWNER") || body.isActive === false);
-      if (losesOwner) {
-        const owners = await db.query.users.findMany({
-          where: and(
-            eq(cloudSchema.users.organizationId, orgId),
-            eq(cloudSchema.users.role, "OWNER"),
-            eq(cloudSchema.users.isActive, true)
-          ),
-          columns: { id: true },
-        });
-        if (owners.length <= 1) {
-          return reply.status(400).send(error("An organization needs at least one active owner"));
-        }
-      }
 
       const nextEmail = body.email === undefined ? undefined : body.email?.trim().toLowerCase() || null;
       if (nextEmail && nextEmail !== target.email?.toLowerCase()) {
@@ -297,29 +294,17 @@ export async function userRoutes(fastify: FastifyInstance) {
         updateData.passwordHash = await hashPassword(body.password);
       }
 
-      // If outlet specified, verify it belongs to this org
-      if (body.outletId) {
-        const outlet = await db.query.outlets.findFirst({
-          where: and(
-            eq(cloudSchema.outlets.id, body.outletId),
-            eq(cloudSchema.outlets.organizationId, orgId)
-          ),
-        });
-        if (!outlet) {
-          return reply.status(400).send(error("Outlet not found in your organization"));
-        }
-      }
+      // Moving to another branch: it must be one of this org's open branches
+      if (body.outletId && body.outletId !== target.outletId) await requireOpenOutlet(orgId, body.outletId);
 
-      const results = await db
-        .update(cloudSchema.users)
-        .set(updateData)
-        .where(
-          and(
-            eq(cloudSchema.users.id, id),
-            eq(cloudSchema.users.organizationId, orgId)
-          )
-        )
-        .returning();
+      const results = await db.transaction(async (tx) => {
+        if (losesOwner) await keepAnOwner(tx, orgId, id);
+        return tx
+          .update(cloudSchema.users)
+          .set(updateData)
+          .where(and(eq(cloudSchema.users.id, id), eq(cloudSchema.users.organizationId, orgId)))
+          .returning();
+      });
 
       const updated = results[0];
       if (!updated) {
@@ -327,7 +312,7 @@ export async function userRoutes(fastify: FastifyInstance) {
       }
 
       // Role / active changes must apply to their next request, not in 15 seconds
-      invalidateUserCache(id);
+      await userChanged(id);
       await notifyUserSync(orgId, updated.outletId);
       if (target.outletId !== updated.outletId) await notifyUserSync(orgId, target.outletId);
 
@@ -359,21 +344,6 @@ export async function userRoutes(fastify: FastifyInstance) {
         return reply.status(404).send(error("User not found"));
       }
 
-      // The organization must always keep at least one active owner
-      if (targetUser.role === "OWNER" && targetUser.isActive) {
-        const owners = await db.query.users.findMany({
-          where: and(
-            eq(cloudSchema.users.organizationId, orgId),
-            eq(cloudSchema.users.role, "OWNER"),
-            eq(cloudSchema.users.isActive, true)
-          ),
-          columns: { id: true },
-        });
-        if (owners.length <= 1) {
-          return reply.status(400).send(error("An organization needs at least one active owner"));
-        }
-      }
-
       // Check role hierarchy: cannot deactivate users with equal or higher role unless OWNER/SUPER_ADMIN
       if (request.user.role !== "OWNER" && request.user.role !== "SUPER_ADMIN") {
         const requesterLevel = ROLE_HIERARCHY.indexOf(request.user.role);
@@ -383,23 +353,21 @@ export async function userRoutes(fastify: FastifyInstance) {
         }
       }
 
-      const results = await db
-        .update(cloudSchema.users)
-        .set({ isActive: false, updatedAt: new Date() })
-        .where(
-          and(
-            eq(cloudSchema.users.id, id),
-            eq(cloudSchema.users.organizationId, orgId)
-          )
-        )
-        .returning();
+      const results = await db.transaction(async (tx) => {
+        if (targetUser.role === "OWNER" && targetUser.isActive) await keepAnOwner(tx, orgId, id);
+        return tx
+          .update(cloudSchema.users)
+          .set({ isActive: false, updatedAt: new Date() })
+          .where(and(eq(cloudSchema.users.id, id), eq(cloudSchema.users.organizationId, orgId)))
+          .returning();
+      });
 
       const deactivated = results[0];
       if (!deactivated) {
         return reply.status(404).send(error("User not found"));
       }
 
-      invalidateUserCache(id);
+      await userChanged(id);
       await notifyUserSync(orgId, deactivated.outletId);
 
       return reply.send(success(null, "User deactivated"));

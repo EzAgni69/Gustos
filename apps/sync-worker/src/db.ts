@@ -20,8 +20,18 @@ if (!connectionString) {
   throw new Error("DATABASE_URL environment variable is required");
 }
 
-// Create postgres connection
-const client = postgres(connectionString, { max: 5 });
+/** Jobs of the pos-sync queue processed at the same time. */
+export const CONCURRENCY = Math.max(1, Math.min(50, Math.trunc(Number(process.env.SYNC_WORKER_CONCURRENCY)) || 5));
+
+// One connection per job that can run at once (pos-sync + 3 inventory + 2 webhook)
+const client = postgres(connectionString, {
+  max: CONCURRENCY + 5,
+  connect_timeout: 10,
+  // Come back within a second of the database returning, instead of up to 20 s
+  backoff: (attempt) => Math.min(0.1 * 2 ** attempt, 1),
+  // A statement stuck behind a lock gives up and is retried rather than blocking a slot forever
+  connection: { statement_timeout: 30_000, idle_in_transaction_session_timeout: 60_000 },
+});
 
 // Initialize Drizzle ORM
 export const db = drizzle(client, { schema });

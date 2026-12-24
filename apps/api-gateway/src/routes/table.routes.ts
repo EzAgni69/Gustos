@@ -10,7 +10,7 @@
  */
 
 import type { FastifyInstance } from "fastify";
-import { eq, and, inArray } from "drizzle-orm";
+import { eq, and, inArray, isNotNull } from "drizzle-orm";
 import {
   createDiningTableSchema,
   updateDiningTableSchema,
@@ -56,12 +56,16 @@ export async function tableRoutes(fastify: FastifyInstance) {
     });
 
     // Check if any table currently has an active order in the cloud DB
-    const activeOrders = await db.query.orders.findMany({
-      where: and(
-        eq(cloudSchema.orders.outletId, query.outletId),
-        inArray(cloudSchema.orders.status, ["DRAFT", "PLACED", "IN_PROGRESS", "READY", "SERVED"])
-      ),
-    });
+    const activeOrders = await db
+      .selectDistinct({ tableId: cloudSchema.orders.tableId })
+      .from(cloudSchema.orders)
+      .where(
+        and(
+          eq(cloudSchema.orders.outletId, query.outletId),
+          isNotNull(cloudSchema.orders.tableId),
+          inArray(cloudSchema.orders.status, ["DRAFT", "PLACED", "IN_PROGRESS", "READY", "SERVED"])
+        )
+      );
 
     const occupiedTableIds = new Set(
       activeOrders.map((o) => o.tableId).filter(Boolean) as string[]
@@ -255,7 +259,7 @@ export async function tableRoutes(fastify: FastifyInstance) {
   );
 
   // ─── Update Table Status ───
-  fastify.patch("/api/v1/tables/:id/status", async (request, reply) => {
+  fastify.patch("/api/v1/tables/:id/status", { preHandler: [requireMinRole("WAITER")] }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const orgId = getOrganizationId(request);
     const body = updateTableStatusSchema.parse(request.body);

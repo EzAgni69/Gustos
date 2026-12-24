@@ -30,6 +30,7 @@ import { success, paginated, error } from "../utils/response.js";
 import { publishSyncUpdate } from "../utils/sync-publisher.js";
 import { ORDER_COMMAND_EVENT } from "../utils/order-commands.js";
 import { inBranch } from "../utils/branch-scope.js";
+import type { Tx } from "../utils/locks.js";
 
 type Row = typeof schema.deletionRequests.$inferSelect;
 
@@ -66,9 +67,9 @@ async function deciderName(request: FastifyRequest): Promise<string> {
   return user?.name ?? request.user.email ?? "Owner";
 }
 
-/** Queue the decision for the branch's POS and nudge it over the realtime channel. */
-async function sendDecision(row: Row, decision: "APPROVED" | "REJECTED", note: string | null, decidedByName: string) {
-  await db.insert(schema.syncQueue).values({
+/** Queue the decision for the branch's POS (in the transaction that records it). */
+async function queueDecision(tx: Pick<Tx, "insert">, row: Row, decision: "APPROVED" | "REJECTED", note: string | null, decidedByName: string) {
+  await tx.insert(schema.syncQueue).values({
     outletId: row.outletId,
     eventType: "DELETION_DECISION",
     payload: JSON.stringify({
@@ -83,8 +84,6 @@ async function sendDecision(row: Row, decision: "APPROVED" | "REJECTED", note: s
     localTimestamp: new Date(),
     status: "PENDING",
   });
-  // The POS pulls commands when it hears ORDER_COMMAND
-  await publishSyncUpdate(row.organizationId, row.outletId, ORDER_COMMAND_EVENT);
 }
 
 export async function deletionRequestRoutes(fastify: FastifyInstance) {
@@ -108,7 +107,7 @@ export async function deletionRequestRoutes(fastify: FastifyInstance) {
           .from(schema.deletionRequests)
           .leftJoin(schema.outlets, eq(schema.outlets.id, schema.deletionRequests.outletId))
           .where(where)
-          .orderBy(desc(schema.deletionRequests.requestedAt))
+          .orderBy(desc(schema.deletionRequests.requestedAt), desc(schema.deletionRequests.id))
           .limit(query.limit)
           .offset((query.page - 1) * query.limit),
         db.select({ total: count() }).from(schema.deletionRequests).where(where),
@@ -163,8 +162,14 @@ export async function deletionRequestRoutes(fastify: FastifyInstance) {
         const name = await deciderName(request);
         const now = new Date();
 
+        // A PENDING request came from the POS and is waiting for an answer.
+        // An UNAUTHORIZED one already happened on the POS: approving it asks
+        // the POS to re-send the order; rejecting it simply keeps the sale.
+        const tellPos = existing.status === "PENDING" || decision === "APPROVED";
+
+        const updated = await db.transaction(async (tx) => {
         // Only the first decision wins if two owners click at once
-        const [updated] = await db
+        const [row] = await tx
           .update(schema.deletionRequests)
           .set({
             status: decision,
@@ -176,14 +181,12 @@ export async function deletionRequestRoutes(fastify: FastifyInstance) {
           })
           .where(and(eq(schema.deletionRequests.id, id), eq(schema.deletionRequests.status, existing.status)))
           .returning();
+          if (row && tellPos) await queueDecision(tx, row, decision, note, name);
+          return row;
+        });
         if (!updated) return reply.status(409).send(error("This request was just decided by someone else"));
-
-        // A PENDING request came from the POS and is waiting for an answer.
-        // An UNAUTHORIZED one already happened on the POS: approving it asks
-        // the POS to re-send the order; rejecting it simply keeps the sale.
-        if (existing.status === "PENDING" || decision === "APPROVED") {
-          await sendDecision(updated, decision, note, name);
-        }
+        // The POS pulls commands when it hears ORDER_COMMAND
+        if (tellPos) await publishSyncUpdate(updated.organizationId, updated.outletId, ORDER_COMMAND_EVENT);
 
         const outlet = await db.query.outlets.findFirst({
           where: eq(schema.outlets.id, updated.outletId),

@@ -2,9 +2,8 @@
 
 import { useToast } from "@/lib/toast";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useForm } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
 import {
   createDiningTableSchema,
   type CreateDiningTable,
@@ -40,8 +39,11 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { LayoutGrid, Plus, Loader2, Move, Save, X } from "lucide-react";
+import { formResolver } from "@/lib/form";
+import { useFormRefused } from "@/lib/use-form-refused";
 import { apiFetch } from "@/lib/api-client";
-import { useRealtimeEvent } from "@/lib/socket-context";
+import { useRealtimeEvent, type SyncUpdateData } from "@/lib/socket-context";
+import { useLatest } from "@/lib/use-latest";
 
 // ─── Status Config ───
 
@@ -79,6 +81,7 @@ const TABLE_STATUS_CONFIG: Record<
 
 export default function TablesPage() {
   const { toast } = useToast();
+  const refused = useFormRefused();
   const [tables, setTables] = useState<DiningTable[]>([]);
   const [outlets, setOutlets] = useState<Outlet[]>([]);
   const [currentOutletId, setCurrentOutletId] = useState("");
@@ -98,7 +101,7 @@ export default function TablesPage() {
   const [layoutSaving, setLayoutSaving] = useState(false);
 
   const form = useForm<any>({
-    resolver: zodResolver(createDiningTableSchema),
+    resolver: formResolver(createDiningTableSchema),
     defaultValues: {
       outletId: "",
       name: "",
@@ -107,6 +110,24 @@ export default function TablesPage() {
       sortOrder: 0,
     },
   });
+
+  // The branch on screen, for answers and live events that arrive later
+  const shownOutlet = useRef("");
+  const startLoad = useLatest();
+
+  const loadTables = async (outletId: string) => {
+    shownOutlet.current = outletId;
+    const stillWanted = startLoad();
+    const res = await apiFetch<DiningTable[]>(`/tables?outletId=${outletId}`);
+    if (!stillWanted()) return; // another branch was picked meanwhile
+    if (res.success && res.data) {
+      setTables(res.data);
+      setError("");
+    } else {
+      setError(res.message || "Failed to load tables.");
+    }
+    setSwitcherLoading(false);
+  };
 
   const loadData = async () => {
     setLoading(true);
@@ -135,17 +156,13 @@ export default function TablesPage() {
       setPersistedOutletId(initialOutletId);
       form.setValue("outletId", initialOutletId);
 
-      const tablesRes = await apiFetch<DiningTable[]>(
-        `/tables?outletId=${initialOutletId}`
-      );
-      if (tablesRes.success && tablesRes.data) {
-        setTables(tablesRes.data);
-      } else {
-        setError(tablesRes.message || "Failed to load tables.");
-        setTables([]);
-      }
+      await loadTables(initialOutletId);
     } else {
-      setError(outletsRes.message || "Failed to load outlets. Cannot display floor plan.");
+      setError(
+        outletsRes.success
+          ? "Create an outlet first. Its tables are set up here."
+          : outletsRes.message || "Failed to load outlets. Cannot display floor plan."
+      );
       setTables([]);
     }
 
@@ -162,88 +179,38 @@ export default function TablesPage() {
     setSwitcherLoading(true);
     setError("");
 
-    // Enforce 5-second timeout per requirement 2.5
-    const timeoutId = setTimeout(() => {
-      setSwitcherLoading(false);
-      setError("Data could not be loaded in time. Please try again.");
-    }, 5_000);
-
-    try {
-      const tablesRes = await apiFetch<DiningTable[]>(
-        `/tables?outletId=${newOutletId}`
-      );
-
-      clearTimeout(timeoutId);
-
-      if (tablesRes.success && tablesRes.data) {
-        setTables(tablesRes.data);
-      } else {
-        setError(tablesRes.message || "Failed to load tables for the selected outlet.");
-      }
-    } catch {
-      clearTimeout(timeoutId);
-      setError("Failed to load tables for the selected outlet. Please try again.");
-    } finally {
-      setSwitcherLoading(false);
-    }
+    await loadTables(newOutletId);
   };
 
   useEffect(() => {
     loadData();
 
-    // Live sync polling: auto-refresh table statuses every 5 seconds
-    const interval = setInterval(() => {
-      const activeId = getPersistedOutletId() || currentOutletId;
-      if (activeId) {
-        apiFetch<DiningTable[]>(`/tables?outletId=${activeId}`).then((res) => {
-          if (res.success && res.data) {
-            setTables(res.data);
-          }
-        }).catch(() => {});
+    // Live events tell most of it; this catches whatever they missed
+    let asking = false;
+    const interval = setInterval(async () => {
+      const outletId = shownOutlet.current;
+      if (!outletId || asking || document.hidden) return;
+      asking = true;
+      const res = await apiFetch<DiningTable[]>(`/tables?outletId=${outletId}`);
+      asking = false;
+      if (outletId === shownOutlet.current && res.success && res.data) {
+        setTables(res.data);
+        setError("");
       }
     }, 5_000);
 
     return () => clearInterval(interval);
   }, []);
 
-  useRealtimeEvent("TABLE_STATUS_CHANGED", (data) => {
-    const { tableId, tableName, status } = data.payload || {};
-    if (status && (tableId || tableName)) {
-      setTables((prev) =>
-        prev.map((t) =>
-          (tableId && t.id === tableId) || (tableName && t.name === tableName)
-            ? { ...t, status: status as TableStatus }
-            : t
-        )
-      );
-    }
-  });
-
-  useRealtimeEvent("ORDER_CREATED", (data) => {
-    const { tableId, tableName } = data.payload || {};
-    if (tableId || tableName) {
-      setTables((prev) =>
-        prev.map((t) =>
-          (tableId && t.id === tableId) || (tableName && t.name === tableName)
-            ? { ...t, status: "OCCUPIED" as TableStatus }
-            : t
-        )
-      );
-    }
-  });
-
-  useRealtimeEvent(["ORDER_COMPLETED", "ORDER_CANCELLED"], (data) => {
-    const { tableId, tableName } = data.payload || {};
-    if (tableId || tableName) {
-      setTables((prev) =>
-        prev.map((t) =>
-          (tableId && t.id === tableId) || (tableName && t.name === tableName)
-            ? { ...t, status: "AVAILABLE" as TableStatus }
-            : t
-        )
-      );
-    }
-  });
+  // Head office hears every branch, and nearly every branch has a "T1"
+  const showStatus = (event: SyncUpdateData, status: TableStatus | undefined) => {
+    const { tableId, tableName } = event.payload || {};
+    if (!status || (!tableId && !tableName) || (event.outletId && event.outletId !== shownOutlet.current)) return;
+    setTables((prev) => prev.map((t) => ((tableId ? t.id === tableId : t.name === tableName) ? { ...t, status } : t)));
+  };
+  useRealtimeEvent("TABLE_STATUS_CHANGED", (event) => showStatus(event, event.payload?.status));
+  useRealtimeEvent("ORDER_CREATED", (event) => showStatus(event, "OCCUPIED"));
+  useRealtimeEvent(["ORDER_COMPLETED", "ORDER_CANCELLED"], (event) => showStatus(event, "AVAILABLE"));
 
   const openCreateTableModal = () => {
     setEditingTable(null);
@@ -279,13 +246,13 @@ export default function TablesPage() {
         body: JSON.stringify({
           name: data.name,
           capacity: data.capacity,
-          section: data.section || undefined,
+          section: data.section || null,
           sortOrder: data.sortOrder,
         }),
       });
 
       if (res.success && res.data) {
-        setTables(tables.map(t => t.id === editingTable.id ? res.data! : t));
+        setTables((prev) => prev.map(t => t.id === editingTable.id ? res.data! : t));
         setIsModalOpen(false);
       } else {
         toast({ title: "Update failed", description: res.message || "Failed to update table", variant: "error" });
@@ -301,7 +268,10 @@ export default function TablesPage() {
       });
 
       if (res.success && res.data) {
-        setTables([...tables, res.data]);
+        const created = res.data;
+        // It may have been made for another branch than the one on screen
+        if (created.outletId === currentOutletId) setTables((prev) => [...prev, created]);
+        else void handleOutletChange(created.outletId);
         setIsModalOpen(false);
       } else {
         toast({ title: "Creation failed", description: res.message || "Failed to create table", variant: "error" });
@@ -316,7 +286,7 @@ export default function TablesPage() {
     
     const res = await apiFetch(`/tables/${id}`, { method: "DELETE" });
     if (res.success) {
-      setTables(tables.filter(t => t.id !== id));
+      setTables((prev) => prev.filter(t => t.id !== id));
     } else {
       toast({ title: "Delete failed", description: res.message || "Failed to delete table", variant: "error" });
     }
@@ -446,7 +416,7 @@ export default function TablesPage() {
             </Button>
           )}
           <DialogContent className="sm:max-w-[425px]">
-            <form onSubmit={form.handleSubmit(handleSaveTable)}>
+            <form onSubmit={form.handleSubmit(handleSaveTable, refused)}>
               <DialogHeader>
                 <DialogTitle>{editingTable ? "Edit Dining Table" : "Add Dining Table"}</DialogTitle>
                 <DialogDescription>

@@ -11,6 +11,7 @@ import type { FastifyRequest } from "fastify";
 import { eq } from "drizzle-orm";
 import * as schema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
+import type { Tx } from "./locks.js";
 
 export function isOwner(request: FastifyRequest): boolean {
   return request.user?.role === "OWNER" || request.user?.role === "SUPER_ADMIN";
@@ -25,17 +26,18 @@ export async function isOutletLocked(outletId: string): Promise<boolean> {
 }
 
 export async function recordOwnerRemoval(
+  tx: Tx,
   request: FastifyRequest,
   order: { id: string; orderNumber: string; organizationId: string; outletId: string; totalAmount: string | null; paymentMode: string | null; status: string },
   reason: string
 ): Promise<void> {
-  const user = await db.query.users.findFirst({
+  const user = await tx.query.users.findFirst({
     where: eq(schema.users.id, request.user.id),
     columns: { name: true },
   });
   const name = user?.name ?? request.user.email ?? "Owner";
   const now = new Date();
-  await db.insert(schema.deletionRequests).values({
+  await tx.insert(schema.deletionRequests).values({
     organizationId: order.organizationId,
     outletId: order.outletId,
     orderId: order.id,

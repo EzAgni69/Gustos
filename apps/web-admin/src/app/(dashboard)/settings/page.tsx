@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Card,
   CardContent,
@@ -49,6 +49,7 @@ export default function SettingsPage() {
   const [userRole, setUserRole] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [loadError, setLoadError] = useState("");
 
   // General Settings state
   const [orgName, setOrgName] = useState("");
@@ -74,17 +75,20 @@ export default function SettingsPage() {
   const [taxRuleName, setTaxRuleName] = useState("");
   const [taxRuleType, setTaxRuleType] = useState<"GST" | "VAT" | "SERVICE_CHARGE">("GST");
   const [taxRulePercentage, setTaxRulePercentage] = useState("");
+  const addingRule = useRef(false);
   const [taxRuleIsSplit, setTaxRuleIsSplit] = useState(false);
 
   const loadSettings = async () => {
     setLoading(true);
     const userRes = await apiFetch<{ organizationId: string; role?: string }>("/auth/me");
+    setLoadError(userRes.success ? "" : userRes.message || "Could not load the settings.");
     if (userRes.success && userRes.data?.role) setUserRole(userRes.data.role);
     if (userRes.success && userRes.data?.organizationId) {
       const orgId = userRes.data.organizationId;
       const orgRes = await apiFetch<Organization>(
         `/organizations/${orgId}`
       );
+      if (!orgRes.success) setLoadError(orgRes.message || "Could not load the settings.");
       if (orgRes.success && orgRes.data) {
         setOrg(orgRes.data);
         setOrgName(orgRes.data.name);
@@ -191,19 +195,27 @@ export default function SettingsPage() {
   };
 
   const handleAddTaxRule = async () => {
-    if (!org || !taxRuleName || !taxRulePercentage) return;
+    if (!org || addingRule.current) return; // a second click must not charge the tax twice
+    const percentage = Number(taxRulePercentage);
+    if (!taxRuleName.trim() || taxRulePercentage.trim() === "" || !(percentage >= 0 && percentage <= 100)) {
+      toast({ title: "Give the rule a name and a percentage from 0 to 100", variant: "error" });
+      return;
+    }
+    addingRule.current = true;
     const res = await apiFetch<TaxRule>(`/organizations/${org.id}/tax-rules`, {
       method: "POST",
       body: JSON.stringify({
         name: taxRuleName,
         type: taxRuleType,
-        percentage: parseFloat(taxRulePercentage),
+        percentage,
         isCgstSgstSplit: taxRuleIsSplit,
         isActive: true,
       }),
     });
+    addingRule.current = false;
     if (res.success && res.data) {
-      setTaxRules([...taxRules, res.data]);
+      const added = res.data;
+      setTaxRules((prev) => [...prev, added]);
       setIsTaxRuleModalOpen(false);
       setTaxRuleName("");
       setTaxRulePercentage("");
@@ -220,7 +232,7 @@ export default function SettingsPage() {
       method: "DELETE",
     });
     if (res.success) {
-      setTaxRules(taxRules.filter(r => r.id !== ruleId));
+      setTaxRules((prev) => prev.filter(r => r.id !== ruleId));
       toast({ title: "Tax rule deleted", variant: "success" });
     } else {
       toast({ title: "Delete failed", description: res.message, variant: "error" });
@@ -248,6 +260,15 @@ export default function SettingsPage() {
           Manage your organization, integrations, and system preferences.
         </p>
       </div>
+
+      {loadError && (
+        <div role="alert" className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm font-medium flex items-center gap-2">
+          <span>{loadError} What you see below is not your saved settings.</span>
+          <Button variant="ghost" size="sm" onClick={() => void loadSettings()} className="ml-auto text-red-700 hover:text-red-900">
+            Retry
+          </Button>
+        </div>
+      )}
 
       <Tabs value={activeTab} onValueChange={setActiveTab}>
         <TabsList className="flex-wrap h-auto gap-1">
@@ -564,7 +585,7 @@ export default function SettingsPage() {
         {/* ─── Tax Rules Tab ─── */}
         <TabsContent value="tax_rules">
           <Card className="shadow-xs border-gray-100">
-            <CardHeader className="bg-gray-50/50 border-b border-gray-100 flex flex-row items-center justify-between">
+            <CardHeader className="bg-gray-50/50 border-b border-gray-100 flex flex-row flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <Calculator className="w-5 h-5 text-blue-600" />
                 <div>

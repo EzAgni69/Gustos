@@ -14,6 +14,7 @@ import { db } from "../db/index.js";
 import { getOrganizationId, requireMinRole } from "../middleware/auth.js";
 import { inBranch } from "../utils/branch-scope.js";
 import { success, error } from "../utils/response.js";
+import { lockFor } from "../utils/locks.js";
 
 export async function recipeRoutes(fastify: FastifyInstance) {
   fastify.addHook("preHandler", fastify.authenticate);
@@ -107,7 +108,20 @@ export async function recipeRoutes(fastify: FastifyInstance) {
       return reply.status(403).send(error("Unauthorized"));
     }
 
+    const ingredientIds = [...new Set(body.ingredients.map((i) => i.inventoryItemId))];
+    if (ingredientIds.length > 0) {
+      const mine = await db.$count(
+        cloudSchema.inventoryItems,
+        and(eq(cloudSchema.inventoryItems.organizationId, orgId), inArray(cloudSchema.inventoryItems.id, ingredientIds))
+      );
+      if (mine !== ingredientIds.length) {
+        return reply.status(400).send(error("One or more materials were not found in your inventory"));
+      }
+    }
+
     await db.transaction(async (tx) => {
+      // One recipe per dish, also when two people save it at the same moment
+      await lockFor(tx, "recipe", body.menuItemId);
       const existing = await tx.query.recipes.findFirst({
         where: eq(cloudSchema.recipes.menuItemId, body.menuItemId),
       });

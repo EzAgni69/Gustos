@@ -4,7 +4,6 @@ import { useToast } from "@/lib/toast";
 import { useEffect, useState } from "react";
 import { type Feedback, type CreateFeedback, createFeedbackSchema, type Outlet } from "@gusto/api-contracts";
 import { useForm } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
 import {
   Card, CardContent, CardDescription, CardHeader, CardTitle,
 } from "@/components/ui/card";
@@ -19,11 +18,14 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { MessageSquare, Plus, Loader2, Star } from "lucide-react";
+import { formResolver } from "@/lib/form";
+import { useFormRefused } from "@/lib/use-form-refused";
 import { apiFetch } from "@/lib/api-client";
 import Link from "next/link";
 
 export default function CRMFeedbackPage() {
   const { toast } = useToast();
+  const refused = useFormRefused();
   const [feedbacks, setFeedbacks] = useState<Feedback[]>([]);
   const [outlets, setOutlets] = useState<Outlet[]>([]);
   const [loading, setLoading] = useState(true);
@@ -32,7 +34,7 @@ export default function CRMFeedbackPage() {
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const form = useForm<CreateFeedback>({
-    resolver: zodResolver(createFeedbackSchema) as any,
+    resolver: formResolver(createFeedbackSchema),
     defaultValues: { rating: 5, comment: "", source: "IN_APP" },
   });
 
@@ -96,7 +98,7 @@ export default function CRMFeedbackPage() {
               <Plus className="w-4 h-4 mr-2" />Record Feedback
             </Button>
             <DialogContent className="sm:max-w-[425px]">
-              <form onSubmit={form.handleSubmit(handleSaveFeedback)}>
+              <form onSubmit={form.handleSubmit(handleSaveFeedback, refused)}>
                 <DialogHeader>
                   <DialogTitle>Record Feedback</DialogTitle>
                   <DialogDescription>Add a new customer feedback entry.</DialogDescription>

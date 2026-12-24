@@ -1,4 +1,5 @@
 import { reportServerDown } from "./server-status";
+import { endSession } from "./outlet-context";
 
 export function getApiBaseUrl(): string {
   const envUrl = process.env.NEXT_PUBLIC_API_URL;
@@ -71,16 +72,18 @@ export async function apiFetch<T>(
       headers,
       signal: controller.signal,
     });
-    clearTimeout(timeoutId);
 
     // A proxy in front of a dead server answers with an HTML error page
-    const data = await res.json().catch(() => null);
+    const data = await res.json().catch((err) => {
+      if (controller.signal.aborted) throw err; // the answer stopped half way
+      return null;
+    });
+    clearTimeout(timeoutId);
     if (res.status >= 500 || data === null) reportServerDown();
 
-    if (res.status === 401 && typeof window !== "undefined" && !endpoint.includes("/auth/")) {
+    if (res.status === 401 && typeof window !== "undefined" && !/\/auth\/(login|register)/.test(endpoint)) {
       // Clear cookie and redirect to login if unauthenticated
-      document.cookie = "gusto_token=; path=/; expires=Thu, 01 Jan 1970 00:00:01 GMT;";
-      window.location.href = "/login";
+      endSession({ expired: true });
     }
 
     if (!res.ok) {

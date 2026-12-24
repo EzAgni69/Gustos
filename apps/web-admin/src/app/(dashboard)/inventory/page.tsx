@@ -4,7 +4,6 @@ import { useToast } from "@/lib/toast";
 
 import { useEffect, useState } from "react";
 import { useForm } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import {
   Card,
@@ -54,7 +53,12 @@ import {
   ClipboardList,
   ArrowRightLeft,
 } from "lucide-react";
+import { formResolver } from "@/lib/form";
+import { useFormRefused } from "@/lib/use-form-refused";
+import { useLatest } from "@/lib/use-latest";
 import { apiFetch } from "@/lib/api-client";
+import { fetchAll } from "@/lib/fetch-all";
+import { useCurrentUser } from "@/lib/use-current-user";
 import {
   InventoryItem,
   createInventoryItemSchema,
@@ -89,6 +93,7 @@ type VendorFormValues = z.infer<typeof vendorFormSchema>;
 
 export default function InventoryPage() {
   const { toast } = useToast();
+  const refused = useFormRefused();
 
   // ─── Data States ───
   const [inventoryItems, setInventoryItems] = useState<InventoryItem[]>([]);
@@ -117,7 +122,25 @@ export default function InventoryPage() {
   const branchQuery = (id: string) => (id === "all" ? "" : `outletId=${id}`);
   const outletName = (id: string | null | undefined) => outlets.find((o) => o.id === id)?.name ?? "—";
 
+  const { seesAllBranches } = useCurrentUser();
+
+  // ─── Recipes ───
+  // Every branch has its own menu, so also its own recipes
+  const [recipeOutletId, setRecipeOutletId] = useState("");
+  const startRecipeMenu = useLatest();
+  const loadRecipeMenu = async (id: string) => {
+    const stillWanted = startRecipeMenu();
+    setRecipeOutletId(id);
+    setMenuItems([]);
+    const res = await fetchAll<MenuItem>(`/menu/items?outletId=${id}`);
+    if (!stillWanted()) return;
+    if (res.success && res.data) setMenuItems(res.data);
+    else toast({ title: "Could not load the menu", description: res.message, variant: "error" });
+  };
+
   // ─── Transfer ───
+  // Open branches stock can be sent to; a branch user cannot list them through /outlets
+  const [transferTargets, setTransferTargets] = useState<{ id: string; name: string }[]>([]);
   const [isTransferOpen, setIsTransferOpen] = useState(false);
   const [transferSaving, setTransferSaving] = useState(false);
   const [transfer, setTransfer] = useState({ fromOutletId: "", toOutletId: "", inventoryItemId: "", quantity: "", notes: "" });
@@ -136,7 +159,7 @@ export default function InventoryPage() {
 
   // ─── Forms ───
   const materialForm = useForm<any>({
-    resolver: zodResolver(createInventoryItemSchema),
+    resolver: formResolver(createInventoryItemSchema),
     defaultValues: {
       name: "",
       unit: "kg",
@@ -148,7 +171,7 @@ export default function InventoryPage() {
   });
 
   const vendorForm = useForm<VendorFormValues>({
-    resolver: zodResolver(vendorFormSchema),
+    resolver: formResolver(vendorFormSchema),
     defaultValues: {
       name: "",
       contactName: "",
@@ -159,6 +182,8 @@ export default function InventoryPage() {
   });
 
   // ─── Data Loaders ───
+  const startMaterials = useLatest();
+  const [materialsLoading, setMaterialsLoading] = useState(false);
   const loadData = async () => {
     setLoading(true);
 
@@ -168,7 +193,7 @@ export default function InventoryPage() {
     const initialBranch = branchList.length === 1 ? branchList[0]!.id : "all";
     setStockOutletId(initialBranch);
 
-    const invRes = await apiFetch<InventoryItem[]>(`/inventory?${branchQuery(initialBranch)}`);
+    const invRes = await fetchAll<InventoryItem>(`/inventory?${branchQuery(initialBranch)}`);
     if (invRes.success && invRes.data) {
       setInventoryItems(invRes.data);
     } else {
@@ -185,14 +210,11 @@ export default function InventoryPage() {
       outletsRes.data &&
       outletsRes.data.length > 0
     ) {
-      const initialOutletId = outletsRes.data[0]!.id;
-      const itemsRes = await apiFetch<MenuItem[]>(
-        `/menu/items?outletId=${initialOutletId}`
-      );
-      if (itemsRes.success && itemsRes.data) {
-        setMenuItems(itemsRes.data);
-      }
+      await loadRecipeMenu((outletsRes.data.find((o) => o.isActive) ?? outletsRes.data[0]!).id);
     }
+    apiFetch<{ id: string; name: string }[]>("/inventory/transfer-targets").then((res) => {
+      if (res.success && res.data) setTransferTargets(res.data);
+    });
 
     await loadRecipes();
 
@@ -212,11 +234,15 @@ export default function InventoryPage() {
 
   /** Refresh stock levels and the audit trail (e.g. after goods are received). */
   const reloadMaterials = async (branchId: string = stockOutletId) => {
+    const stillWanted = startMaterials();
     const [invRes, txRes] = await Promise.all([
-      apiFetch<InventoryItem[]>(`/inventory?${branchQuery(branchId)}`),
+      fetchAll<InventoryItem>(`/inventory?${branchQuery(branchId)}`),
       apiFetch<StockTransaction[]>(`/stock/transactions?limit=50&${branchQuery(branchId)}`),
     ]);
+    if (!stillWanted()) return; // another branch was picked meanwhile
+    setMaterialsLoading(false);
     if (invRes.success && invRes.data) setInventoryItems(invRes.data);
+    else toast({ title: "Could not load inventory", description: invRes.message, variant: "error" });
     if (txRes.success && Array.isArray(txRes.data)) setStockTransactions(txRes.data);
   };
 
@@ -255,7 +281,11 @@ export default function InventoryPage() {
 
   const changeBranch = (id: string) => {
     setStockOutletId(id);
-    reloadMaterials(id);
+    // Never the last branch's figures under this one's name
+    setInventoryItems([]);
+    setStockTransactions([]);
+    setMaterialsLoading(true);
+    void reloadMaterials(id);
   };
 
   // ─── Material Handlers ───
@@ -341,7 +371,7 @@ export default function InventoryPage() {
     if (!confirm("Are you sure you want to delete this material?")) return;
     const res = await apiFetch(`/inventory/${id}`, { method: "DELETE" });
     if (res.success) {
-      setInventoryItems(inventoryItems.filter((item) => item.id !== id));
+      setInventoryItems((prev) => prev.filter((item) => item.id !== id));
     } else {
       toast({
         title: "Delete failed",
@@ -380,10 +410,10 @@ export default function InventoryPage() {
     setIsSubmittingVendor(true);
     const payload = {
       name: data.name,
-      contactName: data.contactName || undefined,
-      phone: data.phone || undefined,
-      email: data.email || undefined,
-      address: data.address || undefined,
+      contactName: data.contactName || null,
+      phone: data.phone || null,
+      email: data.email || null,
+      address: data.address || null,
     };
 
     if (editingVendor) {
@@ -393,7 +423,7 @@ export default function InventoryPage() {
       });
       if (res.success && res.data) {
         setVendors(
-          vendors.map((v) => (v.id === editingVendor.id ? res.data! : v))
+          (prev) => prev.map((v) => (v.id === editingVendor.id ? res.data! : v))
         );
         setIsVendorModalOpen(false);
         toast({ title: "Vendor updated" });
@@ -410,7 +440,8 @@ export default function InventoryPage() {
         body: JSON.stringify(payload),
       });
       if (res.success && res.data) {
-        setVendors([...vendors, res.data]);
+        const created = res.data;
+        setVendors((prev) => [...prev, created]);
         setIsVendorModalOpen(false);
         toast({ title: "Vendor created" });
       } else {
@@ -428,7 +459,7 @@ export default function InventoryPage() {
     if (!confirm("Are you sure you want to delete this vendor?")) return;
     const res = await apiFetch(`/vendors/${id}`, { method: "DELETE" });
     if (res.success) {
-      setVendors(vendors.filter((v) => v.id !== id));
+      setVendors((prev) => prev.filter((v) => v.id !== id));
       toast({ title: "Vendor deleted" });
     } else {
       toast({
@@ -444,7 +475,7 @@ export default function InventoryPage() {
     const from = stockOutletId === "all" ? outlets[0]?.id ?? "" : stockOutletId;
     setTransfer({
       fromOutletId: from,
-      toOutletId: outlets.find((o) => o.id !== from)?.id ?? "",
+      toOutletId: transferTargets.find((o) => o.id !== from)?.id ?? "",
       inventoryItemId: item?.id ?? inventoryItems[0]?.id ?? "",
       quantity: "",
       notes: "",
@@ -526,7 +557,7 @@ export default function InventoryPage() {
         {/* ─── RAW MATERIALS TAB ─── */}
         <TabsContent value="materials">
           <Card className="shadow-xs border-gray-100">
-            <CardHeader className="bg-gray-50/50 border-b border-gray-100 flex flex-row items-center justify-between">
+            <CardHeader className="bg-gray-50/50 border-b border-gray-100 flex flex-row flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <Package className="w-5 h-5 text-blue-600" />
                 <div>
@@ -538,7 +569,7 @@ export default function InventoryPage() {
                   </CardDescription>
                 </div>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {outlets.length > 1 ? (
                   <select
                     aria-label="Branch"
@@ -570,7 +601,7 @@ export default function InventoryPage() {
               </div>
             </CardHeader>
             <CardContent className="p-0">
-              {loading ? (
+              {loading || materialsLoading ? (
                 <div className="p-8 text-center text-gray-500 flex items-center justify-center gap-2">
                   <Loader2 className="w-5 h-5 animate-spin text-blue-600" />
                   Loading inventory...
@@ -593,7 +624,7 @@ export default function InventoryPage() {
                       const lowBranches = (item.byOutlet ?? []).filter((b) => b.currentStock <= b.minimumStock);
                       const isLowStock =
                         stockOutletId === "all" && item.byOutlet
-                          ? lowBranches.length > 0
+                          ? lowBranches.length > 0 || (!item.byOutlet?.length && item.currentStock <= item.minimumStock)
                           : item.currentStock <= item.minimumStock;
                       return (
                         <TableRow key={item.id}>
@@ -646,7 +677,7 @@ export default function InventoryPage() {
                                   <Edit className="w-4 h-4 mr-2" />
                                   Edit
                                 </DropdownMenuItem>
-                                {outlets.length > 1 && (
+                                {transferTargets.some((o) => outlets.length > 1 || o.id !== outlets[0]?.id) && (
                                   <DropdownMenuItem onClick={() => openTransfer(item)}>
                                     <ArrowRightLeft className="w-4 h-4 mr-2" />
                                     Transfer to another branch
@@ -697,6 +728,20 @@ export default function InventoryPage() {
                     upon sale.
                   </CardDescription>
                 </div>
+                {outlets.length > 1 && (
+                  <select
+                    aria-label="Branch whose recipes are shown"
+                    className="ml-auto h-9 rounded-md border border-input bg-background px-3 text-sm"
+                    value={recipeOutletId}
+                    onChange={(e) => loadRecipeMenu(e.target.value)}
+                  >
+                    {outlets.map((o) => (
+                      <option key={o.id} value={o.id}>
+                        {o.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
               </div>
             </CardHeader>
             <CardContent className="p-0">
@@ -788,7 +833,7 @@ export default function InventoryPage() {
               </div>
             </CardHeader>
             <CardContent className="p-0">
-              {loading ? (
+              {loading || materialsLoading ? (
                 <div className="p-8 text-center text-gray-500 flex items-center justify-center gap-2">
                   <Loader2 className="w-5 h-5 animate-spin text-blue-600" />
                   Loading audit trail...
@@ -872,7 +917,7 @@ export default function InventoryPage() {
         {/* ─── VENDORS TAB ─── */}
         <TabsContent value="vendors">
           <Card className="shadow-xs border-gray-100">
-            <CardHeader className="bg-gray-50/50 border-b border-gray-100 flex flex-row items-center justify-between">
+            <CardHeader className="bg-gray-50/50 border-b border-gray-100 flex flex-row flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <Truck className="w-5 h-5 text-blue-600" />
                 <div>
@@ -943,6 +988,8 @@ export default function InventoryPage() {
                           {vendor.email ?? "—"}
                         </TableCell>
                         <TableCell className="text-right">
+                          {/* Vendors are shared by every branch */}
+                          {seesAllBranches && (
                           <DropdownMenu>
                             <DropdownMenuTrigger>
                               <Button
@@ -969,6 +1016,7 @@ export default function InventoryPage() {
                               </DropdownMenuItem>
                             </DropdownMenuContent>
                           </DropdownMenu>
+                          )}
                         </TableCell>
                       </TableRow>
                     ))}
@@ -1022,7 +1070,15 @@ export default function InventoryPage() {
                   id="tr-from"
                   className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
                   value={transfer.fromOutletId}
-                  onChange={(e) => setTransfer({ ...transfer, fromOutletId: e.target.value })}
+                  onChange={(e) => {
+                    const fromOutletId = e.target.value;
+                    // The branch it leaves cannot also be the one it goes to
+                    const toOutletId =
+                      transfer.toOutletId !== fromOutletId
+                        ? transfer.toOutletId
+                        : transferTargets.find((o) => o.id !== fromOutletId)?.id ?? "";
+                    setTransfer({ ...transfer, fromOutletId, toOutletId });
+                  }}
                 >
                   {outlets.map((o) => (
                     <option key={o.id} value={o.id}>
@@ -1039,7 +1095,7 @@ export default function InventoryPage() {
                   value={transfer.toOutletId}
                   onChange={(e) => setTransfer({ ...transfer, toOutletId: e.target.value })}
                 >
-                  {outlets
+                  {transferTargets
                     .filter((o) => o.id !== transfer.fromOutletId)
                     .map((o) => (
                       <option key={o.id} value={o.id}>
@@ -1049,10 +1105,8 @@ export default function InventoryPage() {
                 </select>
               </div>
             </div>
-            {outlets.length < 2 && (
-              <p className="text-xs text-amber-700">
-                Only branches you can see are listed. Ask the owner to send stock to another branch.
-              </p>
+            {!transfer.toOutletId && (
+              <p className="text-xs text-amber-700">There is no other open branch to send stock to.</p>
             )}
             <div className="space-y-2">
               <Label htmlFor="tr-qty">Quantity</Label>
@@ -1081,7 +1135,7 @@ export default function InventoryPage() {
             </Button>
             <Button
               className="bg-blue-600 hover:bg-blue-700"
-              disabled={transferSaving || outlets.length < 2}
+              disabled={transferSaving || !transfer.toOutletId}
               onClick={submitTransfer}
             >
               {transferSaving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
@@ -1094,7 +1148,7 @@ export default function InventoryPage() {
       {/* ─── MATERIAL DIALOG ─── */}
       <Dialog open={isMaterialModalOpen} onOpenChange={setIsMaterialModalOpen}>
         <DialogContent className="sm:max-w-[425px]">
-          <form onSubmit={materialForm.handleSubmit(handleSaveMaterial)}>
+          <form onSubmit={materialForm.handleSubmit(handleSaveMaterial, refused)}>
             <DialogHeader>
               <DialogTitle>
                 {editingMaterial ? "Edit Raw Material" : "Add Raw Material"}
@@ -1223,7 +1277,7 @@ export default function InventoryPage() {
       {/* ─── VENDOR DIALOG ─── */}
       <Dialog open={isVendorModalOpen} onOpenChange={setIsVendorModalOpen}>
         <DialogContent className="sm:max-w-[480px]">
-          <form onSubmit={vendorForm.handleSubmit(handleSaveVendor)}>
+          <form onSubmit={vendorForm.handleSubmit(handleSaveVendor, refused)}>
             <DialogHeader>
               <DialogTitle>
                 {editingVendor ? "Edit Vendor" : "New Vendor"}

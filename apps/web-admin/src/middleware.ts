@@ -6,7 +6,10 @@ export function middleware(request: NextRequest) {
   const isAuthPage = request.nextUrl.pathname.startsWith('/login');
 
   if (!token && !isAuthPage) {
-    return NextResponse.redirect(new URL('/login', request.url));
+    const login = new URL('/login', request.url);
+    const wanted = request.nextUrl.pathname + request.nextUrl.search;
+    if (wanted !== '/') login.searchParams.set('next', wanted);
+    return NextResponse.redirect(login);
   }
 
   if (token && isAuthPage) {

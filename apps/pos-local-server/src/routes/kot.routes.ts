@@ -17,6 +17,9 @@ import {
   assertKOTBelongsToOrder,
 } from "../services/kot.service.js";
 import { getReadyStationsMap, resetStationStatus } from "../services/expo.service.js";
+import { atomic } from "../db/tx.js";
+import { queryText } from "../utils/input.js";
+import { notKitchen } from "../middleware/auth.js";
 import { respondIfApprovalRequired } from "./approval-response.js";
 
 const router = Router();
@@ -60,7 +63,7 @@ router.post("/orders/:id/kot", (req, res) => {
  */
 router.get("/kots", (req, res) => {
   const { status } = req.query;
-  const kots = listKOTs(status as string | undefined);
+  const kots = listKOTs(queryText(status));
   // Which stations already finished their part (station KDS screens hide those)
   const readyStations = getReadyStationsMap(kots);
   res.json({ success: true, data: kots.map((k) => ({ ...k, readyStations: readyStations.get(k.id) ?? [] })) });
@@ -75,9 +78,12 @@ router.patch("/kots/:id/status", (req, res) => {
     const { status } = (req.body || {}) as {
       status: "PENDING" | "IN_PROGRESS" | "READY" | "SERVED";
     };
-    // Whole ticket sent back to the kitchen → per-station marks no longer apply
-    if (status === "PENDING" || status === "IN_PROGRESS") resetStationStatus(req.params.id!);
-    const result = updateKOTStatus(req.params.id!, status);
+    const result = atomic(() => {
+      const updated = updateKOTStatus(req.params.id!, status);
+      // Whole ticket sent back to the kitchen → per-station marks no longer apply
+      if (status === "PENDING" || status === "IN_PROGRESS") resetStationStatus(req.params.id!);
+      return updated;
+    });
     res.json({
       success: true,
       data: result,
@@ -122,7 +128,7 @@ router.post("/orders/:orderId/kot/:kotId/reprint", (req, res) => {
  * POST /api/orders/:orderId/kot/:kotId/cancel
  * Cancel an entire KOT (requires reason + manager approval).
  */
-router.post("/orders/:orderId/kot/:kotId/cancel", (req, res) => {
+router.post("/orders/:orderId/kot/:kotId/cancel", notKitchen, (req, res) => {
   try {
     const { reason, approvedBy } = (req.body || {}) as { reason: string; approvedBy: string };
     if (!reason || !approvedBy) {

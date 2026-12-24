@@ -25,7 +25,7 @@
  */
 
 import type { FastifyInstance } from "fastify";
-import { eq, and, count, between } from "drizzle-orm";
+import { eq, and, count, between, inArray } from "drizzle-orm";
 import {
   createShiftSchema,
   updateShiftSchema,
@@ -45,6 +45,47 @@ import { getOrganizationId, requireMinRole } from "../middleware/auth.js";
 import { inBranch } from "../utils/branch-scope.js";
 import { success, paginated, error } from "../utils/response.js";
 import { getOrgTimeZone, localToday } from "../utils/business-time.js";
+import { workedHours } from "../utils/attendance.js";
+import { STAFF_COLUMNS } from "../utils/columns.js";
+import { HttpError } from "../utils/http-error.js";
+import { lockFor, type Tx } from "../utils/locks.js";
+import { requireOutlet } from "../utils/outlets.js";
+
+/** The staff member and shift must belong to the branch the attendance is for. */
+async function checkAttendance(orgId: string, body: { userId: string; outletId: string; shiftId?: string | null }): Promise<void> {
+  const [, user, shift] = await Promise.all([
+    requireOutlet(orgId, body.outletId),
+    db.query.users.findFirst({
+      where: and(eq(schema.users.id, body.userId), eq(schema.users.organizationId, orgId)),
+      columns: { outletId: true },
+    }),
+    body.shiftId
+      ? db.query.shifts.findFirst({
+          where: and(eq(schema.shifts.id, body.shiftId), eq(schema.shifts.outletId, body.outletId)),
+          columns: { id: true },
+        })
+      : null,
+  ]);
+  // Head-office staff have no branch and may work at any of them
+  if (!user || (user.outletId && user.outletId !== body.outletId)) throw new HttpError(400, "Staff member not found in this outlet");
+  if (body.shiftId && !shift) throw new HttpError(400, "Shift not found in this outlet");
+}
+
+/** One attendance record per person per day, also when the button is pressed twice. */
+async function reserveDay(tx: Tx, orgId: string, userId: string, date: string, message: string): Promise<void> {
+  await lockFor(tx, "attendance", userId, date);
+  const existing = await tx.query.attendances.findFirst({
+    where: and(eq(schema.attendances.organizationId, orgId), eq(schema.attendances.userId, userId), eq(schema.attendances.date, date)),
+    columns: { id: true },
+  });
+  if (existing) throw new HttpError(409, message);
+}
+
+const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
+
+/** What is taken off a monthly salary for the days not worked. */
+const absenceDeduction = (baseSalary: number, daysWorked: number, totalDays: number) =>
+  totalDays > 0 ? round2(baseSalary * (1 - Math.min(daysWorked, totalDays) / totalDays)) : 0;
 
 export async function hrRoutes(fastify: FastifyInstance) {
   fastify.addHook("preHandler", fastify.authenticate);
@@ -80,6 +121,7 @@ export async function hrRoutes(fastify: FastifyInstance) {
     async (request, reply) => {
       const orgId = getOrganizationId(request);
       const body = createShiftSchema.parse(request.body);
+      await requireOutlet(orgId, body.outletId);
 
       const results = await db
         .insert(schema.shifts)
@@ -188,8 +230,8 @@ export async function hrRoutes(fastify: FastifyInstance) {
           where,
           limit: query.limit,
           offset: (query.page - 1) * query.limit,
-          orderBy: (a, { desc }) => [desc(a.date)],
-          with: { user: true, shift: true },
+          orderBy: (a, { desc }) => [desc(a.date), desc(a.id)],
+          with: { user: { columns: STAFF_COLUMNS }, shift: true },
         }),
         db.select({ count: count() }).from(schema.attendances).where(where),
       ]);
@@ -213,28 +255,16 @@ export async function hrRoutes(fastify: FastifyInstance) {
       const orgId = getOrganizationId(request);
       const body = createAttendanceSchema.parse(request.body);
 
-      // Check for duplicate date + user
-      const existing = await db.query.attendances.findFirst({
-        where: and(
-          eq(schema.attendances.organizationId, orgId), inBranch(request, schema.attendances.outletId),
-          eq(schema.attendances.userId, body.userId),
-          eq(schema.attendances.date, body.date)
-        ),
+      await checkAttendance(orgId, body);
+
+      const hours = workedHours(body.clockIn, body.clockOut);
+      const results = await db.transaction(async (tx) => {
+        await reserveDay(tx, orgId, body.userId, body.date, "Attendance record already exists for this date");
+        return tx
+          .insert(schema.attendances)
+          .values({ organizationId: orgId, ...body, ...hours })
+          .returning();
       });
-
-      if (existing) {
-        return reply
-          .status(409)
-          .send(error("Attendance record already exists for this date"));
-      }
-
-      const results = await db
-        .insert(schema.attendances)
-        .values({
-          organizationId: orgId,
-          ...body,
-        })
-        .returning();
 
       return reply
         .status(201)
@@ -251,22 +281,25 @@ export async function hrRoutes(fastify: FastifyInstance) {
       const orgId = getOrganizationId(request);
       const body = updateAttendanceSchema.parse(request.body);
 
-      // Calculate hours worked if both clock times are provided
+      const existing = await db.query.attendances.findFirst({
+        where: and(eq(schema.attendances.id, id), eq(schema.attendances.organizationId, orgId), inBranch(request, schema.attendances.outletId)),
+      });
+      if (!existing) return reply.status(404).send(error("Attendance record not found"));
+
       const updateData: Record<string, unknown> = {
         ...body,
         updatedAt: new Date(),
       };
 
-      if (body.clockIn && body.clockOut) {
-        const hoursWorked =
-          (new Date(body.clockOut).getTime() -
-            new Date(body.clockIn).getTime()) /
-          (1000 * 60 * 60);
-        updateData.hoursWorked = String(Math.round(hoursWorked * 100) / 100);
-
-        // Standard 8-hour shift — anything beyond is overtime
-        const overtime = Math.max(0, hoursWorked - 8);
-        updateData.overtimeHours = String(Math.round(overtime * 100) / 100);
+      // Also when only one of the two times was corrected
+      if (body.clockIn !== undefined || body.clockOut !== undefined) {
+        Object.assign(
+          updateData,
+          workedHours(
+            body.clockIn === undefined ? existing.clockIn : body.clockIn,
+            body.clockOut === undefined ? existing.clockOut : body.clockOut
+          )
+        );
       }
 
       const results = await db
@@ -298,33 +331,23 @@ export async function hrRoutes(fastify: FastifyInstance) {
       // Attendance day in the restaurant's time zone (a 1am IST clock-in is "today", not yesterday)
       const today = localToday(await getOrgTimeZone(orgId));
 
-      // Check if already clocked in today
-      const existing = await db.query.attendances.findFirst({
-        where: and(
-          eq(schema.attendances.organizationId, orgId), inBranch(request, schema.attendances.outletId),
-          eq(schema.attendances.userId, body.userId),
-          eq(schema.attendances.date, today)
-        ),
+      await checkAttendance(orgId, body);
+
+      const results = await db.transaction(async (tx) => {
+        await reserveDay(tx, orgId, body.userId, today, "Already clocked in for today");
+        return tx
+          .insert(schema.attendances)
+          .values({
+            organizationId: orgId,
+            userId: body.userId,
+            outletId: body.outletId,
+            shiftId: body.shiftId || null,
+            date: today,
+            status: "PRESENT",
+            clockIn: new Date(),
+          })
+          .returning();
       });
-
-      if (existing) {
-        return reply
-          .status(409)
-          .send(error("Already clocked in for today"));
-      }
-
-      const results = await db
-        .insert(schema.attendances)
-        .values({
-          organizationId: orgId,
-          userId: body.userId,
-          outletId: body.outletId,
-          shiftId: body.shiftId || null,
-          date: today,
-          status: "PRESENT",
-          clockIn: new Date(),
-        })
-        .returning();
 
       return reply
         .status(201)
@@ -356,23 +379,11 @@ export async function hrRoutes(fastify: FastifyInstance) {
       }
 
       const clockOut = new Date();
-      let hoursWorked: number | null = null;
-      let overtime = 0;
-
-      if (attendance.clockIn) {
-        hoursWorked =
-          (clockOut.getTime() - attendance.clockIn.getTime()) /
-          (1000 * 60 * 60);
-        hoursWorked = Math.round(hoursWorked * 100) / 100;
-        overtime = Math.max(0, hoursWorked - 8);
-      }
-
       const results = await db
         .update(schema.attendances)
         .set({
           clockOut,
-          hoursWorked: hoursWorked !== null ? String(hoursWorked) : null,
-          overtimeHours: String(Math.round(overtime * 100) / 100),
+          ...workedHours(attendance.clockIn, clockOut),
           updatedAt: new Date(),
         })
         .where(eq(schema.attendances.id, body.attendanceId))
@@ -416,8 +427,8 @@ export async function hrRoutes(fastify: FastifyInstance) {
           where,
           limit: query.limit,
           offset: (query.page - 1) * query.limit,
-          orderBy: (p, { desc }) => [desc(p.createdAt)],
-          with: { user: true },
+          orderBy: (p, { desc }) => [desc(p.createdAt), desc(p.id)],
+          with: { user: { columns: STAFF_COLUMNS } },
         }),
         db.select({ count: count() }).from(schema.payrolls).where(where),
       ]);
@@ -472,70 +483,60 @@ export async function hrRoutes(fastify: FastifyInstance) {
       // Rough estimate: exclude Sundays
       const totalWorkingDays = Math.round(daysInMonth * (6 / 7));
 
-      const generated: unknown[] = [];
+      const ids = employees.map((e) => e.id);
+      const startDate = `${body.month}-01`;
+      const endDate = `${body.month}-${String(daysInMonth).padStart(2, "0")}`;
 
-      for (const employee of employees) {
-        // Check if payroll already exists
-        const existing = await db.query.payrolls.findFirst({
-          where: and(
-            eq(schema.payrolls.organizationId, orgId), inBranch(request, schema.payrolls.outletId),
-            eq(schema.payrolls.userId, employee.id),
-            eq(schema.payrolls.month, body.month)
-          ),
-        });
+      const generated = await db.transaction(async (tx) => {
+        // One run at a time, so nobody gets the same month's salary twice
+        await lockFor(tx, "payroll", orgId, body.month);
+        const [done, attendance] = await Promise.all([
+          tx
+            .select({ userId: schema.payrolls.userId })
+            .from(schema.payrolls)
+            .where(and(eq(schema.payrolls.organizationId, orgId), inArray(schema.payrolls.userId, ids), eq(schema.payrolls.month, body.month))),
+          tx
+            .select({ userId: schema.attendances.userId, status: schema.attendances.status, overtimeHours: schema.attendances.overtimeHours })
+            .from(schema.attendances)
+            .where(
+              and(
+                inArray(schema.attendances.userId, ids),
+                eq(schema.attendances.outletId, body.outletId),
+                between(schema.attendances.date, startDate, endDate)
+              )
+            ),
+        ]);
+        const alreadyPaid = new Set(done.map((d) => d.userId));
 
-        if (existing) continue; // Skip already generated
+        const rows = employees
+          .filter((e) => !alreadyPaid.has(e.id))
+          .map((employee) => {
+            const records = attendance.filter((a) => a.userId === employee.id);
+            const daysWorked = records.filter((a) => a.status === "PRESENT" || a.status === "HALF_DAY").length;
+            const overtimeHours = records.reduce((sum, a) => sum + Number(a.overtimeHours || 0), 0);
 
-        // Count attendance days
-        const startDate = `${body.month}-01`;
-        const endDate = `${body.month}-${daysInMonth}`;
-
-        const attendanceRecords = await db.query.attendances.findMany({
-          where: and(
-            eq(schema.attendances.userId, employee.id),
-            eq(schema.attendances.outletId, body.outletId),
-            between(schema.attendances.date, startDate, endDate)
-          ),
-        });
-
-        const daysWorked = attendanceRecords.filter(
-          (a) => a.status === "PRESENT" || a.status === "HALF_DAY"
-        ).length;
-
-        const totalOvertime = attendanceRecords.reduce(
-          (sum, a) => sum + Number(a.overtimeHours || 0),
-          0
-        );
-
-        // Default base salary placeholder — should come from employee profile
-        // in a future iteration
-        const baseSalary = 25000;
-        const perDaySalary = baseSalary / totalWorkingDays;
-        const earnedSalary = perDaySalary * daysWorked;
-        const deduction = baseSalary - earnedSalary;
-        const netSalary = earnedSalary;
-
-        const results = await db
-          .insert(schema.payrolls)
-          .values({
-            organizationId: orgId,
-            userId: employee.id,
-            outletId: body.outletId,
-            month: body.month,
-            baseSalary: String(baseSalary),
-            daysWorked,
-            totalDays: totalWorkingDays,
-            overtimeHours: String(Math.round(totalOvertime * 100) / 100),
-            overtimeRate: "0",
-            deductions: String(Math.round(deduction * 100) / 100),
-            bonus: "0",
-            netSalary: String(Math.round(netSalary * 100) / 100),
-            status: "CALCULATED",
-          })
-          .returning();
-
-        generated.push(results[0]);
-      }
+            // Default base salary placeholder — should come from employee profile
+            // in a future iteration
+            const baseSalary = 25000;
+            const deductions = absenceDeduction(baseSalary, daysWorked, totalWorkingDays);
+            return {
+              organizationId: orgId,
+              userId: employee.id,
+              outletId: body.outletId,
+              month: body.month,
+              baseSalary: String(baseSalary),
+              daysWorked,
+              totalDays: totalWorkingDays,
+              overtimeHours: String(round2(overtimeHours)),
+              overtimeRate: "0",
+              deductions: String(deductions),
+              bonus: "0",
+              netSalary: String(round2(baseSalary - deductions)),
+              status: "CALCULATED" as const,
+            };
+          });
+        return rows.length > 0 ? tx.insert(schema.payrolls).values(rows).returning() : [];
+      });
 
       return reply.send(
         success(
@@ -559,7 +560,7 @@ export async function hrRoutes(fastify: FastifyInstance) {
           eq(schema.payrolls.id, id),
           eq(schema.payrolls.organizationId, orgId), inBranch(request, schema.payrolls.outletId)
         ),
-        with: { user: true },
+        with: { user: { columns: STAFF_COLUMNS } },
       });
 
       if (!payroll) {
@@ -589,63 +590,46 @@ export async function hrRoutes(fastify: FastifyInstance) {
       const orgId = getOrganizationId(request);
       const body = updatePayrollSchema.parse(request.body);
 
-      const existing = await db.query.payrolls.findFirst({
-        where: and(
-          eq(schema.payrolls.id, id),
-          eq(schema.payrolls.organizationId, orgId), inBranch(request, schema.payrolls.outletId)
-        ),
+      const results = await db.transaction(async (tx) => {
+        const [existing] = await tx
+          .select()
+          .from(schema.payrolls)
+          .where(and(eq(schema.payrolls.id, id), eq(schema.payrolls.organizationId, orgId), inBranch(request, schema.payrolls.outletId)))
+          .for("update");
+        if (!existing) throw new HttpError(404, "Payroll not found");
+        if (existing.status === "PAID") throw new HttpError(400, "Cannot modify a paid payroll");
+
+        const baseSalary = body.baseSalary ?? Number(existing.baseSalary);
+        // The stored deductions already contain the days not worked. A new base
+        // salary changes that part; anything else that was deducted stays.
+        const deductions =
+          body.deductions ??
+          round2(
+            Number(existing.deductions) -
+              absenceDeduction(Number(existing.baseSalary), existing.daysWorked, existing.totalDays) +
+              absenceDeduction(baseSalary, existing.daysWorked, existing.totalDays)
+          );
+        const bonus = body.bonus ?? Number(existing.bonus);
+        const overtimeRate = body.overtimeRate ?? Number(existing.overtimeRate);
+        const netSalary = round2(baseSalary - deductions + bonus + overtimeRate * Number(existing.overtimeHours));
+        if (netSalary < 0) throw new HttpError(400, "The deductions are more than the salary");
+
+        return tx
+          .update(schema.payrolls)
+          .set({
+            baseSalary: String(baseSalary),
+            deductions: String(deductions),
+            bonus: String(bonus),
+            overtimeRate: String(overtimeRate),
+            netSalary: String(netSalary),
+            ...(body.notes !== undefined ? { notes: body.notes } : {}),
+            ...(body.status !== undefined ? { status: body.status } : {}),
+            ...(body.status === "PAID" ? { paidAt: new Date() } : {}),
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.payrolls.id, id))
+          .returning();
       });
-
-      if (!existing) {
-        return reply.status(404).send(error("Payroll not found"));
-      }
-
-      if (existing.status === "PAID") {
-        return reply
-          .status(400)
-          .send(error("Cannot modify a paid payroll"));
-      }
-
-      const updateData: Record<string, unknown> = { updatedAt: new Date() };
-
-      if (body.baseSalary !== undefined)
-        updateData.baseSalary = String(body.baseSalary);
-      if (body.deductions !== undefined)
-        updateData.deductions = String(body.deductions);
-      if (body.bonus !== undefined) updateData.bonus = String(body.bonus);
-      if (body.overtimeRate !== undefined)
-        updateData.overtimeRate = String(body.overtimeRate);
-      if (body.notes !== undefined) updateData.notes = body.notes;
-
-      // Recalculate net salary
-      const baseSalary =
-        body.baseSalary ?? Number(existing.baseSalary);
-      const deductions =
-        body.deductions ?? Number(existing.deductions);
-      const bonus = body.bonus ?? Number(existing.bonus);
-      const overtimeRate =
-        body.overtimeRate ?? Number(existing.overtimeRate);
-      const overtimeHours = Number(existing.overtimeHours);
-      const overtimePay = overtimeRate * overtimeHours;
-
-      const perDaySalary = baseSalary / existing.totalDays;
-      const earnedSalary = perDaySalary * existing.daysWorked;
-      const netSalary = earnedSalary - deductions + bonus + overtimePay;
-
-      updateData.netSalary = String(Math.round(netSalary * 100) / 100);
-
-      if (body.status !== undefined) {
-        updateData.status = body.status;
-        if (body.status === "PAID") {
-          updateData.paidAt = new Date();
-        }
-      }
-
-      const results = await db
-        .update(schema.payrolls)
-        .set(updateData)
-        .where(eq(schema.payrolls.id, id))
-        .returning();
 
       return reply.send(success(results[0], "Payroll updated"));
     }

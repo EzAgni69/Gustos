@@ -24,18 +24,23 @@ import {
   CalendarDays,
   MessageSquare,
   ShieldCheck,
+  type LucideIcon,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { apiFetch } from "@/lib/api-client";
+import { endSession } from "@/lib/outlet-context";
 import { PageErrorBoundary } from "@/components/shared/PageErrorBoundary";
 import { SocketProvider } from "@/lib/socket-context";
 import { QuickNav, AlertsBell } from "@/components/shared/HeaderTools";
 import { UplinkIndicator } from "@/components/shared/UplinkIndicator";
 import { ServerStatusBanner } from "@/components/shared/ServerStatusBanner";
 
-const sidebarNavItems = [
+const MANAGER_ROLES = ["SUPER_ADMIN", "OWNER", "MANAGER"];
+
+/** `everyone`: also of use to cashiers, waiters and chefs; the server refuses them the rest. */
+const sidebarNavItems: { title: string; href: string; icon: LucideIcon; everyone?: boolean }[] = [
   {
     title: "Overview",
     href: "/",
@@ -50,11 +55,13 @@ const sidebarNavItems = [
     title: "Outlets",
     href: "/outlets",
     icon: Store,
+    everyone: true,
   },
   {
     title: "Menu Management",
     href: "/menu",
     icon: UtensilsCrossed,
+    everyone: true,
   },
   {
     title: "Orders",
@@ -70,6 +77,7 @@ const sidebarNavItems = [
     title: "Tables",
     href: "/tables",
     icon: LayoutGrid,
+    everyone: true,
   },
   {
     title: "Inventory",
@@ -80,6 +88,7 @@ const sidebarNavItems = [
     title: "Customers",
     href: "/customers",
     icon: Users2,
+    everyone: true,
   },
   {
     title: "CRM",
@@ -113,6 +122,8 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [userName, setUserName] = useState("");
   const [userRole, setUserRole] = useState("");
+  // Everything until the role is known, so the menu does not jump for managers
+  const navItems = userRole && !MANAGER_ROLES.includes(userRole) ? sidebarNavItems.filter((i) => i.everyone) : sidebarNavItems;
 
   // Fetch current user name
   useEffect(() => {
@@ -131,10 +142,10 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
     setMobileMenuOpen(false);
   }, [pathname]);
 
-  const handleLogout = () => {
-    document.cookie = "gusto_token=; path=/; expires=Thu, 01 Jan 1970 00:00:01 GMT;";
-    window.location.href = "/login";
-  };
+  // Opened by a bookmark or as the first page after signing in
+  const forManagersOnly =
+    navItems !== sidebarNavItems &&
+    !navItems.some((i) => pathname === i.href || pathname.startsWith(`${i.href}/`));
 
   // Get current page title for breadcrumb
   const currentPage = sidebarNavItems.find(
@@ -143,7 +154,8 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
       (item.href !== "/" && pathname.startsWith(item.href))
   );
 
-  const SidebarContent = () => (
+  // A plain value, not a component: a component made here would be rebuilt (and lose its scroll position) on every render
+  const sidebarContent = (
     <>
       <div className="h-16 flex items-center px-6 border-b border-gray-200 shrink-0">
         <Link href="/" className="flex items-center gap-2 font-bold text-xl text-gray-900 tracking-tight">
@@ -153,7 +165,7 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
       </div>
       
       <nav className="flex-1 overflow-y-auto py-4 px-3 space-y-1">
-        {sidebarNavItems.map((item) => {
+        {navItems.map((item) => {
           const isActive = pathname === item.href || (item.href !== "/" && pathname.startsWith(item.href));
           
           return (
@@ -190,7 +202,7 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
         <Button 
           variant="ghost" 
           className="w-full justify-start text-gray-600 hover:text-red-600 hover:bg-red-50"
-          onClick={handleLogout}
+          onClick={() => endSession()}
         >
           <LogOut className="mr-2 w-5 h-5 text-gray-400" />
           Logout
@@ -204,7 +216,7 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
       <div className="min-h-screen bg-gray-50 flex">
         {/* Desktop Sidebar */}
         <aside className="w-64 bg-white border-r border-gray-200 hidden md:flex flex-col fixed inset-y-0 z-10">
-          <SidebarContent />
+          {sidebarContent}
         </aside>
 
         {/* Mobile Sidebar Overlay */}
@@ -227,13 +239,13 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
                   <X className="w-5 h-5" />
                 </Button>
               </div>
-              <SidebarContent />
+              {sidebarContent}
             </aside>
           </div>
         )}
 
         {/* Main Content */}
-        <main className="flex-1 md:pl-64 flex flex-col min-h-screen">
+        <main className="min-w-0 flex-1 md:pl-64 flex flex-col min-h-screen">
           {/* Topbar */}
           <header className="h-16 bg-white/80 backdrop-blur-md border-b border-gray-200 sticky top-0 z-20 flex items-center justify-between px-4 sm:px-6">
             <div className="flex items-center gap-4">
@@ -264,7 +276,7 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
                 )}
               </div>
 
-              <QuickNav items={sidebarNavItems} />
+              <QuickNav items={navItems} />
             </div>
             
             <div className="flex items-center gap-3">
@@ -282,8 +294,23 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
 
           {/* Page Content */}
           <div className="flex-1 p-4 sm:p-6 lg:p-8 overflow-auto">
-            <PageErrorBoundary>
-              {children}
+            {/* The key lets a page that crashed not take the next one with it */}
+            <PageErrorBoundary key={pathname}>
+              {forManagersOnly ? (
+                <div className="mx-auto max-w-md py-16 text-center">
+                  <h1 className="text-lg font-semibold text-gray-900">This page is for managers</h1>
+                  <p className="mt-1 text-sm text-gray-500">With your account you can open:</p>
+                  <div className="mt-4 flex flex-wrap justify-center gap-2">
+                    {navItems.map((i) => (
+                      <Link key={i.href} href={i.href} className="rounded-md border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-blue-700 hover:bg-blue-50">
+                        {i.title}
+                      </Link>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                children
+              )}
             </PageErrorBoundary>
           </div>
         </main>

@@ -29,6 +29,7 @@ import {
 } from "@gusto/core-logic";
 import * as schema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
+import { lineGrossAmounts } from "./bill-lines.js";
 import { getOrgTimeZone, localDayRange } from "../utils/business-time.js";
 
 // ─── Mapping configuration ───
@@ -100,14 +101,6 @@ function parseJsonArray<T>(raw: string | null | undefined): T[] {
   }
 }
 
-function itemGrossAmount(item: typeof schema.orderItems.$inferSelect): number {
-  let total = roundCurrency(Number(item.unitPrice) * item.quantity);
-  for (const addOn of parseJsonArray<{ unitPrice?: number; quantity?: number }>(item.addOns)) {
-    total += roundCurrency(Number(addOn.unitPrice ?? 0) * Number(addOn.quantity ?? 1));
-  }
-  return total;
-}
-
 /** Split an order's collected amount across payment ledgers. */
 function paymentLegs(order: OrderWithItems): [string, number][] {
   const total = Number(order.totalAmount);
@@ -174,12 +167,13 @@ export function summarizeOrders(
     }
 
     // Per-rate taxable value after proportional discount
-    const gross = order.items.reduce((s, i) => s + itemGrossAmount(i), 0);
+    const lineGross = lineGrossAmounts(order);
+    const gross = lineGross.reduce((s, g) => s + g, 0);
     const discount = Number(order.discountAmount);
     const ratio = gross > 0 ? Math.max(0, gross - discount) / gross : 0;
     const taxableByRate = new Map<GSTRate, number>();
-    for (const item of order.items) {
-      const taxable = roundCurrency(itemGrossAmount(item) * ratio);
+    for (const [i, item] of order.items.entries()) {
+      const taxable = roundCurrency(lineGross[i]! * ratio);
       taxableByRate.set(item.gstRate, (taxableByRate.get(item.gstRate) ?? 0) + taxable);
     }
 

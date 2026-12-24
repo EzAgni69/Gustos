@@ -31,6 +31,7 @@ import { requireMinRole, getOrganizationId } from "../middleware/auth.js";
 import { inBranch } from "../utils/branch-scope.js";
 import { success, paginated, error } from "../utils/response.js";
 import { publishSyncUpdate } from "../utils/sync-publisher.js";
+import { contains } from "../utils/search.js";
 
 export async function menuRoutes(fastify: FastifyInstance) {
   fastify.addHook("preHandler", fastify.authenticate);
@@ -208,7 +209,7 @@ export async function menuRoutes(fastify: FastifyInstance) {
       conditions.push(eq(cloudSchema.menuItems.isAvailable, query.isAvailable));
     }
     if (query.search) {
-      conditions.push(ilike(cloudSchema.menuItems.name, `%${query.search}%`));
+      conditions.push(ilike(cloudSchema.menuItems.name, contains(query.search)));
     }
 
     const where = and(...conditions);
@@ -218,7 +219,7 @@ export async function menuRoutes(fastify: FastifyInstance) {
         where,
         limit: query.limit,
         offset: (query.page - 1) * query.limit,
-        orderBy: (i, { asc }) => [asc(i.sortOrder), asc(i.name)],
+        orderBy: (i, { asc }) => [asc(i.sortOrder), asc(i.name), asc(i.id)],
       }),
       db.select({ count: count() }).from(cloudSchema.menuItems).where(where),
     ]);
@@ -336,6 +337,14 @@ export async function menuRoutes(fastify: FastifyInstance) {
 
       if (!outlet) {
         return reply.status(403).send(error("Access denied"));
+      }
+
+      if (body.categoryId !== undefined) {
+        const category = await db.query.menuCategories.findFirst({
+          where: and(eq(cloudSchema.menuCategories.id, body.categoryId), eq(cloudSchema.menuCategories.outletId, item.outletId)),
+          columns: { id: true },
+        });
+        if (!category) return reply.status(400).send(error("Category not found in this outlet"));
       }
 
       // Build update data, converting price to string for decimal column

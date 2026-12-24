@@ -20,6 +20,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { localDay } from "@/lib/day";
+import { useLatest } from "@/lib/use-latest";
 import { apiFetch, getApiBaseUrl } from "@/lib/api-client";
 import { getPersistedOutletId } from "@/lib/outlet-context";
 import { useToast } from "@/lib/toast";
@@ -56,11 +58,11 @@ export function IntegrationsPanel({ canEdit }: { canEdit: boolean }) {
   const [copied, setCopied] = useState(false);
 
   // ── Tally ──
-  const [tallyDate, setTallyDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [tallyDate, setTallyDate] = useState(() => localDay());
   const [downloading, setDownloading] = useState(false);
 
   useEffect(() => {
-    apiFetch<Outlet[]>("/outlets?limit=100").then((res) => {
+    apiFetch<Outlet[]>("/outlets").then((res) => {
       if (!res.success || !res.data) return setLoadError(res.message ?? "Failed to load outlets.");
       setOutlets(res.data);
       const saved = getPersistedOutletId();
@@ -68,11 +70,17 @@ export function IntegrationsPanel({ canEdit }: { canEdit: boolean }) {
     });
   }, []);
 
+  const startConfig = useLatest();
   const loadConfig = useCallback(async () => {
     if (!outletId) return;
+    const stillWanted = startConfig();
+    // Until the answer is here, nothing may be saved into the last outlet's settings
+    setConfig(null);
+    setRestaurantId("");
     setConfigLoading(true);
     setFormError(null);
     const res = await apiFetch<IntegrationConfig[]>(`/integrations/configs?outletId=${outletId}&provider=ZOMATO`);
+    if (!stillWanted()) return;
     setConfigLoading(false);
     if (!res.success) return setLoadError(res.message ?? "Failed to load integration settings.");
     setLoadError(null);
@@ -81,7 +89,7 @@ export function IntegrationsPanel({ canEdit }: { canEdit: boolean }) {
     setRestaurantId(found?.restaurantId ?? "");
     setWebhookSecret("");
     setIsActive(found ? found.isActive : true);
-  }, [outletId]);
+  }, [startConfig, outletId]);
 
   useEffect(() => {
     loadConfig();
@@ -305,7 +313,7 @@ export function IntegrationsPanel({ canEdit }: { canEdit: boolean }) {
                     id="tally-date"
                     type="date"
                     value={tallyDate}
-                    max={new Date().toISOString().slice(0, 10)}
+                    max={localDay()}
                     onChange={(e) => setTallyDate(e.target.value)}
                   />
                 </div>

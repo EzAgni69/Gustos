@@ -17,13 +17,31 @@
  */
 
 import { createHash } from "crypto";
-import { eq, and, inArray, like } from "drizzle-orm";
+import { eq, and, inArray, like, sql } from "drizzle-orm";
 import { v4 as uuid } from "uuid";
 import * as schema from "@gusto/db-schema/local";
 import { db } from "../db/index.js";
+import { atomic } from "../db/tx.js";
 
 export const ORDER_SNAPSHOT_EVENT = "ORDER_SNAPSHOT";
 const HASH_KEY_PREFIX = "order-snap:";
+
+/**
+ * WHERE term: this outbox event is a snapshot of `orderId` (its payload starts
+ * with {"orderId":"<id>"). Order ids are UUIDs, so the term compares a fixed
+ * 49-character prefix that the sync_outbox_payload_key_idx expression index
+ * covers: a direct lookup instead of scanning every unsent event, which took
+ * ~100 ms per order change once a shop had been offline for a while.
+ */
+const SNAPSHOT_KEY_LENGTH = 49; // {"orderId":" (12) + UUID (36) + " (1)
+
+function isSnapshotOf(orderId: string) {
+  const key = `{"orderId":${JSON.stringify(orderId)}`;
+  if (key.length === SNAPSHOT_KEY_LENGTH) {
+    return sql`substr(${schema.syncOutbox.payload}, 1, 49) = ${key}`;
+  }
+  return sql`substr(${schema.syncOutbox.payload}, 1, ${key.length}) = ${key}`;
+}
 
 function parseJson<T>(value: string | null | undefined): T | null {
   if (!value) return null;
@@ -167,34 +185,44 @@ export function queueOrderSnapshot(orderId: string, force = false): boolean {
   const snapshot = buildOrderSnapshot(orderId);
   if (!snapshot) return false;
 
-  const snapshotHash = hashSnapshot(snapshot);
-  const payload = JSON.stringify({
-    ...snapshot,
-    snapshotHash,
-    snapshotAt: new Date().toISOString(),
-  });
-
   // Coalesce with a snapshot of this order that has not been pushed yet
   const pending = db
-    .select()
+    .select({ id: schema.syncOutbox.id, payload: schema.syncOutbox.payload })
     .from(schema.syncOutbox)
     .where(
       and(
         eq(schema.syncOutbox.eventType, ORDER_SNAPSHOT_EVENT),
         inArray(schema.syncOutbox.status, ["PENDING", "FAILED"]),
-        like(schema.syncOutbox.payload, `{"orderId":"${orderId}"%`)
+        isSnapshotOf(orderId)
       )
     )
     .get();
 
+  const waiting = pending ? { id: pending.id, hash: snapshotHashOf(pending.payload) } : undefined;
+  return queueIfChanged(snapshot, waiting, () => getPushedHash(orderId), force);
+}
+
+/**
+ * Queue `snapshot` unless the cloud already has it (or it is already queued).
+ * `pending` is this order's unsent snapshot event, if any.
+ */
+function queueIfChanged(
+  snapshot: Record<string, unknown>,
+  pending: { id: string; hash: string | null } | undefined,
+  pushedHash: () => string | null,
+  force: boolean
+): boolean {
+  const snapshotHash = hashSnapshot(snapshot);
+
   if (pending) {
-    const pendingHash = parseJson<{ snapshotHash?: string }>(pending.payload)?.snapshotHash;
-    if (pendingHash === snapshotHash && !force) return false;
+    if (pending.hash === snapshotHash && !force) return false;
     // Replace it with a new event instead of changing it in place: it may be on
     // its way right now, or have arrived with its answer lost. The cloud ignores
     // an event id it has already seen, so the newer state needs its own.
-    db.delete(schema.syncOutbox).where(eq(schema.syncOutbox.id, pending.id)).run();
-  } else if (getPushedHash(orderId) === snapshotHash && !force) {
+    db.delete(schema.syncOutbox)
+      .where(and(eq(schema.syncOutbox.id, pending.id), inArray(schema.syncOutbox.status, ["PENDING", "FAILED"])))
+      .run();
+  } else if (pushedHash() === snapshotHash && !force) {
     return false;
   }
 
@@ -202,7 +230,7 @@ export function queueOrderSnapshot(orderId: string, force = false): boolean {
     .values({
       id: uuid(),
       eventType: ORDER_SNAPSHOT_EVENT,
-      payload,
+      payload: JSON.stringify({ ...snapshot, snapshotHash, snapshotAt: new Date().toISOString() }),
       status: "PENDING",
       retryCount: 0,
       createdAt: new Date().toISOString(),
@@ -228,24 +256,116 @@ export function syncOrderToCloud(orderId: string | null | undefined): void {
   }
 }
 
+const ORDER_ID_PREFIX = /^\{"orderId":"([^"]+)"/;
+const SNAPSHOT_HASH = /"snapshotHash":"([0-9a-f]+)"/;
+
+/** The snapshotHash of a queued snapshot payload, without parsing the whole order. */
+function snapshotHashOf(payload: string): string | null {
+  // queueIfChanged writes snapshotHash right before snapshotAt, at the end
+  return SNAPSHOT_HASH.exec(payload.slice(-200))?.[1] ?? SNAPSHOT_HASH.exec(payload)?.[1] ?? null;
+}
+
+const yieldToPos = () => new Promise((resolve) => setImmediate(resolve));
+let reconcileRunning = false;
+
 /**
  * Sweep all local orders and queue snapshots for any whose cloud copy is out of date.
  * Also backfills historical orders that were never fully synced.
+ *
+ * It is a safety net — every change already queues a snapshot via
+ * syncOrderToCloud — and must stay cheap as history grows:
+ * - `full: false` (every few minutes) checks orders from the last
+ *   RECONCILE_RECENT_DAYS plus older ones the cloud never confirmed and that
+ *   have no snapshot waiting; `full: true` (at start-up and daily) checks all.
+ * - The unsent snapshots and last-pushed hashes are loaded once per run, not
+ *   looked up per order (that scanned the whole outbox for every order and
+ *   froze the POS once history and an offline outbox grew).
+ * - Work runs in small batches, one transaction each, handing the event loop
+ *   back between them so billing and the kitchen screens never stall.
  */
-export function reconcileOrderSnapshots(): number {
-  const orderIds = db.select({ id: schema.orders.id }).from(schema.orders).all();
-  let queued = 0;
-  for (const { id } of orderIds) {
-    try {
-      if (queueOrderSnapshot(id)) queued++;
-    } catch (err) {
-      console.warn(`[OrderSync] Reconcile failed for order ${id}:`, err);
+export const RECONCILE_RECENT_DAYS = 7;
+
+export async function reconcileOrderSnapshots(
+  batchSize = 50,
+  { full = true }: { full?: boolean } = {}
+): Promise<number> {
+  if (reconcileRunning) return 0; // a slow run must not overlap the next one
+  reconcileRunning = true;
+  try {
+    // Unsent snapshots, read a page at a time and kept as (event id, hash) only:
+    // while the internet is down this can be every order the shop ever took.
+    const pendingByOrder = new Map<string, { id: string; hash: string | null }>();
+    const PAGE = 2000;
+    for (let afterRowid = 0; ; ) {
+      const rows = db
+        .select({ rowid: sql<number>`rowid`, id: schema.syncOutbox.id, payload: schema.syncOutbox.payload })
+        .from(schema.syncOutbox)
+        .where(
+          and(
+            sql`rowid > ${afterRowid}`,
+            eq(schema.syncOutbox.eventType, ORDER_SNAPSHOT_EVENT),
+            inArray(schema.syncOutbox.status, ["PENDING", "FAILED"])
+          )
+        )
+        .orderBy(sql`rowid`)
+        .limit(PAGE)
+        .all();
+      for (const row of rows) {
+        const orderId = ORDER_ID_PREFIX.exec(row.payload)?.[1];
+        if (orderId) pendingByOrder.set(orderId, { id: row.id, hash: snapshotHashOf(row.payload) });
+      }
+      if (rows.length < PAGE) break;
+      afterRowid = rows[rows.length - 1]!.rowid;
+      await yieldToPos();
     }
+
+    const pushedByOrder = new Map<string, string>();
+    const pushedRows = db
+      .select({ id: schema.syncMeta.id, hash: schema.syncMeta.lastSyncTimestamp })
+      .from(schema.syncMeta)
+      .where(like(schema.syncMeta.id, `${HASH_KEY_PREFIX}%`))
+      .all();
+    for (const row of pushedRows) {
+      if (row.hash) pushedByOrder.set(row.id.slice(HASH_KEY_PREFIX.length), row.hash);
+    }
+
+    const started = Date.now();
+    // Recent sweep: recent orders, plus older ones the cloud never confirmed and
+    // that have no snapshot waiting (a change to an order replaces its waiting
+    // snapshot at once, so those need no re-check while the cloud is away).
+    const since = new Date(Date.now() - RECONCILE_RECENT_DAYS * 86_400_000).toISOString();
+    const orderIds = db
+      .select({ id: schema.orders.id, createdAt: schema.orders.createdAt })
+      .from(schema.orders)
+      .all()
+      .filter((o) => full || o.createdAt >= since || (!pushedByOrder.has(o.id) && !pendingByOrder.has(o.id)));
+    let queued = 0;
+    for (let i = 0; i < orderIds.length; i += batchSize) {
+      // One transaction per batch: one disk commit instead of one per queued snapshot
+      atomic(() => {
+        for (const { id } of orderIds.slice(i, i + batchSize)) {
+          try {
+            const snapshot = buildOrderSnapshot(id);
+            if (snapshot && queueIfChanged(snapshot, pendingByOrder.get(id), () => pushedByOrder.get(id) ?? null, false)) {
+              queued++;
+            }
+          } catch (err) {
+            console.warn(`[OrderSync] Reconcile failed for order ${id}:`, err);
+          }
+        }
+      });
+      if (i + batchSize < orderIds.length) await yieldToPos();
+    }
+    const seconds = ((Date.now() - started) / 1000).toFixed(1);
+    if (queued > 0 || Date.now() - started > 5000) {
+      console.log(
+        `[OrderSync] ${full ? "Full" : "Recent"} sweep: ${orderIds.length} order(s) in ${seconds}s, queued ${queued} snapshot(s)`
+      );
+    }
+    return queued;
+  } finally {
+    reconcileRunning = false;
   }
-  if (queued > 0) {
-    console.log(`[OrderSync] Queued ${queued} order snapshot(s) for cloud sync`);
-  }
-  return queued;
 }
 
 /**
@@ -259,7 +379,7 @@ export function suppressOrderSnapshot(orderId: string): void {
       and(
         eq(schema.syncOutbox.eventType, ORDER_SNAPSHOT_EVENT),
         inArray(schema.syncOutbox.status, ["PENDING", "FAILED"]),
-        like(schema.syncOutbox.payload, `{"orderId":"${orderId}"%`)
+        isSnapshotOf(orderId)
       )
     )
     .run();

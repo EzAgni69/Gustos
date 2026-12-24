@@ -129,3 +129,22 @@
     @apply font-sans;
     }
 }
+/* Printing a bill from the Orders page: the bill, not the page behind it */
+@media print {
+  body:has(#invoice-preview) > :not(:has(#invoice-preview)),
+  [data-slot="dialog-overlay"] {
+    display: none !important;
+  }
+  [data-slot="dialog-content"]:has(#invoice-preview) {
+    position: static !important;
+    transform: none !important;
+    translate: none !important;
+    max-width: none !important;
+    max-height: none !important;
+    overflow: visible !important;
+    box-shadow: none !important;
+  }
+  [data-slot="dialog-content"]:has(#invoice-preview) > :not(#invoice-preview) {
+    display: none !important;
+  }
+}

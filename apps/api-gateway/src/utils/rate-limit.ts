@@ -7,6 +7,7 @@
  * gateway instance; put a shared limiter at the edge when scaling out.
  */
 
+import { clientIp } from "./client-ip.js";
 import type { FastifyReply, FastifyRequest } from "fastify";
 
 interface Bucket {
@@ -37,6 +38,12 @@ export function createRateLimiter(options: { name: string; max: number; windowMs
     return bucket.count > options.max ? Math.ceil((bucket.resetAt - now) / 1000) : 0;
   }
 
+  /** Take one hit back, e.g. when it turned out to be a correct password. */
+  function undo(key: string): void {
+    const bucket = buckets.get(key);
+    if (bucket && bucket.count > 0) bucket.count--;
+  }
+
   /** Forget a key (e.g. after a successful login). */
   function reset(key: string): void {
     buckets.delete(key);
@@ -44,7 +51,7 @@ export function createRateLimiter(options: { name: string; max: number; windowMs
 
   /** Fastify preHandler limiting by client IP. */
   async function byIp(request: FastifyRequest, reply: FastifyReply) {
-    const wait = hit(`${options.name}:${request.ip}`);
+    const wait = hit(`${options.name}:${clientIp(request)}`);
     if (wait > 0) {
       return reply
         .header("Retry-After", String(wait))
@@ -53,5 +60,5 @@ export function createRateLimiter(options: { name: string; max: number; windowMs
     }
   }
 
-  return { hit, reset, byIp };
+  return { hit, undo, reset, byIp };
 }

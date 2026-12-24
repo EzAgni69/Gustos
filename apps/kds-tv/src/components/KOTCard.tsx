@@ -9,6 +9,7 @@
  * - Border color animates with timer status
  */
 
+import type { BumpResult } from "../hooks/useSocket";
 import { useState, useCallback } from "react";
 import type { KDSKot, HoldStatus } from "../types";
 import { getTimerStatus, formatElapsed } from "../types";
@@ -18,7 +19,7 @@ import { classify, classifyRequest, getTicketAlert, sortByUrgency, TIER_ICON } f
 interface KOTCardProps {
   kot: KDSKot;
   elapsedSeconds: number;
-  onMarkReady: (kotId: string) => void;
+  onMarkReady: (kotId: string) => Promise<BumpResult> | void;
   onMarkInProgress: (kotId: string) => void;
   holdStatus?: HoldStatus;
 }
@@ -32,6 +33,8 @@ export function KOTCard({
 }: KOTCardProps) {
   const [isMarking, setIsMarking] = useState(false);
   const [isFadingOut, setIsFadingOut] = useState(false);
+  // READY tapped while the POS was unreachable: saved, sent on reconnect
+  const [isQueued, setIsQueued] = useState(false);
   const [readyCounts, setReadyCounts] = useState<Record<number, number>>({});
 
   // Allergy / dietary alert across items still to be cooked
@@ -73,11 +76,16 @@ export function KOTCard({
   }, []);
 
   const handleMarkReady = useCallback(async () => {
-    if (isMarking || isReady) return;
+    if (isMarking || isReady || isQueued) return;
     setIsMarking(true);
-    await onMarkReady(kot.kotId);
+    const result = await onMarkReady(kot.kotId);
+    if (result === "queued") {
+      setIsMarking(false);
+      setIsQueued(true);
+      return;
+    }
     setIsFadingOut(true);
-  }, [kot.kotId, isMarking, isReady, onMarkReady]);
+  }, [kot.kotId, isMarking, isReady, isQueued, onMarkReady]);
 
   const handleMarkInProgress = useCallback(async () => {
     if (kot.status !== "PENDING") return;
@@ -86,7 +94,7 @@ export function KOTCard({
 
   return (
     <div
-      className={`kot-card ${timerStatus} ${isFadingOut ? "fade-out" : ""} ${isReady ? "is-ready" : ""} ${holdStatus === "HOLD" ? "kot-held" : ""} ${kot.isRush ? "kot-rush" : ""}`}
+      className={`kot-card ${timerStatus} ${isFadingOut ? "fade-out" : ""} ${isQueued ? "is-queued" : ""} ${isReady ? "is-ready" : ""} ${holdStatus === "HOLD" ? "kot-held" : ""} ${kot.isRush ? "kot-rush" : ""}`}
       id={`kot-${kot.kotId}`}
     >
       {/* ─── Rush Banner ─── */}
@@ -169,7 +177,16 @@ export function KOTCard({
             <div
               key={idx}
               className={`kot-item ${isItemReady ? "kot-item-done" : ""}`}
-              onClick={() => incrementItemReady(idx, item.quantity)}
+              onClick={(e) => {
+                // The box marks the whole line; the rest of the row counts one portion.
+                // One handler for both: on TVs every element with its own click
+                // handler becomes an extra remote stop.
+                if ((e.target as HTMLElement).closest(".kot-item-checkbox-wrapper")) {
+                  toggleAllItemReady(idx, item.quantity);
+                } else {
+                  incrementItemReady(idx, item.quantity);
+                }
+              }}
               role="button"
               tabIndex={0}
               onKeyDown={(e) => {
@@ -180,17 +197,12 @@ export function KOTCard({
               }}
             >
               <div className="kot-item-main">
-                <label
+                <span
                   className="kot-item-checkbox-wrapper"
-                  onClick={(e) => e.stopPropagation()}
+                  role="checkbox"
+                  aria-checked={isItemReady}
+                  aria-label={`Mark ${item.name} ready`}
                 >
-                  <input
-                    type="checkbox"
-                    className="kot-item-checkbox-input"
-                    checked={isItemReady}
-                    onChange={() => toggleAllItemReady(idx, item.quantity)}
-                    aria-label={`Mark ${item.name} ready`}
-                  />
                   <span className="kot-item-custom-checkbox">
                     {isItemReady && <span className="kot-checkmark">✓</span>}
                     {!isItemReady && readyCount > 0 && (
@@ -199,7 +211,7 @@ export function KOTCard({
                       </span>
                     )}
                   </span>
-                </label>
+                </span>
                 <span className="kot-item-qty">{displayQty}×</span>
                 <span className="kot-item-name">{cleanName}</span>
                 {variant && (
@@ -252,10 +264,10 @@ export function KOTCard({
         <button
           className={`kot-btn kot-btn-ready ${isMarking ? "marking" : ""} ${allItemsReady ? "all-ready" : ""} ${holdStatus === "HOLD" ? "kot-btn-held" : ""}`}
           onClick={handleMarkReady}
-          disabled={isMarking || isReady}
+          disabled={isMarking || isReady || isQueued}
           id={`btn-ready-${kot.kotId}`}
         >
-          {isMarking ? "Marking..." : allItemsReady ? "COMPLETE ALL ✓" : "READY ✓"}
+          {isQueued ? "SAVED ✓ · SENDS WHEN ONLINE" : isMarking ? "Marking..." : allItemsReady ? "COMPLETE ALL ✓" : "READY ✓"}
         </button>
       </div>
 

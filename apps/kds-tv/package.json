@@ -12,15 +12,12 @@
     "clean": "rm -rf dist .turbo"
   },
   "dependencies": {
-    "@capacitor/android": "^8.5.2",
-    "@capacitor/core": "^8.5.2",
     "@gusto/api-contracts": "workspace:*",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "socket.io-client": "^4.8.0"
   },
   "devDependencies": {
-    "@capacitor/cli": "^8.5.2",
     "@gusto/eslint-config": "workspace:*",
     "@gusto/tsconfig": "workspace:*",
     "@types/react": "^19.0.0",

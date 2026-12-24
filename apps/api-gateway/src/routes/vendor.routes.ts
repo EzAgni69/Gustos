@@ -18,6 +18,7 @@ import * as cloudSchema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
 import { getOrganizationId, requireMinRole } from "../middleware/auth.js";
 import { success, error } from "../utils/response.js";
+import { requireAllBranches } from "../utils/branch-scope.js";
 
 export async function vendorRoutes(fastify: FastifyInstance) {
   fastify.addHook("preHandler", fastify.authenticate);
@@ -91,6 +92,8 @@ export async function vendorRoutes(fastify: FastifyInstance) {
     "/api/v1/vendors/:id",
     { preHandler: [requireMinRole("MANAGER")] },
     async (request, reply) => {
+      // Vendors are shared by every branch: owner / head office only
+      if (requireAllBranches(request, reply)) return;
       const { id } = request.params as { id: string };
       const orgId = getOrganizationId(request);
       const body = updateVendorSchema.parse(request.body);
@@ -127,6 +130,8 @@ export async function vendorRoutes(fastify: FastifyInstance) {
     "/api/v1/vendors/:id",
     { preHandler: [requireMinRole("MANAGER")] },
     async (request, reply) => {
+      // Vendors are shared by every branch: owner / head office only
+      if (requireAllBranches(request, reply)) return;
       const { id } = request.params as { id: string };
       const orgId = getOrganizationId(request);
 

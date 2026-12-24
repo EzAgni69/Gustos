@@ -4,8 +4,8 @@
  * Dining table management — status updates and transfers.
  */
 
-import { Router } from "express";
-import { eq, and, desc, notInArray } from "drizzle-orm";
+import { Router, type Request, type Response } from "express";
+import { eq, and, desc, inArray, notInArray } from "drizzle-orm";
 import * as schema from "@gusto/db-schema/local";
 import { db } from "../db/index.js";
 import {
@@ -14,7 +14,16 @@ import {
   emitTableMerged,
   emitOrderUpdated,
 } from "../socket/events.js";
-import { mergeOrders, getOrderById } from "../services/order.service.js";
+import {
+  mergeOrders,
+  getOrderById,
+  hasLiveItems,
+  closeEmptyOrdersOnTable,
+  openOrdersOnTable,
+  settleTableAfter,
+  OPEN_STATUSES,
+} from "../services/order.service.js";
+import { optionalText } from "../utils/input.js";
 import { atomic } from "../db/tx.js";
 import { queueSyncEvent } from "../services/sync.service.js";
 import { v4 as uuid } from "uuid";
@@ -45,6 +54,20 @@ function notifyCloudTable(table: { id: string; name: string; outletId: string },
   });
 }
 
+/** Two table ids from a request body, or null after answering 400. */
+function readTableIds(req: Request, res: Response, first: string, second: string): [string, string] | null {
+  const a = req.body?.[first];
+  const b = req.body?.[second];
+  if (typeof a === "string" && a && typeof b === "string" && b) return [a, b];
+  res.status(400).json({ success: false, message: `${first} and ${second} are required` });
+  return null;
+}
+
+const isOpen = (orderId: string | null) => {
+  const order = orderId ? db.select().from(schema.orders).where(eq(schema.orders.id, orderId)).get() : undefined;
+  return !!order && OPEN_STATUSES.includes(order.status);
+};
+
 const router = Router();
 
 /**
@@ -59,60 +82,30 @@ router.get("/", (_req, res) => {
       .orderBy(schema.diningTables.sortOrder)
       .all();
 
-    // Enrich with current order info if occupied
+    // Every open bill in one go: this list is refreshed by every device after every change
+    const open = db
+      .select()
+      .from(schema.orders)
+      .where(inArray(schema.orders.status, OPEN_STATUSES))
+      .orderBy(desc(schema.orders.createdAt))
+      .all();
+    // A draft without items is only a tapped table, not a bill
+    const drafts = open.filter((o) => o.status === "DRAFT").map((o) => o.id);
+    const started = new Set<string>();
+    for (let i = 0; i < drafts.length; i += 500) {
+      db.selectDistinct({ id: schema.orderItems.orderId })
+        .from(schema.orderItems)
+        .where(inArray(schema.orderItems.orderId, drafts.slice(i, i + 500)))
+        .all()
+        .forEach((r) => started.add(r.id));
+    }
+    const bills = open.filter((o) => o.status !== "DRAFT" || started.has(o.id));
+    const billById = new Map(bills.map((o) => [o.id, o]));
+    const newestOnTable = new Map<string, (typeof bills)[number]>();
+    for (const o of bills) if (o.tableId && !newestOnTable.has(o.tableId)) newestOnTable.set(o.tableId, o);
+
     const enriched = tables.map((table) => {
-      let order: any = null;
-      if (table.currentOrderId) {
-        order = db
-          .select()
-          .from(schema.orders)
-          .where(eq(schema.orders.id, table.currentOrderId))
-          .get();
-
-        if (order && (order.status === "COMPLETED" || order.status === "CANCELLED" || order.status === "MERGED")) {
-          order = null;
-        } else if (order && order.status === "DRAFT") {
-          const hasItems = db
-            .select()
-            .from(schema.orderItems)
-            .where(eq(schema.orderItems.orderId, order.id))
-            .get();
-          if (!hasItems) {
-            order = null;
-          }
-        }
-      }
-
-      // Fallback: check for active order on this table
-      if (!order) {
-        const candidateOrder = db
-          .select()
-          .from(schema.orders)
-          .where(
-            and(
-              eq(schema.orders.tableId, table.id),
-              notInArray(schema.orders.status, ["COMPLETED", "CANCELLED", "MERGED"])
-            )
-          )
-          .orderBy(desc(schema.orders.createdAt))
-          .get();
-
-        if (candidateOrder) {
-          // If candidate is a DRAFT, ensure it actually has order items
-          if (candidateOrder.status === "DRAFT") {
-            const hasItems = db
-              .select()
-              .from(schema.orderItems)
-              .where(eq(schema.orderItems.orderId, candidateOrder.id))
-              .get();
-            if (hasItems) {
-              order = candidateOrder;
-            }
-          } else {
-            order = candidateOrder;
-          }
-        }
-      }
+      const order = (table.currentOrderId ? billById.get(table.currentOrderId) : undefined) ?? newestOnTable.get(table.id) ?? null;
 
       const activeStatus = order
         ? (table.status === "AVAILABLE" || table.status === "VACANT" ? "OCCUPIED" : table.status)
@@ -257,15 +250,26 @@ router.patch("/:id/status", (req, res) => {
     return;
   }
 
-  const updateData: Record<string, unknown> = { status };
-  if (status === "AVAILABLE") {
-    updateData.currentOrderId = null;
+  if (status !== "OCCUPIED") {
+    const unpaid = openOrdersOnTable(id!).find((o) => hasLiveItems(o.id));
+    if (unpaid) {
+      res.status(409).json({
+        success: false,
+        message: `${table.name} has an unpaid bill (${unpaid.orderNumber}). Take the payment, move it or cancel it first.`,
+      });
+      return;
+    }
   }
 
-  db.update(schema.diningTables)
-    .set(updateData as { status: string; currentOrderId?: string | null })
-    .where(eq(schema.diningTables.id, id!))
-    .run();
+  atomic(() => {
+    if (status !== "OCCUPIED") {
+      settleTableAfter({ id: "", tableId: id!, organizationId: ORGANIZATION_ID, outletId: table.outletId }, req.currentUser?.id, { closeEmpty: true });
+    }
+    db.update(schema.diningTables)
+      .set({ status, ...(status !== "OCCUPIED" ? { currentOrderId: null } : {}) })
+      .where(eq(schema.diningTables.id, id!))
+      .run();
+  });
 
   const updatedTable = db.select().from(schema.diningTables).where(eq(schema.diningTables.id, id!)).get();
   emitTableStatusChanged({ tableId: id, tableName: updatedTable?.name, status });
@@ -283,10 +287,9 @@ router.patch("/:id/status", (req, res) => {
  * Transfer order from one table to another.
  */
 router.post("/transfer", (req, res) => {
-  const { fromTableId, toTableId } = req.body as {
-    fromTableId: string;
-    toTableId: string;
-  };
+  const ids = readTableIds(req, res, "fromTableId", "toTableId");
+  if (!ids) return;
+  const [fromTableId, toTableId] = ids;
 
   const fromTable = db
     .select()
@@ -310,7 +313,7 @@ router.post("/transfer", (req, res) => {
     return;
   }
 
-  if (toTable.status !== "AVAILABLE" || toTable.currentOrderId) {
+  if (toTable.status !== "AVAILABLE" || toTable.currentOrderId || openOrdersOnTable(toTableId).some((o) => hasLiveItems(o.id))) {
     res.status(400).json({ success: false, message: "Target table is not available" });
     return;
   }
@@ -324,6 +327,7 @@ router.post("/transfer", (req, res) => {
 
   try {
     atomic(() => {
+      closeEmptyOrdersOnTable(toTableId, orderId, req.currentUser?.id);
       // Move order to new table
       db.update(schema.orders)
         .set({ tableId: toTableId, updatedAt: new Date().toISOString() })
@@ -331,10 +335,7 @@ router.post("/transfer", (req, res) => {
         .run();
 
       // Update table statuses
-      db.update(schema.diningTables)
-        .set({ status: "AVAILABLE", currentOrderId: null })
-        .where(eq(schema.diningTables.id, fromTableId))
-        .run();
+      settleTableAfter({ ...order, tableId: fromTableId }, req.currentUser?.id);
 
       db.update(schema.diningTables)
         .set({ status: "OCCUPIED", currentOrderId: orderId })
@@ -352,10 +353,8 @@ router.post("/transfer", (req, res) => {
         })
         .run();
 
-      notifyCloudTable(fromTable, "AVAILABLE");
       notifyCloudTable(toTable, "OCCUPIED", orderId);
 
-      emitTableStatusChanged({ tableId: fromTableId, tableName: fromTable.name, status: "AVAILABLE" });
       emitTableStatusChanged({ tableId: toTableId, tableName: toTable.name, status: "OCCUPIED", orderId });
       emitOrderUpdated({ type: "TABLE_TRANSFERRED", orderId });
     });
@@ -377,10 +376,9 @@ router.post("/transfer", (req, res) => {
  */
 router.post("/swap", (req, res) => {
   try {
-    const { tableAId, tableBId } = req.body as {
-      tableAId: string;
-      tableBId: string;
-    };
+    const ids = readTableIds(req, res, "tableAId", "tableBId");
+    if (!ids) return;
+    const [tableAId, tableBId] = ids;
 
     const tableA = db.select().from(schema.diningTables).where(eq(schema.diningTables.id, tableAId)).get();
     const tableB = db.select().from(schema.diningTables).where(eq(schema.diningTables.id, tableBId)).get();
@@ -390,7 +388,7 @@ router.post("/swap", (req, res) => {
       return;
     }
 
-    if (!tableA.currentOrderId || !tableB.currentOrderId) {
+    if (!tableA.currentOrderId || !tableB.currentOrderId || !isOpen(tableA.currentOrderId) || !isOpen(tableB.currentOrderId)) {
       res.status(400).json({ success: false, message: "Both tables must have active orders to swap" });
       return;
     }
@@ -418,12 +416,12 @@ router.post("/swap", (req, res) => {
 
       // Swap table currentOrderId references
       db.update(schema.diningTables)
-        .set({ currentOrderId: orderBId })
+        .set({ currentOrderId: orderBId, status: tableB.status })
         .where(eq(schema.diningTables.id, tableAId))
         .run();
 
       db.update(schema.diningTables)
-        .set({ currentOrderId: orderAId })
+        .set({ currentOrderId: orderAId, status: tableA.status })
         .where(eq(schema.diningTables.id, tableBId))
         .run();
 
@@ -434,6 +432,8 @@ router.post("/swap", (req, res) => {
         tableBName: tableB.name,
         orderAId,
         orderBId,
+        statusA: tableB.status,
+        statusB: tableA.status,
       });
       // Mirror both orders (new table) to the Cloud ERP
       emitOrderUpdated({ type: "TABLE_SWAPPED", orderId: orderAId });
@@ -457,10 +457,9 @@ router.post("/swap", (req, res) => {
  */
 router.post("/merge", (req, res) => {
   try {
-    const { sourceTableId, targetTableId } = req.body as {
-      sourceTableId: string;
-      targetTableId: string;
-    };
+    const ids = readTableIds(req, res, "sourceTableId", "targetTableId");
+    if (!ids) return;
+    const [sourceTableId, targetTableId] = ids;
 
     const sourceTable = db.select().from(schema.diningTables).where(eq(schema.diningTables.id, sourceTableId)).get();
     const targetTable = db.select().from(schema.diningTables).where(eq(schema.diningTables.id, targetTableId)).get();
@@ -675,7 +674,9 @@ router.put("/reservations/:id", (req, res) => {
 
   let updatedTime: string;
   let updatedDur: number;
+  let updatedName = existingRes.customerName;
   try {
+    if (customerName !== undefined) updatedName = optionalText(customerName, "customerName", 120) ?? null;
     const window = parseReservationWindow(
       reservationTime ?? existingRes.reservationTime,
       durationMins ?? existingRes.durationMins
@@ -714,7 +715,7 @@ router.put("/reservations/:id", (req, res) => {
 
   db.update(schema.tableReservations)
     .set({
-      customerName: customerName !== undefined ? customerName : existingRes.customerName,
+      customerName: updatedName,
       reservationTime: updatedTime,
       durationMins: updatedDur,
       status: currentStatus,

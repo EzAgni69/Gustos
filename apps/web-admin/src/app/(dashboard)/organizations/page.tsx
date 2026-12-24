@@ -4,7 +4,6 @@ import { useToast } from "@/lib/toast";
 
 import { useEffect, useState } from "react";
 import { useForm } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import {
   Card,
@@ -39,11 +38,14 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Building2, MoreHorizontal, Loader2, Edit } from "lucide-react";
+import { formResolver } from "@/lib/form";
+import { useFormRefused } from "@/lib/use-form-refused";
 import { apiFetch } from "@/lib/api-client";
 import { type Organization, updateOrganizationSchema, type UpdateOrganization } from "@gusto/api-contracts";
 
 export default function OrganizationsPage() {
   const { toast } = useToast();
+  const refused = useFormRefused();
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -54,7 +56,7 @@ export default function OrganizationsPage() {
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const form = useForm<UpdateOrganization>({
-    resolver: zodResolver(updateOrganizationSchema) as any,
+    resolver: formResolver(updateOrganizationSchema),
     defaultValues: {
       name: "",
       gstNumber: "",
@@ -141,7 +143,7 @@ export default function OrganizationsPage() {
 
       <Dialog open={isEditModalOpen} onOpenChange={setIsEditModalOpen}>
         <DialogContent className="sm:max-w-[425px]">
-          <form onSubmit={form.handleSubmit(handleUpdateOrganization)}>
+          <form onSubmit={form.handleSubmit(handleUpdateOrganization, refused)}>
             <DialogHeader>
               <DialogTitle>Edit Organization</DialogTitle>
               <DialogDescription>

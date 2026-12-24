@@ -37,7 +37,8 @@ import { db } from "../db/index.js";
 import { getOrganizationId, requireMinRole } from "../middleware/auth.js";
 import { success, paginated, error } from "../utils/response.js";
 import { inBranch } from "../utils/branch-scope.js";
-import { moveStock } from "../utils/stock.js";
+import { lockStock, moveStock } from "../utils/stock.js";
+import { requireOpenOutlet, requireOutlet } from "../utils/outlets.js";
 
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 const round3 = (n: number) => Math.round((n + Number.EPSILON) * 1000) / 1000;
@@ -47,13 +48,6 @@ function documentNumber(prefix: "PO" | "GRN"): string {
   const d = new Date();
   const date = `${String(d.getFullYear()).slice(2)}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
   return `${prefix}-${date}-${randomBytes(3).toString("hex").toUpperCase()}`;
-}
-
-async function outletInOrg(orgId: string, outletId: string) {
-  return db.query.outlets.findFirst({
-    where: and(eq(schema.outlets.id, outletId), eq(schema.outlets.organizationId, orgId)),
-    columns: { id: true, name: true },
-  });
 }
 
 async function vendorInOrg(orgId: string, vendorId: string) {
@@ -161,7 +155,7 @@ export async function procurementRoutes(fastify: FastifyInstance) {
         .innerJoin(schema.vendors, eq(schema.vendors.id, schema.purchaseOrders.vendorId))
         .innerJoin(schema.outlets, eq(schema.outlets.id, schema.purchaseOrders.outletId))
         .where(where)
-        .orderBy(desc(schema.purchaseOrders.createdAt))
+        .orderBy(desc(schema.purchaseOrders.createdAt), desc(schema.purchaseOrders.id))
         .limit(query.limit)
         .offset((query.page - 1) * query.limit),
       db.select({ count: count() }).from(schema.purchaseOrders).where(where),
@@ -187,9 +181,7 @@ export async function procurementRoutes(fastify: FastifyInstance) {
     const orgId = getOrganizationId(request);
     const body = createPurchaseOrderSchema.parse(request.body);
 
-    if (!(await outletInOrg(orgId, body.outletId))) {
-      return reply.status(400).send(error("Outlet not found in your organization"));
-    }
+    await requireOpenOutlet(orgId, body.outletId);
     if (!(await vendorInOrg(orgId, body.vendorId))) {
       return reply.status(400).send(error("Vendor not found in your organization"));
     }
@@ -390,7 +382,7 @@ export async function procurementRoutes(fastify: FastifyInstance) {
         .leftJoin(schema.purchaseOrders, eq(schema.purchaseOrders.id, schema.goodsReceivedNotes.purchaseOrderId))
         .leftJoin(schema.vendors, eq(schema.vendors.id, schema.purchaseOrders.vendorId))
         .where(where)
-        .orderBy(desc(schema.goodsReceivedNotes.receivedDate))
+        .orderBy(desc(schema.goodsReceivedNotes.receivedDate), desc(schema.goodsReceivedNotes.id))
         .limit(query.limit)
         .offset((query.page - 1) * query.limit),
       db.select({ count: count() }).from(schema.goodsReceivedNotes).where(where),
@@ -468,9 +460,8 @@ export async function procurementRoutes(fastify: FastifyInstance) {
     const orgId = getOrganizationId(request);
     const body = createGrnSchema.parse(request.body);
 
-    if (!(await outletInOrg(orgId, body.outletId))) {
-      return reply.status(400).send(error("Outlet not found in your organization"));
-    }
+    // Goods already on their way may still arrive at a branch that just closed
+    await requireOutlet(orgId, body.outletId);
     const itemIds = body.items.map((i) => i.inventoryItemId);
     if (hasDuplicates(itemIds)) {
       return reply.status(400).send(error("Each material may appear only once on a goods received note"));
@@ -544,6 +535,8 @@ export async function procurementRoutes(fastify: FastifyInstance) {
           })
           .returning({ id: schema.goodsReceivedNotes.id });
 
+        // Two deliveries with the same materials in a different order must not deadlock
+        await lockStock(tx, orgId, itemIds.map((inventoryItemId) => ({ outletId: body.outletId, inventoryItemId })));
         for (const item of body.items) {
           const quantity = round3(item.receivedQuantity);
           const unitPrice = round2(item.unitPrice);

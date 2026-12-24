@@ -25,6 +25,7 @@
 
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { db } from "../db.js";
+import { publish } from "../redis.js";
 import * as schema from "@gusto/db-schema/cloud";
 
 export interface StockMovement {
@@ -43,18 +44,13 @@ export interface ReconcileResult {
   warnings: string[];
 }
 
-interface Publisher {
-  publish(channel: string, message: string): Promise<unknown>;
-}
-
 /** Quantities are stored to 3 decimals; ignore differences below that. */
 const EPSILON = 0.0005;
 const round3 = (n: number) => Math.round(n * 1000) / 1000;
 
 export async function reconcileInventoryForOrder(
   orderId: string,
-  organizationId: string,
-  pubClient?: Publisher
+  organizationId: string
 ): Promise<ReconcileResult> {
   const warnings: string[] = [];
 
@@ -117,7 +113,8 @@ export async function reconcileInventoryForOrder(
     // ── Apply only the difference ──
     const movements: StockMovement[] = [];
     const itemIds = new Set([...desired.keys(), ...bookedNet.keys()]);
-    for (const inventoryItemId of itemIds) {
+    // Always in the same order: two orders sharing ingredients must not deadlock
+    for (const inventoryItemId of [...itemIds].sort()) {
       const target = -(desired.get(inventoryItemId) ?? 0); // consumption is a negative movement
       const delta = round3(target - (bookedNet.get(inventoryItemId) ?? 0));
       if (Math.abs(delta) < EPSILON) continue;
@@ -187,26 +184,14 @@ export async function reconcileInventoryForOrder(
   });
 
   // Alerts go out only after the stock change is committed
-  if (pubClient && result.applied) {
-    for (const m of result.movements.filter((x) => x.lowStock)) {
-      pubClient
-        .publish(
-          "sync-events",
-          JSON.stringify({
-            eventType: "LOW_STOCK_ALERT",
-            organizationId,
-            outletId: result.outletId,
-            payload: {
-              inventoryItemId: m.inventoryItemId,
-              name: m.inventoryItemName,
-              currentStock: m.balanceAfter,
-              orderId,
-              message: `Low stock: ${m.inventoryItemName} is at ${m.balanceAfter.toFixed(1)}`,
-            },
-          })
-        )
-        .catch((err: unknown) => console.error("[Inventory] Failed to publish low-stock alert:", err));
-    }
+  for (const m of result.movements.filter((x) => x.lowStock)) {
+    publish("LOW_STOCK_ALERT", organizationId, result.outletId, {
+      inventoryItemId: m.inventoryItemId,
+      name: m.inventoryItemName,
+      currentStock: m.balanceAfter,
+      orderId,
+      message: `Low stock: ${m.inventoryItemName} is at ${m.balanceAfter.toFixed(1)}`,
+    });
   }
 
   for (const warning of warnings) console.warn(`[Inventory] ${warning}`);

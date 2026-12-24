@@ -15,6 +15,8 @@ import cors from "cors";
 import { createServer } from "http";
 import { Server as SocketIOServer } from "socket.io";
 import { initializeDatabase, sqlite } from "./db/index.js";
+import { backupClosedDatabase, backupDatabase } from "./db/safety.js";
+import { isInternalMessage } from "./utils/input.js";
 import { initSocketEvents } from "./socket/events.js";
 import { authMiddleware } from "./middleware/auth.js";
 
@@ -72,6 +74,18 @@ app.use((req, _res, next) => {
   if (!req.body || typeof req.body !== "object") req.body = {};
   next();
 });
+// Database and programming messages go to the log, not to the cashier's screen
+app.use((req, res, next) => {
+  const send = res.json.bind(res);
+  res.json = (body: any) => {
+    if (body?.success === false && isInternalMessage(body.message)) {
+      console.error(`[Error] ${req.method} ${req.originalUrl.slice(0, 200)}: ${String(body.message).slice(0, 500)}`);
+      body = { ...body, message: "That could not be done. Check what was entered and try again." };
+    }
+    return send(body);
+  };
+  next();
+});
 app.use(authMiddleware);
 
 // ─── Health Check ───
@@ -86,6 +100,9 @@ app.get("/health", (_req, res) => {
     status: database === "ok" ? "ok" : "degraded",
     service: "gusto-pos-local-server",
     version: SERVER_VERSION,
+    // Which branch this POS belongs to: the KDS TV app only re-connects to a
+    // POS of its own branch when it searches the network for a moved POS.
+    outletId: process.env.OUTLET_ID || null,
     database,
     uptimeSeconds: Math.round(process.uptime()),
     timestamp: new Date().toISOString(),
@@ -315,10 +332,14 @@ httpServer.listen(PORT as number, "0.0.0.0", () => {
 
   // Order snapshot reconciliation — keeps Cloud ERP orders (items, totals, status)
   // identical to local orders and backfills any history that never synced.
+  // Every 5 minutes recent orders; every order at start-up and once a day.
+  let lastFullReconcile = 0;
   const reconcileOrders = async () => {
     try {
       const { reconcileOrderSnapshots } = await import("./services/order-sync.service.js");
-      if (reconcileOrderSnapshots() > 0) {
+      const full = Date.now() - lastFullReconcile > 24 * 3_600_000;
+      if (full) lastFullReconcile = Date.now();
+      if ((await reconcileOrderSnapshots(undefined, { full })) > 0) {
         const { pushToCloud } = await import("./services/sync.service.js");
         await pushToCloud();
       }
@@ -326,8 +347,12 @@ httpServer.listen(PORT as number, "0.0.0.0", () => {
       console.warn("[OrderSync] Reconcile error:", err instanceof Error ? err.message : err);
     }
   };
-  timers.push(setTimeout(reconcileOrders, 10_000));
-  timers.push(setInterval(reconcileOrders, 300_000)); // Every 5 minutes
+  // Nothing to reconcile with when cloud sync is off (snapshots would only pile
+  // up in the outbox); the start-up full sweep backfills once it is turned on.
+  if (process.env.CLOUD_SYNC_ENABLED !== "false") {
+    timers.push(setTimeout(reconcileOrders, 10_000));
+    timers.push(setInterval(reconcileOrders, 300_000)); // Every 5 minutes
+  }
 
   // Housekeeping — keep the local database from growing without bound
   const housekeeping = async () => {
@@ -343,6 +368,12 @@ httpServer.listen(PORT as number, "0.0.0.0", () => {
       console.warn("[Housekeeping] Error:", err instanceof Error ? err.message : err);
     }
   };
+  // A second copy of the bills, in case the file or the disk is damaged
+  const backup = () =>
+    void backupDatabase(sqlite).catch((err) => console.error("[Backup] Could not copy the database:", err instanceof Error ? err.message : err));
+  timers.push(setTimeout(backup, Number(process.env.POS_BACKUP_FIRST_MS) || 10 * 60_000));
+  timers.push(setInterval(backup, 2 * 3_600_000)); // Every 2 hours
+
   timers.push(setTimeout(housekeeping, 60_000));
   timers.push(setInterval(housekeeping, 6 * 3_600_000)); // Every 6 hours
 });
@@ -370,10 +401,15 @@ function shutdown(signal: string, exitCode = 0): void {
   stopPrintRetryLoop();
   stopRealtimeUplink();
 
+  let finished = false;
   const finish = () => {
+    if (finished) return;
+    finished = true;
     try {
+      const file = sqlite.name;
       sqlite.pragma("wal_checkpoint(TRUNCATE)");
       sqlite.close();
+      if (exitCode !== 1) backupClosedDatabase(file); // after a crash the last good copies stay as they are
     } catch (err) {
       console.error("[Server] Error closing database:", err);
     }

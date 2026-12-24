@@ -4,7 +4,6 @@ import { useToast } from "@/lib/toast";
 
 import { useEffect, useState } from "react";
 import { useForm } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
 import {
   createCustomerSchema,
   type CreateCustomer,
@@ -56,10 +55,25 @@ import {
   Edit,
   Trash2,
 } from "lucide-react";
+import { useFormRefused } from "@/lib/use-form-refused";
 import { apiFetch } from "@/lib/api-client";
+import { useCurrentUser } from "@/lib/use-current-user";
+import { fetchAll } from "@/lib/fetch-all";
+import { downloadCsv } from "@/lib/csv";
+import { localDay } from "@/lib/day";
+import { formResolver } from "@/lib/form";
+import { useLatest } from "@/lib/use-latest";
+
+interface CustomerTotals {
+  customers: number;
+  loyaltyPoints: number;
+  averageSpend: number;
+}
 
 export default function CustomersPage() {
   const { toast } = useToast();
+  const refused = useFormRefused();
+  const { seesAllBranches } = useCurrentUser();
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -71,7 +85,7 @@ export default function CustomersPage() {
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
 
   const form = useForm<CreateCustomer>({
-    resolver: zodResolver(createCustomerSchema),
+    resolver: formResolver<CreateCustomer>(createCustomerSchema),
     defaultValues: {
       name: "",
       phone: "",
@@ -80,25 +94,44 @@ export default function CustomersPage() {
     },
   });
 
+  const [search, setSearch] = useState("");
+  const startLoad = useLatest();
+  const [totals, setTotals] = useState<CustomerTotals | null>(null);
+  const [exporting, setExporting] = useState(false);
+
+  // Over every customer; the list only holds one page
+  const loadTotals = () =>
+    apiFetch<CustomerTotals>("/customers/summary").then((res) => setTotals(res.success && res.data ? res.data : null));
+  useEffect(() => {
+    void loadTotals();
+  }, []);
+
   const loadCustomers = async () => {
+    const stillWanted = startLoad();
     setLoading(true);
     setError("");
-    const res = await apiFetch<Customer[]>(`/customers?page=${page}&limit=20`);
+    const res = await apiFetch<Customer[]>(
+      `/customers?page=${page}&limit=20${search.trim() ? `&search=${encodeURIComponent(search.trim())}` : ""}`
+    );
+    if (!stillWanted()) return; // a newer search is on its way
 
     if (res.success && res.data) {
       setCustomers(res.data);
-      if ((res as any).pagination) {
-        setTotalPages((res as any).pagination.totalPages);
-      }
+      const pages = Math.max(1, res.pagination?.totalPages ?? 1);
+      setTotalPages(pages);
+      if (page > pages) setPage(pages); // the last customer of the last page was deleted
     } else {
       setError(res.message || "Failed to load customers. Please check your connection.");
     }
     setLoading(false);
   };
 
+  // Typing waits a moment, so not every letter becomes a request
   useEffect(() => {
-    loadCustomers();
-  }, [page]);
+    const timer = setTimeout(loadCustomers, search ? 300 : 0);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page, search]);
 
   const openCreateModal = () => {
     setEditingCustomer(null);
@@ -132,13 +165,13 @@ export default function CustomersPage() {
         body: JSON.stringify({
           name: data.name,
           phone: data.phone,
-          email: data.email || undefined,
-          notes: data.notes || undefined,
+          email: data.email || null,
+          notes: data.notes || null,
         }),
       });
 
       if (res.success && res.data) {
-        setCustomers(customers.map(c => c.id === editingCustomer.id ? res.data! : c));
+        setCustomers((prev) => prev.map(c => c.id === editingCustomer.id ? res.data! : c));
         setIsModalOpen(false);
       } else {
         toast({ title: "Update failed", description: res.message || "Failed to update customer", variant: "error" });
@@ -155,7 +188,9 @@ export default function CustomersPage() {
       });
 
       if (res.success && res.data) {
-        setCustomers([res.data, ...customers]);
+        const created = res.data;
+        setCustomers((prev) => [created, ...prev]);
+        void loadTotals();
         setIsModalOpen(false);
       } else {
         toast({ title: "Creation failed", description: res.message || "Failed to create customer", variant: "error" });
@@ -170,22 +205,31 @@ export default function CustomersPage() {
     
     const res = await apiFetch(`/customers/${id}`, { method: "DELETE" });
     if (res.success) {
-      setCustomers(customers.filter(c => c.id !== id));
+      void loadCustomers();
+      void loadTotals();
     } else {
       toast({ title: "Delete failed", description: res.message || "Failed to delete customer", variant: "error" });
     }
   };
 
-  // Computed stats
-  const totalCustomers = customers.length;
-  const totalLoyaltyPoints = customers.reduce(
-    (acc, c) => acc + c.loyaltyPoints,
-    0
-  );
-  const avgSpend =
-    totalCustomers > 0
-      ? customers.reduce((acc, c) => acc + c.totalSpend, 0) / totalCustomers
-      : 0;
+  const exportCsv = async () => {
+    setExporting(true);
+    const query = search.trim();
+    const res = await fetchAll<Customer>(`/customers${query ? `?search=${encodeURIComponent(query)}` : ""}`);
+    setExporting(false);
+    if (!res.success || !res.data) {
+      toast({ title: "Export failed", description: res.message, variant: "error" });
+      return;
+    }
+    downloadCsv(
+      [
+        ["Name", "Phone", "Email", "Loyalty Points", "Visits", "Total Spend", "Customer Since", "Notes"],
+        ...res.data.map((c) => [c.name, c.phone, c.email, c.loyaltyPoints, c.totalVisits, c.totalSpend, localDay(new Date(c.createdAt)), c.notes]),
+      ],
+      `Customers_${localDay()}.csv`
+    );
+    toast({ title: `${res.data.length.toLocaleString("en-IN")} customers exported`, variant: "success" });
+  };
 
   const timeAgo = (date: Date) => {
     const diff = Date.now() - new Date(date).getTime();
@@ -209,8 +253,8 @@ export default function CustomersPage() {
           </p>
         </div>
         <div className="flex gap-2">
-          <Button variant="outline" className="bg-white">
-            <Download className="w-4 h-4 mr-2" />
+          <Button variant="outline" className="bg-white" onClick={exportCsv} disabled={exporting}>
+            {exporting ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Download className="w-4 h-4 mr-2" />}
             Export CSV
           </Button>
 
@@ -220,7 +264,7 @@ export default function CustomersPage() {
               Add Customer
             </Button>
             <DialogContent className="sm:max-w-[425px]">
-              <form onSubmit={form.handleSubmit(handleSaveCustomer)}>
+              <form onSubmit={form.handleSubmit(handleSaveCustomer, refused)}>
                 <DialogHeader>
                   <DialogTitle>{editingCustomer ? "Edit Customer" : "Add New Customer"}</DialogTitle>
                   <DialogDescription>
@@ -323,7 +367,8 @@ export default function CustomersPage() {
       )}
 
       {/* Summary Cards */}
-      <div className="grid gap-4 grid-cols-3">        <Card className="shadow-xs border-gray-100">
+      <div className="grid gap-4 grid-cols-1 sm:grid-cols-3">
+        <Card className="shadow-xs border-gray-100">
           <CardContent className="pt-5">
             <div className="flex items-center gap-3">
               <div className="p-2 rounded-lg bg-blue-50">
@@ -331,7 +376,7 @@ export default function CustomersPage() {
               </div>
               <div>
                 <p className="text-2xl font-bold text-gray-900">
-                  {totalCustomers}
+                  {totals ? totals.customers.toLocaleString("en-IN") : "–"}
                 </p>
                 <p className="text-xs text-gray-500 font-medium">
                   Total Customers
@@ -348,7 +393,7 @@ export default function CustomersPage() {
               </div>
               <div>
                 <p className="text-2xl font-bold text-gray-900">
-                  {totalLoyaltyPoints.toLocaleString("en-IN")}
+                  {totals ? totals.loyaltyPoints.toLocaleString("en-IN") : "–"}
                 </p>
                 <p className="text-xs text-gray-500 font-medium">
                   Loyalty Points
@@ -365,9 +410,7 @@ export default function CustomersPage() {
               </div>
               <div>
                 <p className="text-2xl font-bold text-gray-900">
-                  ₹{avgSpend.toLocaleString("en-IN", {
-                    maximumFractionDigits: 0,
-                  })}
+                  {totals ? `₹${totals.averageSpend.toLocaleString("en-IN", { maximumFractionDigits: 0 })}` : "–"}
                 </p>
                 <p className="text-xs text-gray-500 font-medium">
                   Avg. Spend
@@ -392,6 +435,18 @@ export default function CustomersPage() {
           </div>
         </CardHeader>
         <CardContent className="p-0">
+          <div className="px-4 pt-4 pb-2">
+            <Input
+              aria-label="Search customers"
+              placeholder="Search by name or phone…"
+              value={search}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
+              className="max-w-sm"
+            />
+          </div>
           {loading ? (
             <div className="p-8 text-center text-gray-500 flex items-center justify-center gap-2">
               <Loader2 className="w-5 h-5 animate-spin text-blue-600" />
@@ -465,10 +520,12 @@ export default function CustomersPage() {
                             <Star className="w-4 h-4 mr-2" />
                             View Loyalty
                           </DropdownMenuItem>
+                          {seesAllBranches && (
                           <DropdownMenuItem className="text-red-600" onClick={() => handleDeleteCustomer(customer.id)}>
                             <Trash2 className="w-4 h-4 mr-2" />
                             Delete
                           </DropdownMenuItem>
+                          )}
                         </DropdownMenuContent>
                       </DropdownMenu>
                     </TableCell>

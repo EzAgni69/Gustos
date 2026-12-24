@@ -1,3 +1,4 @@
+import { lineAmount } from "@gusto/core-logic";
 import React, { useEffect, useState } from "react";
 import {
   View,
@@ -364,7 +365,7 @@ export default function OrderDetailScreen() {
 
                       <Text style={styles.itemUnitPrice}>
                         ₹{item.unitPrice} each • Total: ₹
-                        {(item.unitPrice * item.quantity).toFixed(0)}
+                        {lineAmount(item).toFixed(0)}
                       </Text>
                     </View>
 
@@ -547,7 +548,7 @@ export default function OrderDetailScreen() {
                       >
                         {isVoided
                           ? "Cancelled (Not Billed)"
-                          : `₹${(item.unitPrice * item.quantity).toFixed(0)}`}
+                          : `₹${lineAmount(item).toFixed(0)}`}
                       </Text>
                     </View>
 

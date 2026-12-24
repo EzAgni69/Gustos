@@ -16,6 +16,8 @@ import * as schema from "@gusto/db-schema/local";
 import { roundCurrency, validatePaymentSplits, type PaymentSplitInput } from "@gusto/core-logic";
 import { db } from "../db/index.js";
 import { atomicFn } from "../db/tx.js";
+import { cleanSplitLegs, cleanSubMethod } from "./payment-legs.js";
+import { jsonList } from "../utils/input.js";
 import { syncOrderToCloud } from "./order-sync.service.js";
 import { emitOrderUpdated } from "../socket/events.js";
 import { assertDeletionAllowed } from "./deletion-approval.service.js";
@@ -107,12 +109,12 @@ export const correctPaymentMode = atomicFn(function correctPaymentMode(orderId: 
 
   let splits: PaymentSplitInput[] | null = null;
   if (input.paymentMode === "SPLIT") {
-    splits = (input.paymentSplits ?? []).map((s) => ({ ...s, amount: roundCurrency(Number(s.amount)) }));
+    splits = cleanSplitLegs(input.paymentSplits);
     const validation = validatePaymentSplits(splits, payable);
     if (!validation.valid) throw new Error(validation.error);
   }
 
-  const subMethod = input.paymentMode === "SPLIT" ? null : input.paymentSubMethod?.trim() || null;
+  const subMethod = input.paymentMode === "SPLIT" ? null : cleanSubMethod(input.paymentSubMethod);
   const splitsJson = splits ? JSON.stringify(splits) : null;
 
   const unchanged =
@@ -125,7 +127,7 @@ export const correctPaymentMode = atomicFn(function correctPaymentMode(orderId: 
   const previous = {
     paymentMode: invoice.paymentMode,
     paymentSubMethod: invoice.paymentSubMethod,
-    paymentSplits: invoice.paymentSplits ? JSON.parse(invoice.paymentSplits) : null,
+    paymentSplits: invoice.paymentSplits ? jsonList<PaymentSplitInput>(invoice.paymentSplits) : null,
     tenderedAmount: invoice.tenderedAmount,
     changeDue: invoice.changeDue,
   };
@@ -230,7 +232,7 @@ export const voidSettledOrder = atomicFn(function voidSettledOrder(orderId: stri
     {
       invoiceNumber: invoice.invoiceNumber,
       paymentMode: invoice.paymentMode,
-      paymentSplits: invoice.paymentSplits ? JSON.parse(invoice.paymentSplits) : null,
+      paymentSplits: invoice.paymentSplits ? jsonList<PaymentSplitInput>(invoice.paymentSplits) : null,
       refundAmount,
       reason,
       approvedBy,

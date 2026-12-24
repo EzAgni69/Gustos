@@ -2,7 +2,7 @@
 
 import { useToast } from "@/lib/toast";
 import { useEffect, useState } from "react";
-import { type Attendance, type Outlet, type User, type Shift } from "@gusto/api-contracts";
+import { type Attendance, type User, type Shift } from "@gusto/api-contracts";
 import {
   Card, CardContent, CardDescription, CardHeader, CardTitle,
 } from "@/components/ui/card";
@@ -17,16 +17,24 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Clock, Loader2 } from "lucide-react";
 import { apiFetch } from "@/lib/api-client";
+import { useBranch } from "@/lib/use-branch";
+import { OutletSwitcher } from "@/components/shared/OutletSwitcher";
+import { fetchAll } from "@/lib/fetch-all";
 import Link from "next/link";
+
+/** This month by the local calendar (in UTC it is still last month early on the 1st). */
+function localMonth(): string {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+}
 
 export default function AttendancePage() {
   const { toast } = useToast();
   const [attendances, setAttendances] = useState<Attendance[]>([]);
-  const [outlets, setOutlets] = useState<Outlet[]>([]);
+  const { outlets, outletId, selectOutlet, error: branchError } = useBranch();
   const [staff, setStaff] = useState<User[]>([]);
   const [shifts, setShifts] = useState<Shift[]>([]);
-  const [selectedOutletId, setSelectedOutletId] = useState("");
-  const [selectedMonth, setSelectedMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [selectedMonth, setSelectedMonth] = useState(localMonth);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [isClockInModalOpen, setIsClockInModalOpen] = useState(false);
@@ -34,44 +42,43 @@ export default function AttendancePage() {
   const [clockInShiftId, setClockInShiftId] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const loadData = async () => {
+  // Attendance of the picked branch and month; also after either is changed
+  useEffect(() => {
+    if (!outletId || !selectedMonth) return;
+    let stale = false;
     setLoading(true);
     setError("");
-    const outletsRes = await apiFetch<Outlet[]>("/outlets");
-    if (outletsRes.success && outletsRes.data && outletsRes.data.length > 0) {
-      setOutlets(outletsRes.data);
-      const outletId = outletsRes.data[0]!.id;
-      setSelectedOutletId(outletId);
-
-      const [attendanceRes, staffRes, shiftsRes] = await Promise.all([
-        apiFetch<Attendance[]>(`/hr/attendance?outletId=${outletId}&month=${selectedMonth}&limit=50`),
-        apiFetch<User[]>("/users"),
-        apiFetch<Shift[]>(`/hr/shifts?outletId=${outletId}`),
-      ]);
-
-      if (attendanceRes.success && attendanceRes.data) {
-        setAttendances(attendanceRes.data);
-      } else {
-        setError(attendanceRes.message || "Failed to load attendance records.");
-      }
+    Promise.all([
+      fetchAll<Attendance>(`/hr/attendance?outletId=${outletId}&month=${selectedMonth}`),
+      fetchAll<User>("/users"),
+      apiFetch<Shift[]>(`/hr/shifts?outletId=${outletId}`),
+    ]).then(([attendanceRes, staffRes, shiftsRes]) => {
+      if (stale) return; // another branch or month was picked meanwhile
+      setAttendances(attendanceRes.success && attendanceRes.data ? attendanceRes.data : []);
+      if (!attendanceRes.success) setError(attendanceRes.message || "Failed to load attendance records.");
       if (staffRes.success && staffRes.data) setStaff(staffRes.data);
-      if (shiftsRes.success && shiftsRes.data) setShifts(shiftsRes.data);
-    } else {
-      setError(outletsRes.message || "Failed to load outlets.");
-    }
-    setLoading(false);
-  };
+      setShifts(shiftsRes.success && shiftsRes.data ? shiftsRes.data : []);
+      setClockInUserId("");
+      setClockInShiftId("");
+      setLoading(false);
+    });
+    return () => { stale = true; };
+  }, [outletId, selectedMonth]);
+  useEffect(() => {
+    if (branchError) { setError(branchError); setLoading(false); }
+  }, [branchError]);
 
-  useEffect(() => { loadData(); }, []);
+  // Who can clock in here: this branch's staff, and head office
+  const branchStaff = staff.filter(u => u.isActive && (!u.outletId || u.outletId === outletId));
 
   const handleClockIn = async () => {
-    if (!clockInUserId || !selectedOutletId) return;
+    if (!clockInUserId || !outletId) return;
     setIsSubmitting(true);
     const res = await apiFetch<Attendance>("/hr/attendance/clock-in", {
       method: "POST",
       body: JSON.stringify({
         userId: clockInUserId,
-        outletId: selectedOutletId,
+        outletId,
         shiftId: clockInShiftId || undefined,
       }),
     });
@@ -108,7 +115,8 @@ export default function AttendancePage() {
           <h1 className="text-2xl font-bold tracking-tight text-gray-900">HR — Attendance</h1>
           <p className="text-gray-500">Track daily clock-in and clock-out times.</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <OutletSwitcher outlets={outlets} currentOutletId={outletId} onOutletChange={selectOutlet} />
           <Input
             type="month"
             value={selectedMonth}
@@ -139,7 +147,7 @@ export default function AttendancePage() {
                     onChange={e => setClockInUserId(e.target.value)}
                   >
                     <option value="">Select employee...</option>
-                    {staff.map(u => <option key={u.id} value={u.id}>{u.name}</option>)}
+                    {branchStaff.map(u => <option key={u.id} value={u.id}>{u.name}</option>)}
                   </select>
                 </div>
                 <div className="space-y-2">
@@ -214,7 +222,7 @@ export default function AttendancePage() {
                       {att.clockOut ? new Date(att.clockOut).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }) : "—"}
                     </TableCell>
                     <TableCell className="text-gray-500">
-                      {att.hoursWorked ? `${att.hoursWorked.toFixed(1)}h` : "—"}
+                      {att.hoursWorked ? `${Number(att.hoursWorked).toFixed(1)}h` : "—"}
                     </TableCell>
                     <TableCell>
                       <span className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium ${

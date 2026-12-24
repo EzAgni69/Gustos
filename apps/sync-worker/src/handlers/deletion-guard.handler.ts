@@ -19,15 +19,14 @@
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import * as schema from "@gusto/db-schema/cloud";
 import { db } from "../db.js";
+import { InvalidEventError } from "../errors.js";
+import { money } from "../clean.js";
 import { isUuid } from "./resolve.js";
+import { lock } from "./shared.js";
 
 const ACTIONS = new Set(["CANCEL_ORDER", "VOID_ITEM", "CANCEL_KOT", "VOID_SETTLED_BILL"]);
 const ORDER_REMOVALS = ["CANCEL_ORDER", "VOID_SETTLED_BILL"];
 
-const money = (n: unknown) => {
-  const v = Number(n);
-  return Number.isFinite(v) ? (Math.round(v * 100) / 100).toFixed(2) : "0.00";
-};
 const str = (v: unknown, max: number) => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : null);
 
 async function outletIsLocked(outletId: string): Promise<boolean> {
@@ -43,7 +42,7 @@ async function outletIsLocked(outletId: string): Promise<boolean> {
 /** Store a request the branch POS filed. Re-sent events are ignored. Returns true if new. */
 export async function storeDeletionRequest(payload: any): Promise<boolean> {
   if (!isUuid(payload?.orderId) || !ACTIONS.has(payload?.action) || typeof payload?.requestId !== "string") {
-    throw new Error("DELETION_REQUESTED needs requestId, orderId and a known action");
+    throw new InvalidEventError("DELETION_REQUESTED needs requestId, orderId and a known action");
   }
   const requestedAt = payload.requestedAt && !Number.isNaN(Date.parse(payload.requestedAt)) ? new Date(payload.requestedAt) : new Date();
   const inserted = await db
@@ -57,7 +56,7 @@ export async function storeDeletionRequest(payload: any): Promise<boolean> {
       action: payload.action,
       targetId: str(payload.targetId, 64),
       targetLabel: str(payload.targetLabel, 255),
-      quantity: Number.isInteger(payload.quantity) ? payload.quantity : null,
+      quantity: Number.isInteger(payload.quantity) && Math.abs(payload.quantity) < 1_000_000 ? payload.quantity : null,
       amount: money(payload.amount),
       paymentMode: str(payload.paymentMode, 20),
       reason: str(payload.reason, 1000) ?? "No reason given",
@@ -115,26 +114,30 @@ async function flagUnauthorized(values: {
   paymentMode?: string | null;
   requestedByName?: string | null;
 }): Promise<boolean> {
-  const existing = await db
-    .select({ id: schema.deletionRequests.id, targetId: schema.deletionRequests.targetId })
-    .from(schema.deletionRequests)
-    .where(
-      and(
-        eq(schema.deletionRequests.orderId, values.orderId),
-        eq(schema.deletionRequests.action, values.action),
-        isNull(schema.deletionRequests.localRequestId),
-        // an owner who already kept the sale is not asked again
-        inArray(schema.deletionRequests.status, ["UNAUTHORIZED", "REJECTED"])
-      )
-    );
-  if (existing.some((r) => (r.targetId ?? null) === (values.targetId ?? null))) return false;
+  return db.transaction(async (tx) => {
+    // Several copies of the same cancellation are often processed at once
+    await lock(tx, `deletion-flag:${values.orderId}`);
+    const existing = await tx
+      .select({ id: schema.deletionRequests.id, targetId: schema.deletionRequests.targetId })
+      .from(schema.deletionRequests)
+      .where(
+        and(
+          eq(schema.deletionRequests.orderId, values.orderId),
+          eq(schema.deletionRequests.action, values.action),
+          isNull(schema.deletionRequests.localRequestId),
+          // an owner who already kept the sale is not asked again
+          inArray(schema.deletionRequests.status, ["UNAUTHORIZED", "REJECTED"])
+        )
+      );
+    if (existing.some((r) => (r.targetId ?? null) === (values.targetId ?? null))) return false;
 
-  await db.insert(schema.deletionRequests).values({
-    ...values,
-    reason: "Removed on the branch POS without main-branch approval",
-    status: "UNAUTHORIZED",
+    await tx.insert(schema.deletionRequests).values({
+      ...values,
+      reason: "Removed on the branch POS without main-branch approval",
+      status: "UNAUTHORIZED",
+    });
+    return true;
   });
-  return true;
 }
 
 export type RemovalVerdict =
@@ -183,7 +186,7 @@ export async function checkOrderRemoval(snapshot: any): Promise<RemovalVerdict> 
     orderNumber: String(existing?.orderNumber ?? snapshot.orderNumber ?? "—").slice(0, 50),
     action: wasPaid ? "VOID_SETTLED_BILL" : "CANCEL_ORDER",
     amount: existing ? String(existing.totalAmount) : money(wasPaid ? snapshot.totalAmount : itemsValue),
-    paymentMode: existing?.paymentMode ?? snapshot.invoice?.paymentMode ?? snapshot.paymentMode ?? null,
+    paymentMode: existing?.paymentMode ?? str(snapshot.invoice?.paymentMode, 20) ?? str(snapshot.paymentMode, 20),
     requestedByName: str(snapshot.cashierName, 255) ?? str(snapshot.waiterName, 255) ?? existing?.cashierName ?? null,
   });
 
@@ -217,7 +220,7 @@ export async function checkItemVoid(payload: any): Promise<boolean> {
     orderNumber: String(payload.orderNumber ?? "—").slice(0, 50),
     action: "VOID_ITEM",
     targetId: typeof itemId === "string" ? itemId.slice(0, 64) : null,
-    targetLabel: payload.menuItemName ? `${qty || ""}x ${payload.menuItemName}`.trim() : null,
+    targetLabel: payload.menuItemName ? str(`${qty || ""}x ${payload.menuItemName}`, 255) : null,
     amount: money(qty * (Number(payload.unitPrice) || 0)),
   });
 }

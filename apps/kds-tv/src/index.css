@@ -97,6 +97,8 @@ body {
   flex: 1;
   padding: var(--kds-card-gap);
   padding-top: calc(var(--kds-header-height) + var(--kds-card-gap));
+  /* room for the offline banner, so it never hides the last READY buttons */
+  padding-bottom: 110px;
 }
 
 /* ═══════════════════════════════════════════════
@@ -496,6 +498,20 @@ body {
   background: rgba(255, 255, 255, 0.05);
 }
 
+/* TV remote focus: must be obvious from across the kitchen (see main.tsx) */
+.kds-keyboard button:focus,
+.kds-keyboard [role="button"]:focus,
+.kds-keyboard input:focus {
+  outline: 4px solid #ffffff;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 8px rgba(249, 115, 22, 0.55);
+}
+
+.kds-keyboard .kot-item:focus {
+  background: rgba(255, 255, 255, 0.08);
+  outline-offset: -4px;
+}
+
 .kot-item.kot-item-done {
   background: rgba(34, 197, 94, 0.05);
 }
@@ -862,6 +878,104 @@ body {
   align-items: center;
   justify-content: center;
   animation: overlay-in 0.3s ease;
+}
+
+/* Tile after the last drawn ticket when more are waiting (App MAX_VISIBLE_KOTS) */
+.kds-more-waiting {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 220px;
+  border: 3px dashed var(--kds-accent);
+  border-radius: 16px;
+  color: var(--kds-text-primary);
+  font-size: 1.3rem;
+  font-weight: 700;
+  text-align: center;
+  padding: 24px;
+}
+
+.kds-more-waiting-count {
+  font-size: 3rem;
+  font-weight: 900;
+  color: var(--kds-accent);
+  line-height: 1;
+}
+
+.kds-more-waiting-hint {
+  font-size: 0.9rem;
+  font-weight: 500;
+  color: var(--kds-text-secondary);
+}
+
+/* "↓ N more tickets below" */
+.kds-more-below {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 800;
+  padding: 12px 22px;
+  border-radius: 999px;
+  background: var(--kds-accent);
+  color: #fff;
+  font-size: 1.1rem;
+  font-weight: 800;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.6);
+  pointer-events: none;
+}
+
+.kds-more-below.raised {
+  bottom: 110px;
+}
+
+/* Offline banner: tickets stay visible while the POS is unreachable */
+.kds-offline-banner {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 900;
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 14px 28px;
+  background: #b45309;
+  color: #fff;
+  border-top: 3px solid #fbbf24;
+  box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.5);
+}
+
+.kds-offline-banner.escalated {
+  background: #b91c1c;
+  border-top-color: #fca5a5;
+}
+
+.kds-offline-banner-spinner {
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  border-color: rgba(255, 255, 255, 0.35);
+  border-top-color: #fff;
+}
+
+.kds-offline-banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.kds-offline-banner-text strong {
+  font-size: 1.2rem;
+  font-weight: 800;
+}
+
+.kds-offline-banner-text span {
+  font-size: 0.9rem;
+  opacity: 0.95;
 }
 
 .kds-connection-overlay-content {
@@ -1601,7 +1715,8 @@ body {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 20px;
+  /* right padding keeps "PACK · BAG" clear of the NEW / COOKING corner ribbon */
+  padding: 10px 64px 10px 20px;
   color: #fff;
   border-bottom: 2px solid rgba(0, 0, 0, 0.35);
 }
@@ -2116,4 +2231,24 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .expo-bump-btn { animation: none; }
   .expo-card { animation: none; }
+}
+
+/* READY tapped while offline: saved on this screen, sent when the POS is back.
+   Stays visible (dimmed) so the cook sees it was taken; it disappears once the
+   POS confirms. Declared last so it wins over the RUSH / overdue animations. */
+.kot-card.is-queued {
+  opacity: 0.5;
+  animation: none;
+}
+
+.kot-card.is-queued .kot-btn-ready {
+  animation: none;
+  opacity: 1;
+  font-size: 0.8em;
+}
+
+/* Fade-out must also beat the RUSH / overdue pulse animations */
+.kot-card.kot-rush.fade-out,
+.kot-card.red.fade-out {
+  animation: card-exit 0.5s ease forwards;
 }

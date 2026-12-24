@@ -391,6 +391,89 @@ describe("cancel / void / move", () => {
     expect(table(TABLE_2).status).toBe("OCCUPIED");
   });
 
+  describe("a kitchen ticket shared by two orders after moving items", () => {
+    const items = (orderId: string) =>
+      db.select().from(schema.orderItems).where(eq(schema.orderItems.orderId, orderId)).all();
+    const ticket = (id: string) =>
+      db.select().from(schema.kitchenOrderTickets).where(eq(schema.kitchenOrderTickets.id, id)).get()!;
+
+    /** Pizza + beer fired together on table 1, then the beer moves to table 2. */
+    function shared() {
+      const source = dineIn(TABLE_1);
+      const [p, b] = orders.addItemsToOrder(source.id, [pizza(1), beer(1)])!.items;
+      const kot = generateKOT(source.id);
+      const target = orders.moveItemsToOrder(source.id, [b!.id], undefined, TABLE_2).targetOrder!;
+      return { source, target, kotId: kot.kotId, pizzaId: p!.id, beerId: b!.id };
+    }
+
+    it("cancelling the first order leaves the paid bill alone", () => {
+      const { source, target, kotId } = shared();
+      processCheckout(target.id, { paymentMode: "CASH" });
+      const paid = orderRow(target.id);
+
+      orders.cancelOrder(source.id);
+      expect(items(source.id).map((i) => i.status)).toEqual(["VOIDED"]);
+      expect(items(target.id).map((i) => i.status)).not.toContain("VOIDED");
+      expect(orderRow(target.id)).toMatchObject({ status: "COMPLETED", totalAmount: paid.totalAmount });
+      // The kitchen still has to make the beer, under the order that owns it
+      expect(ticket(kotId)).toMatchObject({ orderId: target.id, status: "PENDING" });
+    });
+
+    it("cancelling the ticket itself only cancels its own order's items", async () => {
+      const { cancelKOT } = await import("../kot.service.js");
+      const { source, target, kotId } = shared();
+      cancelKOT(kotId, "Wrong table", "Priya");
+      expect(orderRow(source.id).totalAmount).toBe(0);
+      expect(orderRow(target.id).totalAmount).toBe(118);
+      expect(items(target.id)[0]!.status).not.toBe("VOIDED");
+      expect(ticket(kotId)).toMatchObject({ orderId: target.id, status: "PENDING" });
+    });
+
+    it("cancelling the second order takes its items off the ticket and keeps the first order", () => {
+      const { source, target, kotId } = shared();
+      orders.cancelOrder(target.id);
+      expect(items(target.id)[0]!.status).toBe("VOIDED");
+      expect(items(source.id)[0]!.status).not.toBe("VOIDED");
+      expect(orderRow(source.id).totalAmount).toBe(210);
+      expect(ticket(kotId)).toMatchObject({ orderId: source.id, status: "PENDING" });
+    });
+
+    it("voiding the moved item does not void the first order's food", () => {
+      const { source, target, kotId, beerId } = shared();
+      emitted.events.length = 0;
+      orders.voidItem(target.id, beerId, "Changed mind", "Priya");
+      expect(emitted.events.filter((e) => e.name === "kot:modification")).toHaveLength(1);
+      expect(emitted.events.some((e) => e.name === "kot:cancelled")).toBe(false);
+      expect(items(source.id)[0]!.status).not.toBe("VOIDED");
+      expect(orderRow(source.id).totalAmount).toBe(210);
+      expect(ticket(kotId)).toMatchObject({ orderId: source.id, status: "PENDING" });
+    });
+
+    it("voiding what is left on the first order keeps the moved item cooking", () => {
+      const { source, target, kotId, pizzaId } = shared();
+      orders.voidItem(source.id, pizzaId, "Changed mind", "Priya");
+      expect(items(target.id)[0]!.status).not.toBe("VOIDED");
+      expect(ticket(kotId)).toMatchObject({ orderId: target.id, status: "PENDING" });
+    });
+
+    it("moving on to a third order does not take the first order's ticket along", () => {
+      const { source, target, kotId, beerId } = shared();
+      const third = orders.createOrder({ orderMode: "TAKEAWAY" })!;
+      orders.moveItemsToOrder(target.id, [beerId], third.id);
+      expect(ticket(kotId).orderId).toBe(source.id);
+      orders.cancelOrder(source.id);
+      expect(items(third.id)[0]!.status).not.toBe("VOIDED");
+      expect(ticket(kotId)).toMatchObject({ orderId: third.id, status: "PENDING" });
+    });
+
+    it("is cancelled once nobody wants anything on it any more", () => {
+      const { source, target, kotId } = shared();
+      orders.cancelOrder(source.id);
+      orders.cancelOrder(target.id);
+      expect(ticket(kotId).status).toBe("CANCELLED");
+    });
+  });
+
   it("refuses to merge an order into itself or into a closed order", () => {
     const a = dineIn(TABLE_1);
     const b = dineIn(TABLE_2);

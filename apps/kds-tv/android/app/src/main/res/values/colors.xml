@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="kds_background">#FF09090B</color>
+    <color name="kds_text">#FFFAFAFA</color>
+    <color name="kds_muted">#FFA1A1AA</color>
+    <color name="kds_accent">#FFF97316</color>
+    <color name="kds_error">#FFF87171</color>
+</resources>

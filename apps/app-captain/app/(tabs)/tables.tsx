@@ -97,7 +97,7 @@ export default function TablesScreen() {
                 await updateTableStatus(table.id, "AVAILABLE");
                 fetchTables();
               } catch (e) {
-                Alert.alert("Error", "Could not update table status.");
+                Alert.alert("Error", e instanceof Error && e.message ? e.message : "Could not update table status.");
               }
             },
             style: "destructive",

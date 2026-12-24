@@ -84,7 +84,7 @@ function cancelOpenOrder(orderId: string): void {
 
 /** Apply one command. Returns a human-readable outcome; throws on failure. */
 export const applyCloudCommand = atomicFn(function applyCloudCommand(cmd: CloudCommand): string {
-  if (cmd.eventType !== "ORDER_COMMAND" || !cmd.payload?.orderId || !cmd.payload.action) {
+  if (cmd.eventType !== "ORDER_COMMAND" || typeof cmd.payload?.orderId !== "string" || !cmd.payload.orderId || !cmd.payload.action) {
     return "ignored: unsupported command";
   }
   const { action, orderId, status, notes } = cmd.payload;
@@ -157,7 +157,7 @@ export async function pullCloudCommands(): Promise<number> {
     );
     if (!res.ok) return 0;
     const body = (await res.json()) as { success: boolean; data?: CloudCommand[] };
-    const commands = body.success && Array.isArray(body.data) ? body.data : [];
+    const commands = body.success && Array.isArray(body.data) ? body.data.filter((c) => c && typeof c.id === "string") : [];
     if (commands.length === 0) return 0;
 
     const results = commands.map((cmd) => {

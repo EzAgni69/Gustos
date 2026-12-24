@@ -9,13 +9,16 @@
  * - Report generation
  */
 
-import { Worker, Queue } from "bullmq";
-import { Redis } from "ioredis";
-import { eq, and, or, inArray, sql } from "drizzle-orm";
-import { db, closeDb } from "./db.js";
+import { DelayedError, Queue, UnrecoverableError, Worker, type Job } from "bullmq";
+import { and, eq, sql } from "drizzle-orm";
+import { CONCURRENCY, closeDb, db } from "./db.js";
+import { classify, errorCode, isSchemaError } from "./errors.js";
+import { REDIS_URL, publish, redis } from "./redis.js";
+import { stripNul } from "./clean.js";
 import * as schema from "@gusto/db-schema/cloud";
 import { reconcileInventoryForOrder } from "./handlers/inventory.handler.js";
 import { processOrderSnapshot } from "./handlers/order-snapshot.handler.js";
+import * as on from "./handlers/order-events.handler.js";
 import {
   asPaidSnapshot,
   checkItemVoid,
@@ -23,7 +26,9 @@ import {
   storeDeletionRequest,
   storeDeletionResult,
 } from "./handlers/deletion-guard.handler.js";
-import { isUuid, resolveDiningTable, resolveMenuItemId, DEFAULT_OUTLET_ID, DEFAULT_ORG_ID } from "./handlers/resolve.js";
+import { clearDone, eventDone, eventGivenUp, requeueLostEvents, requeueLostOnlineOrders } from "./inbox.js";
+import { isUuid } from "./handlers/resolve.js";
+import { publishTables, toPosEvent, type PosEvent } from "./handlers/shared.js";
 import dotenv from "dotenv";
 import * as Sentry from "@sentry/node";
 import { nodeProfilingIntegration } from "@sentry/profiling-node";
@@ -47,9 +52,6 @@ Sentry.init({
   profilesSampleRate: Number.isFinite(sentrySampleRate) ? sentrySampleRate : 0.1,
 });
 
-const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:6379";
-const CONCURRENCY = Number(process.env.SYNC_WORKER_CONCURRENCY ?? 5);
-
 // Parse Redis URL into connection config for BullMQ
 const redisUrl = new URL(REDIS_URL);
 const connection = {
@@ -63,16 +65,6 @@ const connection = {
   db: Number(redisUrl.pathname.slice(1)) || 0,
   maxRetriesPerRequest: null,
 };
-
-// ─── PostgreSQL Error Code Helper ───
-export function extractPgErrorCode(err: unknown): string | null {
-  if (!err || typeof err !== "object") return null;
-  const anyErr = err as any;
-  if (typeof anyErr.code === "string") return anyErr.code;
-  if (typeof anyErr.cause?.code === "string") return anyErr.cause.code;
-  if (typeof anyErr.originalError?.code === "string") return anyErr.originalError.code;
-  return null;
-}
 
 // ─── Startup Schema Assertion Check ───
 /**
@@ -127,18 +119,12 @@ export async function assertSchemaReady(): Promise<void> {
 
     console.log("[Startup] ✅ Database schema assertion passed: column orders.order_mode (0002) is ready.");
   } catch (err) {
-    const pgCode = extractPgErrorCode(err);
-    const errorLog = {
-      level: "fatal",
-      service: "sync-worker",
-      event: "SCHEMA_ASSERTION_ERROR",
-      pgCode,
-      message: err instanceof Error ? err.message : String(err),
-      migrationHint:
-        "Run: DATABASE_URL=<cloud_url> pnpm --filter @gusto/db-schema db:migrate",
-      timestamp: new Date().toISOString(),
-    };
-    console.error(JSON.stringify(errorLog, null, 2));
+    // Not being able to ask is not the same as "not migrated": wait for the database
+    if (classify(err) === "outage" && !isSchemaError(err)) {
+      console.warn(`[Startup] Database not reachable (${errorCode(err)}) — trying again in 3 s`);
+      await new Promise((r) => setTimeout(r, 3_000));
+      return assertSchemaReady();
+    }
     console.error("[Startup] 🛑 FATAL: Failed to query schema verification on database:", err);
     process.exit(1);
   }
@@ -147,14 +133,9 @@ export async function assertSchemaReady(): Promise<void> {
 // Ensure database schema is ready before workers are initialized
 await assertSchemaReady();
 
-// ─── Redis Pub/Sub ───
-const pubClient = new Redis(REDIS_URL);
-pubClient.on("error", (err) => console.error("[Redis PubClient Error]", err));
-
 // ─── Queues ───
 
-export const syncQueue = new Queue("pos-sync", { connection });
-export const inventoryQueue = new Queue("inventory-deduction", {
+const inventoryQueue = new Queue("inventory-deduction", {
   connection,
   defaultJobOptions: {
     attempts: 5,
@@ -163,720 +144,179 @@ export const inventoryQueue = new Queue("inventory-deduction", {
     removeOnFail: { age: 7 * 24 * 3600, count: 5000 },
   },
 });
-export const webhookQueue = new Queue("webhook-processing", { connection });
+const webhookQueue = new Queue("webhook-processing", { connection });
+/** Only used to put back till events that Redis lost. Same options as the gateway. */
+const posSyncQueue = new Queue("pos-sync", {
+  connection,
+  defaultJobOptions: {
+    attempts: 3,
+    backoff: { type: "exponential", delay: 2000 },
+    removeOnComplete: { age: 3600, count: 5000 },
+    removeOnFail: { age: 7 * 24 * 3600, count: 5000 },
+  },
+});
+for (const q of [posSyncQueue, inventoryQueue, webhookQueue]) q.on("error", (err) => console.error("[Queue] Connection error:", err.message));
 
 /**
- * An order addressed by id AND organization. Every write goes through this, so
- * an event from one tenant can never touch another tenant's order even if it
- * names that order's id.
+ * How often a job may be picked up again after its worker died. The default (1)
+ * throws a job away when the worker is killed twice, e.g. two quick deployments.
  */
-const ownOrder = (orderId: string, organizationId: string) =>
-  and(eq(schema.orders.id, orderId), eq(schema.orders.organizationId, organizationId));
-
-/** Ask the inventory worker to bring stock in line with an order's current state. */
-async function queueInventoryReconcile(orderId: string, orderNumber: string, organizationId: string, outletId: string) {
-  await inventoryQueue.add("reconcile-order", { orderId, orderNumber, organizationId, outletId });
-}
-
-type OnlineOrderStatus = "ACCEPTED" | "REJECTED" | "READY_FOR_PICKUP";
+const MAX_STALLED = 50;
 
 /**
- * Record the outlet's decision on an aggregator order (scoped to the outlet's
- * organization) and tell the ERP.
- *
- * The aggregator itself is NOT called from here: Zomato / Swiggy order-status
- * APIs need partner credentials and an approved integration. Until that client
- * is added the status is recorded and surfaced in the ERP, and staff confirm
- * on the aggregator's own tablet as they do today.
+ * Decide what a failure means. The till already counts an event as delivered, so
+ * an outage must never use up its attempts: it waits in the queue until the
+ * database is back, however long that takes.
  */
-async function setOnlineOrderStatus(payload: any, status: OnlineOrderStatus): Promise<void> {
-  const { onlineOrderId, organizationId, outletId, reason } = payload ?? {};
-  if (!isUuid(onlineOrderId) || !isUuid(organizationId)) {
-    console.warn(`[Sync] Online order ${status} ignored — missing online order id`);
-    return;
-  }
-
-  const [updated] = await db
-    .update(schema.onlineOrders)
-    .set({ status, updatedAt: new Date() })
-    .where(and(eq(schema.onlineOrders.id, onlineOrderId), eq(schema.onlineOrders.organizationId, organizationId)))
-    .returning({ id: schema.onlineOrders.id, externalOrderId: schema.onlineOrders.externalOrderId, provider: schema.onlineOrders.provider });
-
-  if (!updated) {
-    console.warn(`[Sync] Online order ${onlineOrderId} not found for this organization`);
-    return;
-  }
-
-  console.log(
-    `[Sync] 🍔 ${updated.provider} order ${updated.externalOrderId} → ${status}` +
-      (reason ? ` (${reason})` : "") +
-      " — recorded in the ERP; confirm on the aggregator device (no partner API configured)"
-  );
-  pubClient
-    .publish(
-      "sync-events",
-      JSON.stringify({
-        eventType: "ONLINE_ORDER_STATUS",
-        organizationId,
-        outletId,
-        payload: { onlineOrderId, externalOrderId: updated.externalOrderId, status, reason: reason ?? null },
-      })
-    )
-    .catch((err) => console.error("[Sync] Pub/Sub Error:", err));
+function patiently<T>(work: (job: Job) => Promise<T>) {
+  return async (job: Job, token?: string): Promise<T> => {
+    try {
+      return await work(job);
+    } catch (err) {
+      const kind = classify(err);
+      if (kind === "outage") {
+        const wait = isSchemaError(err) ? 30_000 : Math.min(1_000 * 2 ** Math.min(job.attemptsStarted, 5), 30_000);
+        console.warn(
+          `[Queue] ${job.name} ${job.id} waits ${wait / 1000}s: ${errorCode(err) ?? (err as Error).message}` +
+            (isSchemaError(err) ? " — 🚨 database not migrated: DATABASE_URL=<cloud_url> pnpm --filter @gusto/db-schema db:migrate" : "")
+        );
+        await job.moveToDelayed(Date.now() + wait, token);
+        throw new DelayedError();
+      }
+      if (kind === "invalid") throw new UnrecoverableError(`${(err as Error).message}${errorCode(err) ? ` [${errorCode(err)}]` : ""}`);
+      throw err;
+    }
+  };
 }
 
 // ─── Sync Worker ───
 
-/** Tell the ERP (live) that a deletion request needs attention or changed. */
-function publishDeletionAlert(payload: any, status: string): void {
-  pubClient
-    .publish(
-      "sync-events",
-      JSON.stringify({
-        eventType: "DELETION_REQUEST_UPDATED",
-        organizationId: payload?.organizationId,
-        outletId: payload?.outletId,
-        payload: { orderId: payload?.orderId, orderNumber: payload?.orderNumber, action: payload?.action, status },
-      })
-    )
-    .catch((err) => console.error("[Sync] Pub/Sub Error:", err));
+/** Ask the inventory worker to bring stock in line with an order's current state. */
+async function queueInventoryReconcile(ev: PosEvent): Promise<void> {
+  const { orderId, orderNumber } = ev.payload;
+  await inventoryQueue.add("reconcile-order", { orderId, orderNumber, organizationId: ev.organizationId, outletId: ev.outletId, inboxId: ev.inboxId });
+  ev.stockPending = true;
 }
+
+/** Tell the ERP (live) that a deletion request needs attention or changed. */
+function publishDeletionAlert(ev: PosEvent, status: string): void {
+  const { orderId, orderNumber, action } = ev.payload;
+  publish("DELETION_REQUEST_UPDATED", ev.organizationId, ev.outletId, { orderId, orderNumber, action, status });
+}
+
+async function orderSnapshot(ev: PosEvent): Promise<boolean> {
+  // Locked branch: an unapproved cancellation / bill void is not applied
+  const verdict = await checkOrderRemoval(ev.payload);
+  if (verdict.kind !== "allow" && verdict.flagged) publishDeletionAlert(ev, "UNAUTHORIZED");
+  if (verdict.kind === "skip") return false;
+
+  const result = await processOrderSnapshot(verdict.kind === "apply-as-paid" ? { ...ev, payload: asPaidSnapshot(ev.payload) } : ev);
+  if (!result.applied) return false;
+  if (result.unresolvedItems.length > 0) {
+    console.warn(`[Sync] ⚠️ Order ${result.orderNumber}: not in the cloud menu: ${result.unresolvedItems.join(", ")}`);
+  }
+
+  // Completed → deduct ingredients; cancelled/voided after payment → return them.
+  // The reconcile is idempotent, so repeated snapshots cost nothing.
+  if (result.status === "COMPLETED" || result.status === "CANCELLED") await queueInventoryReconcile(ev);
+  publish("ORDER_UPDATED", ev.organizationId, ev.outletId, {
+    orderId: result.orderId, orderNumber: result.orderNumber, status: result.status, tableId: result.tableId,
+  });
+  publishTables(ev, result.tableChanges);
+  return true;
+}
+
+const HANDLERS: Record<string, (ev: PosEvent) => Promise<boolean>> = {
+  ORDER_SNAPSHOT: orderSnapshot,
+  ORDER_CREATED: on.orderCreated,
+  ORDER_COMPLETED: async (ev) => {
+    const applied = await on.orderCompleted(ev);
+    if (applied) await queueInventoryReconcile(ev);
+    return applied;
+  },
+  ORDER_CANCELLED: async (ev) => {
+    const verdict = await checkOrderRemoval({ ...ev.payload, status: "CANCELLED" });
+    if (verdict.kind !== "allow" && verdict.flagged) publishDeletionAlert(ev, "UNAUTHORIZED");
+    if (verdict.kind === "skip") return false;
+    const applied = await on.orderCancelled(ev);
+    if (applied) await queueInventoryReconcile(ev);
+    return applied;
+  },
+  ITEM_VOIDED: async (ev) => {
+    // Before anything else: a void is reported to the owner even if the order is not here yet
+    if (await checkItemVoid(ev.payload)) publishDeletionAlert(ev, "UNAUTHORIZED");
+    return on.itemVoided(ev);
+  },
+  ORDERS_MERGED: on.ordersMerged,
+  ORDER_MODE_CHANGED: on.orderModeChanged,
+  ORDER_COMPLIMENTARY: on.orderComplimentary,
+  TABLE_STATUS_CHANGED: on.tableStatusChanged,
+  MENU_ITEM_AVAILABILITY: on.menuItemAvailability,
+  ONLINE_ORDER_ACCEPTED: on.onlineOrderStatus("ACCEPTED"),
+  ONLINE_ORDER_REJECTED: on.onlineOrderStatus("REJECTED"),
+  ONLINE_ORDER_READY: on.onlineOrderStatus("READY_FOR_PICKUP"),
+  DELETION_REQUESTED: async (ev) => {
+    const created = await storeDeletionRequest(ev.payload);
+    if (created) publishDeletionAlert(ev, "PENDING");
+    return created;
+  },
+  DELETION_RESOLVED: async (ev) => {
+    await storeDeletionResult(ev.payload);
+    publishDeletionAlert(ev, ev.payload.status);
+    return true;
+  },
+};
 
 const syncWorker = new Worker(
   "pos-sync",
-  async (job) => {
-    console.log(`[Sync] Processing job ${job.id}: ${job.name}`);
-    const { eventType, payload, localTimestamp } = job.data as any;
-    // Timestamps written to the cloud come from the POS clock so ORDER_SNAPSHOT
-    // staleness checks compare like with like.
-    const eventTime = localTimestamp && !Number.isNaN(new Date(localTimestamp).getTime())
-      ? new Date(localTimestamp)
-      : new Date();
-
-    if (eventType === "ORDER_COMPLETED") {
-      const {
-        orderId,
-        orderNumber,
-        orderMode,
-        tableId,
-        tableName,
-        outletId,
-        organizationId,
-        invoiceNumber,
-        paymentMode,
-        subtotal,
-        discountAmount,
-        taxAmount,
-        totalAmount,
-        items,
-        completedAt,
-      } = payload;
-
-      const finalOutletId = outletId || "00000000-0000-0000-0000-000000000003";
-      const finalOrgId = organizationId || "00000000-0000-0000-0000-000000000001";
-
-      try {
-        // Resolve local IDs to cloud IDs before writing (see ID Resolution Helpers)
-        const resolvedTable = await resolveDiningTable(finalOutletId, tableId, tableName);
-        const resolvedItems: any[] = [];
-        const unresolvedItems: string[] = [];
-        for (const i of (items ?? []) as any[]) {
-          const cloudMenuItemId = await resolveMenuItemId(finalOutletId, i.menuItemId, i.menuItemName);
-          if (cloudMenuItemId) {
-            resolvedItems.push({ ...i, menuItemId: cloudMenuItemId });
-          } else {
-            unresolvedItems.push(`${i.quantity}x ${i.menuItemName ?? i.menuItemId}`);
-          }
-        }
-        if (unresolvedItems.length > 0) {
-          console.warn(
-            `[Sync] ⚠️ Order ${orderNumber}: ${unresolvedItems.length} item(s) not found in cloud menu, ` +
-            `recorded in order notes instead: ${unresolvedItems.join(", ")}`
-          );
-        }
-        const unresolvedNote = unresolvedItems.length > 0
-          ? `Unmapped POS items: ${unresolvedItems.join(", ")}`
-          : undefined;
-
-        await db.transaction(async (tx) => {
-          const foreign = await tx.query.orders.findFirst({
-            where: eq(schema.orders.id, orderId),
-            columns: { organizationId: true },
-          });
-          if (foreign && foreign.organizationId !== finalOrgId) {
-            throw new Error(`Order ${orderId} belongs to a different organization — event rejected`);
-          }
-
-          // 1. Upsert Order
-          await tx
-            .insert(schema.orders)
-            .values({
-              id: orderId,
-              outletId: finalOutletId,
-              organizationId: finalOrgId,
-              orderNumber,
-              tableId: resolvedTable?.id ?? null,
-              orderMode: orderMode || "DINE_IN",
-              status: "COMPLETED",
-              subtotal: String(subtotal),
-              discountAmount: String(discountAmount),
-              taxAmount: String(taxAmount),
-              totalAmount: String(totalAmount),
-              paymentMode,
-              notes: unresolvedNote,
-              createdAt: new Date(completedAt),
-              updatedAt: new Date(completedAt),
-            })
-            .onConflictDoUpdate({
-              target: schema.orders.id,
-              // Never overwrite an order that belongs to a different organization
-              setWhere: eq(schema.orders.organizationId, finalOrgId),
-              set: {
-                status: "COMPLETED",
-                orderMode: orderMode || "DINE_IN",
-                subtotal: String(subtotal),
-                discountAmount: String(discountAmount),
-                taxAmount: String(taxAmount),
-                totalAmount: String(totalAmount),
-                paymentMode,
-                ...(unresolvedNote ? { notes: unresolvedNote } : {}),
-                updatedAt: new Date(completedAt),
-              },
-            });
-
-          // 2. Insert Order Items (clear existing if any, then insert).
-          //    Local item IDs are kept so ITEM_VOIDED / ORDER_SNAPSHOT address the same rows.
-          const itemIds = resolvedItems.map((i: any) => i.id).filter(isUuid);
-          await tx.delete(schema.orderItems).where(
-            itemIds.length > 0
-              ? or(eq(schema.orderItems.orderId, orderId), inArray(schema.orderItems.id, itemIds))
-              : eq(schema.orderItems.orderId, orderId)
-          );
-
-          if (resolvedItems.length > 0) {
-            await tx.insert(schema.orderItems).values(
-              resolvedItems.map((i: any) => ({
-                ...(isUuid(i.id) ? { id: i.id } : {}),
-                orderId,
-                menuItemId: i.menuItemId,
-                menuItemName: i.menuItemName,
-                quantity: i.quantity,
-                unitPrice: String(i.unitPrice),
-                gstRate: i.gstRate,
-                status: "COMPLETED" as const,
-              }))
-            );
-          }
-
-          // 3. Upsert Invoice (invoices has no unique key, so check explicitly —
-          //    otherwise every job retry adds a duplicate invoice)
-          const existingInvoice = await tx.query.invoices.findFirst({
-            where: eq(schema.invoices.orderId, orderId),
-          });
-          if (!existingInvoice) {
-            await tx.insert(schema.invoices).values({
-              orderId,
-              outletId: finalOutletId,
-              invoiceNumber,
-              subtotal: String(subtotal),
-              discountAmount: String(discountAmount),
-              totalAmount: String(totalAmount),
-              paymentMode,
-              isPaid: true,
-              createdAt: new Date(completedAt),
-            });
-          }
-        });
-
-        console.log(`[Sync] ✅ Successfully synced ORDER_COMPLETED: ${orderNumber}`);
-
-        // 3.5 Publish real-time sync event for Cloud ERP updates
-        pubClient.publish("sync-events", JSON.stringify({
-          eventType: "ORDER_COMPLETED",
-          organizationId: finalOrgId,
-          outletId: finalOutletId,
-          payload: { orderId, orderNumber, status: "COMPLETED" },
-        })).catch(err => console.error("[Sync] Pub/Sub Error:", err));
-
-        // 3.6 Release dining table if dine-in
-        try {
-          let tableToRelease = resolvedTable;
-          if (!tableToRelease && orderId) {
-            const cloudOrder = await db.query.orders.findFirst({
-              where: eq(schema.orders.id, orderId),
-            });
-            if (cloudOrder?.tableId) {
-              tableToRelease = (await db.query.diningTables.findFirst({
-                where: eq(schema.diningTables.id, cloudOrder.tableId),
-              })) ?? null;
-            }
-          }
-
-          if (tableToRelease) {
-            await db
-              .update(schema.diningTables)
-              .set({ status: "AVAILABLE" })
-              .where(eq(schema.diningTables.id, tableToRelease.id));
-
-            console.log(`[Sync] 🪑 Released dining table ${tableToRelease.name} (${tableToRelease.id}) to AVAILABLE in Cloud ERP`);
-
-            pubClient.publish("sync-events", JSON.stringify({
-              eventType: "TABLE_STATUS_CHANGED",
-              organizationId: finalOrgId,
-              outletId: finalOutletId,
-              payload: { tableId: tableToRelease.id, tableName: tableToRelease.name, status: "AVAILABLE" },
-            })).catch(err => console.error("[Sync] Pub/Sub Error:", err));
-          }
-        } catch (tableErr) {
-          console.warn("[Sync] Could not release table for completed order:", tableErr);
-        }
-
-        // 4. Bring ingredient stock in line with the completed order
-        await queueInventoryReconcile(orderId, orderNumber, finalOrgId, finalOutletId);
-      } catch (err) {
-        Sentry.captureException(err);
-        const pgCode = extractPgErrorCode(err);
-        const isSchemaMismatch = pgCode === "42703" || pgCode === "42P01";
-
-        const structuredError = {
-          level: "error",
-          worker: "pos-sync",
-          service: "sync-worker",
-          event: isSchemaMismatch ? "SYNC_SCHEMA_MISMATCH" : "SYNC_JOB_FAILED",
-          jobId: job.id,
-          jobName: job.name,
-          eventType,
-          orderNumber: orderNumber ?? null,
-          orderId: orderId ?? null,
-          outletId: outletId ?? null,
-          pgCode: pgCode ?? null,
-          pgErrorCode: pgCode ?? null,
-          pgErrorName:
-            pgCode === "42703"
-              ? "UNDEFINED_COLUMN"
-              : pgCode === "42P01"
-              ? "UNDEFINED_TABLE"
-              : null,
-          message: err instanceof Error ? err.message : String(err),
-          errorMessage: err instanceof Error ? err.message : String(err),
-          ...(isSchemaMismatch
-            ? {
-                hint: "Database schema mismatch — run: pnpm --filter @gusto/db-schema db:migrate",
-                migrationHint:
-                  "Database schema is missing columns or tables. Run: DATABASE_URL=<cloud_url> pnpm --filter @gusto/db-schema db:migrate",
-              }
-            : {}),
-          timestamp: new Date().toISOString(),
-        };
-
-        console.error(JSON.stringify(structuredError, null, 2));
-
-        if (isSchemaMismatch) {
-          console.error(
-            `[Sync] 🚨 MIGRATION HINT (PG Code ${pgCode}): Missing schema while syncing order ${orderNumber}!\n` +
-            `       Run: DATABASE_URL=<cloud_url> pnpm --filter @gusto/db-schema db:migrate`
-          );
-        } else {
-          console.error(`[Sync] ❌ Failed to sync order ${orderNumber}:`, err);
-        }
-
-        throw err;
-      }
-    } else if (eventType === "ORDER_SNAPSHOT") {
-      try {
-        // Locked branch: an unapproved cancellation / bill void is not applied
-        const verdict = await checkOrderRemoval(payload);
-        if (verdict.kind !== "allow" && verdict.flagged) publishDeletionAlert(payload, "UNAUTHORIZED");
-        if (verdict.kind === "skip") {
-          console.warn(`[Sync] 🔒 ORDER_SNAPSHOT ${payload?.orderNumber}: removal without main-branch approval — cloud copy kept`);
-          return { synced: true, timestamp: new Date().toISOString() };
-        }
-        const result = await processOrderSnapshot(
-          verdict.kind === "apply-as-paid" ? asPaidSnapshot(payload) : payload,
-          localTimestamp
-        );
-        if (!result.applied) {
-          console.log(`[Sync] ⏭️ Skipped ORDER_SNAPSHOT ${result.orderNumber}: ${result.reason}`);
-        } else {
-          if (result.unresolvedItems.length > 0) {
-            console.warn(
-              `[Sync] ⚠️ Order ${result.orderNumber}: ${result.unresolvedItems.length} item(s) not found in cloud menu: ` +
-              result.unresolvedItems.join(", ")
-            );
-          }
-          console.log(`[Sync] ✅ Synced ORDER_SNAPSHOT: ${result.orderNumber} (${result.status})`);
-
-          // Completed → deduct ingredients; cancelled/voided after payment → return them.
-          // The reconcile is idempotent, so repeated snapshots cost nothing.
-          if (result.status === "COMPLETED" || result.status === "CANCELLED") {
-            await queueInventoryReconcile(result.orderId, result.orderNumber, result.organizationId, result.outletId);
-          }
-          pubClient.publish("sync-events", JSON.stringify({
-            eventType: "ORDER_UPDATED",
-            organizationId: result.organizationId,
-            outletId: result.outletId,
-            payload: { orderId: result.orderId, orderNumber: result.orderNumber, status: result.status, tableId: result.tableId },
-          })).catch(err => console.error("[Sync] Pub/Sub Error:", err));
-          for (const change of result.tableChanges) {
-            console.log(`[Sync] 🪑 Table ${change.tableName} -> ${change.status} (from ORDER_SNAPSHOT ${result.orderNumber})`);
-            pubClient.publish("sync-events", JSON.stringify({
-              eventType: "TABLE_STATUS_CHANGED",
-              organizationId: result.organizationId,
-              outletId: result.outletId,
-              payload: change,
-            })).catch(err => console.error("[Sync] Pub/Sub Error:", err));
-          }
-        }
-      } catch (err) {
-        Sentry.captureException(err);
-        console.error(`[Sync] ❌ Failed to sync ORDER_SNAPSHOT ${payload?.orderNumber}:`, err);
-        throw err;
-      }
-    } else if (eventType === "MENU_ITEM_AVAILABILITY") {
-      const { menuItemId, menuItemName, isAvailable, organizationId, outletId } = payload;
-      const finalOutletId = isUuid(outletId) ? outletId : DEFAULT_OUTLET_ID;
-      const finalOrgId = isUuid(organizationId) ? organizationId : DEFAULT_ORG_ID;
-      const cloudItemId = await resolveMenuItemId(finalOutletId, menuItemId, menuItemName);
-      if (!cloudItemId) {
-        console.warn(`[Sync] ⚠️ MENU_ITEM_AVAILABILITY: item "${menuItemName ?? menuItemId}" not found in cloud menu`);
-      } else {
-        await db
-          .update(schema.menuItems)
-          .set({ isAvailable: Boolean(isAvailable), updatedAt: eventTime })
-          .where(eq(schema.menuItems.id, cloudItemId));
-        console.log(`[Sync] 🍕 ${menuItemName ?? cloudItemId} is now ${isAvailable ? "available" : "86'd"} in Cloud ERP`);
-        // Not MENU_UPDATED: that would make every POS re-pull the whole menu.
-        pubClient.publish("sync-events", JSON.stringify({
-          eventType: "MENU_ITEM_AVAILABILITY",
-          organizationId: finalOrgId,
-          outletId: finalOutletId,
-          payload: { menuItemId: cloudItemId, menuItemName, isAvailable: Boolean(isAvailable) },
-        })).catch(err => console.error("[Sync] Pub/Sub Error:", err));
-      }
-    } else if (eventType === "ONLINE_ORDER_ACCEPTED") {
-      await setOnlineOrderStatus(payload, "ACCEPTED");
-    } else if (eventType === "ONLINE_ORDER_REJECTED") {
-      await setOnlineOrderStatus(payload, "REJECTED");
-    } else if (eventType === "ONLINE_ORDER_READY") {
-      await setOnlineOrderStatus(payload, "READY_FOR_PICKUP");
-    } else if (eventType === "ORDER_CREATED") {
-      const {
-        orderId,
-        orderNumber,
-        orderMode,
-        tableId,
-        tableName,
-        outletId,
-        organizationId,
-      } = payload;
-
-      const finalOutletId = outletId || "00000000-0000-0000-0000-000000000003";
-      const finalOrgId = organizationId || "00000000-0000-0000-0000-000000000001";
-
-      try {
-        const validTable = await resolveDiningTable(finalOutletId, tableId, tableName);
-
-        const validTableId = validTable?.id || null;
-
-        await db
-          .insert(schema.orders)
-          .values({
-            id: orderId,
-            outletId: finalOutletId,
-            organizationId: finalOrgId,
-            orderNumber,
-            tableId: validTableId,
-            orderMode: orderMode || "DINE_IN",
-            status: "PLACED",
-            subtotal: "0",
-            discountAmount: "0",
-            taxAmount: "0",
-            totalAmount: "0",
-            createdAt: localTimestamp ? new Date(localTimestamp) : new Date(),
-            updatedAt: localTimestamp ? new Date(localTimestamp) : new Date(),
-          })
-          .onConflictDoUpdate({
-            target: schema.orders.id,
-            setWhere: eq(schema.orders.organizationId, finalOrgId),
-            set: {
-              tableId: validTableId,
-              orderMode: orderMode || "DINE_IN",
-            },
-          });
-
-        console.log(`[Sync] ✅ Successfully synced ORDER_CREATED: ${orderNumber} (table: ${validTable?.name || validTableId || "none"})`);
-
-        // If dine-in order with table, mark table as OCCUPIED in Cloud ERP
-        if (validTable && (orderMode === "DINE_IN" || !orderMode)) {
-          await db
-            .update(schema.diningTables)
-            .set({ status: "OCCUPIED" })
-            .where(eq(schema.diningTables.id, validTable.id));
-
-          console.log(`[Sync] 🪑 Marked dining table ${validTable.name} (${validTable.id}) as OCCUPIED in Cloud ERP`);
-
-          pubClient.publish("sync-events", JSON.stringify({
-            eventType: "TABLE_STATUS_CHANGED",
-            organizationId: finalOrgId,
-            outletId: finalOutletId,
-            payload: { tableId: validTable.id, tableName: validTable.name, status: "OCCUPIED" },
-          })).catch(err => console.error("[Sync] Pub/Sub Error:", err));
-        }
-
-        pubClient.publish("sync-events", JSON.stringify({
-          eventType: "ORDER_CREATED",
-          organizationId: finalOrgId,
-          outletId: finalOutletId,
-          payload: { orderId, orderNumber, tableId: validTableId, status: "PLACED" },
-        })).catch(err => console.error("[Sync] Pub/Sub Error:", err));
-      } catch (err) {
-        console.error(`[Sync] ❌ Failed to sync ORDER_CREATED ${orderNumber}:`, err);
-        throw err;
-      }
-    } else if (eventType === "ORDER_CANCELLED") {
-      const { orderId, orderNumber, organizationId, outletId } = payload;
-      const finalOutletId = outletId || "00000000-0000-0000-0000-000000000003";
-      const finalOrgId = organizationId || "00000000-0000-0000-0000-000000000001";
-      try {
-        const verdict = await checkOrderRemoval({ orderId, organizationId: finalOrgId, outletId: finalOutletId, orderNumber, status: "CANCELLED" });
-        if (verdict.kind !== "allow" && verdict.flagged) publishDeletionAlert({ orderId, orderNumber, organizationId: finalOrgId, outletId: finalOutletId }, "UNAUTHORIZED");
-        if (verdict.kind === "skip") {
-          console.warn(`[Sync] 🔒 ORDER_CANCELLED ${orderNumber}: no main-branch approval — cloud copy kept`);
-          return { synced: true, timestamp: new Date().toISOString() };
-        }
-        const cloudOrder = await db.query.orders.findFirst({
-          where: ownOrder(orderId, finalOrgId),
-        });
-        await db
-          .update(schema.orders)
-          .set({ status: "CANCELLED", updatedAt: eventTime })
-          .where(ownOrder(orderId, finalOrgId));
-        if (cloudOrder) await queueInventoryReconcile(orderId, orderNumber, finalOrgId, finalOutletId);
-
-        console.log(`[Sync] ✅ Successfully synced ORDER_CANCELLED: ${orderNumber}`);
-
-        // Release table if order was attached to one
-        if (cloudOrder?.tableId) {
-          await db
-            .update(schema.diningTables)
-            .set({ status: "AVAILABLE" })
-            .where(eq(schema.diningTables.id, cloudOrder.tableId));
-
-          console.log(`[Sync] 🪑 Released dining table ${cloudOrder.tableId} to AVAILABLE on cancellation`);
-
-          pubClient.publish("sync-events", JSON.stringify({
-            eventType: "TABLE_STATUS_CHANGED",
-            organizationId: finalOrgId,
-            outletId: finalOutletId,
-            payload: { tableId: cloudOrder.tableId, status: "AVAILABLE" },
-          })).catch(err => console.error("[Sync] Pub/Sub Error:", err));
-        }
-
-        pubClient.publish("sync-events", JSON.stringify({
-          eventType: "ORDER_CANCELLED",
-          organizationId: finalOrgId,
-          outletId: finalOutletId,
-          payload: { orderId, orderNumber, status: "CANCELLED" },
-        })).catch(err => console.error("[Sync] Pub/Sub Error:", err));
-      } catch (err) {
-        console.error(`[Sync] ❌ Failed to sync ORDER_CANCELLED ${orderNumber}:`, err);
-        throw err;
-      }
-    } else if (eventType === "TABLE_STATUS_CHANGED") {
-      const { tableId, tableName, status, organizationId, outletId } = payload;
-      const finalOutletId = outletId || "00000000-0000-0000-0000-000000000003";
-      const finalOrgId = organizationId || "00000000-0000-0000-0000-000000000001";
-      try {
-        const targetTable = await resolveDiningTable(finalOutletId, tableId, tableName);
-
-        if (targetTable && status) {
-          await db
-            .update(schema.diningTables)
-            .set({ status: status as any })
-            .where(eq(schema.diningTables.id, targetTable.id));
-          console.log(`[Sync] 🪑 Updated dining table ${targetTable.name} (${targetTable.id}) status to ${status}`);
-
-          pubClient.publish("sync-events", JSON.stringify({
-            eventType: "TABLE_STATUS_CHANGED",
-            organizationId: finalOrgId,
-            outletId: finalOutletId,
-            payload: { tableId: targetTable.id, tableName: targetTable.name, status },
-          })).catch(err => console.error("[Sync] Pub/Sub Error:", err));
-        }
-      } catch (err) {
-        console.error(`[Sync] ❌ Failed to update table status:`, err);
-      }
-    } else if (eventType === "ITEM_VOIDED") {
-      const { orderId, itemId, reason, approvedBy, voidQuantity, remainingQuantity, organizationId, outletId } = payload;
-      const finalOutletId = outletId || "00000000-0000-0000-0000-000000000003";
-      const finalOrgId = organizationId || "00000000-0000-0000-0000-000000000001";
-      try {
-        const owned = await db.query.orders.findFirst({ where: ownOrder(orderId, finalOrgId), columns: { id: true } });
-        if (!owned) {
-          console.warn(`[Sync] ITEM_VOIDED skipped — order ${orderId} not found in this organization`);
-          return { synced: true, timestamp: new Date().toISOString() };
-        }
-        if (await checkItemVoid({ ...payload, organizationId: finalOrgId, outletId: finalOutletId })) {
-          console.warn(`[Sync] 🔒 ITEM_VOIDED on ${payload.orderNumber ?? orderId}: no main-branch approval — flagged for the owner`);
-          publishDeletionAlert({ ...payload, organizationId: finalOrgId, outletId: finalOutletId }, "UNAUTHORIZED");
-        }
-        if (voidQuantity !== undefined && remainingQuantity !== undefined && remainingQuantity > 0) {
-          await db
-            .update(schema.orderItems)
-            .set({ quantity: remainingQuantity })
-            .where(and(eq(schema.orderItems.orderId, orderId), eq(schema.orderItems.id, itemId)));
-        } else {
-          await db
-            .update(schema.orderItems)
-            .set({ status: "CANCELLED" })
-            .where(and(eq(schema.orderItems.orderId, orderId), eq(schema.orderItems.id, itemId)));
-        }
-        console.log(`[Sync] ❌ Item ${itemId} voided for order ${orderId}`);
-
-        pubClient.publish("sync-events", JSON.stringify({
-          eventType: "ITEM_VOIDED",
-          organizationId: finalOrgId,
-          outletId: finalOutletId,
-          payload: { orderId, itemId, reason, approvedBy, voidQuantity, remainingQuantity },
-        })).catch(err => console.error("[Sync] Pub/Sub Error:", err));
-      } catch (err) {
-        console.error(`[Sync] ❌ Failed to sync ITEM_VOIDED:`, err);
-      }
-    } else if (eventType === "ORDERS_MERGED") {
-      const { sourceOrderId, targetOrderId, sourceOrderNumber, targetOrderNumber, organizationId, outletId } = payload;
-      const finalOutletId = outletId || "00000000-0000-0000-0000-000000000003";
-      const finalOrgId = organizationId || "00000000-0000-0000-0000-000000000001";
-      try {
-        // Both orders must exist in this organization before anything moves
-        const [src, dst] = await Promise.all([
-          db.query.orders.findFirst({ where: ownOrder(sourceOrderId, finalOrgId), columns: { id: true } }),
-          db.query.orders.findFirst({ where: ownOrder(targetOrderId, finalOrgId), columns: { id: true } }),
-        ]);
-        if (!src || !dst) {
-          console.warn(`[Sync] ORDERS_MERGED skipped — order not found in this organization (the snapshots will reconcile it)`);
-          return { synced: true, timestamp: new Date().toISOString() };
-        }
-        await db.transaction(async (tx) => {
-          await tx
-            .update(schema.orderItems)
-            .set({ orderId: targetOrderId })
-            .where(eq(schema.orderItems.orderId, sourceOrderId));
-          await tx
-            .update(schema.orders)
-            .set({
-              status: "CANCELLED",
-              notes: `Merged into ${targetOrderNumber || targetOrderId}`,
-              updatedAt: eventTime,
-            })
-            .where(ownOrder(sourceOrderId, finalOrgId));
-        });
-
-        console.log(`[Sync] 🔀 Orders merged: ${sourceOrderNumber || sourceOrderId} -> ${targetOrderNumber || targetOrderId}`);
-
-        pubClient.publish("sync-events", JSON.stringify({
-          eventType: "ORDERS_MERGED",
-          organizationId: finalOrgId,
-          outletId: finalOutletId,
-          payload: { sourceOrderId, targetOrderId, sourceOrderNumber, targetOrderNumber },
-        })).catch(err => console.error("[Sync] Pub/Sub Error:", err));
-      } catch (err) {
-        console.error(`[Sync] ❌ Failed to sync ORDERS_MERGED:`, err);
-      }
-    } else if (eventType === "ORDER_MODE_CHANGED") {
-      const { orderId, orderNumber, oldMode, newMode, organizationId, outletId } = payload;
-      const finalOutletId = outletId || "00000000-0000-0000-0000-000000000003";
-      const finalOrgId = organizationId || "00000000-0000-0000-0000-000000000001";
-      try {
-        await db
-          .update(schema.orders)
-          .set({ orderMode: newMode, updatedAt: eventTime })
-          .where(ownOrder(orderId, finalOrgId));
-
-        console.log(`[Sync] 🔄 Order ${orderNumber || orderId} mode changed: ${oldMode} -> ${newMode}`);
-
-        pubClient.publish("sync-events", JSON.stringify({
-          eventType: "ORDER_MODE_CHANGED",
-          organizationId: finalOrgId,
-          outletId: finalOutletId,
-          payload: { orderId, orderNumber, oldMode, newMode },
-        })).catch(err => console.error("[Sync] Pub/Sub Error:", err));
-      } catch (err) {
-        console.error(`[Sync] ❌ Failed to sync ORDER_MODE_CHANGED:`, err);
-      }
-    } else if (eventType === "DELETION_REQUESTED") {
-      const created = await storeDeletionRequest(payload);
-      if (created) {
-        console.log(`[Sync] 🔐 Deletion approval requested: ${payload.action} on ${payload.orderNumber}`);
-        publishDeletionAlert(payload, "PENDING");
-      }
-    } else if (eventType === "DELETION_RESOLVED") {
-      await storeDeletionResult(payload);
-      console.log(`[Sync] 🔐 Deletion request ${payload.requestId} ${payload.status} on the POS`);
-      publishDeletionAlert(payload, payload.status);
-    } else if (eventType === "ORDER_COMPLIMENTARY") {
-      const { orderId, orderNumber, reason, approvedBy, organizationId, outletId } = payload;
-      const finalOutletId = outletId || "00000000-0000-0000-0000-000000000003";
-      const finalOrgId = organizationId || "00000000-0000-0000-0000-000000000001";
-      try {
-        await db
-          .update(schema.orders)
-          .set({
-            discountLabel: `COMPLIMENTARY: ${reason || "Approved"}`,
-            totalAmount: "0",
-            notes: `Complimentary by ${approvedBy || "Manager"}. Reason: ${reason || ""}`,
-            updatedAt: eventTime,
-          })
-          .where(ownOrder(orderId, finalOrgId));
-
-        console.log(`[Sync] 🎁 Order ${orderNumber || orderId} marked COMPLIMENTARY`);
-
-        pubClient.publish("sync-events", JSON.stringify({
-          eventType: "ORDER_COMPLIMENTARY",
-          organizationId: finalOrgId,
-          outletId: finalOutletId,
-          payload: { orderId, orderNumber, reason, approvedBy },
-        })).catch(err => console.error("[Sync] Pub/Sub Error:", err));
-      } catch (err) {
-        console.error(`[Sync] ❌ Failed to sync ORDER_COMPLIMENTARY:`, err);
-      }
+  patiently(async (job) => {
+    const { eventType, payload, localTimestamp, inboxId } = (job.data ?? {}) as Record<string, any>;
+    const handler = Object.hasOwn(HANDLERS, eventType) ? HANDLERS[eventType] : undefined;
+    if (!handler) {
+      // A newer till may send events this version does not know; its snapshots still arrive
+      console.warn(`[Sync] Unknown event ${eventType} ignored (job ${job.id})`);
+      eventDone(inboxId);
+      return { synced: false };
     }
+    const clean = stripNul(payload && typeof payload === "object" ? payload : {});
+    const ev = toPosEvent(eventType, clean, localTimestamp, job.timestamp);
+    ev.payload = { ...clean, organizationId: ev.organizationId, outletId: ev.outletId };
+    ev.inboxId = inboxId;
 
-    return { synced: true, timestamp: new Date().toISOString() };
-  },
-  { connection, concurrency: CONCURRENCY }
+    const applied = await handler(ev);
+    if (!ev.stockPending) eventDone(inboxId);
+    console.log(`[Sync] ${applied ? "✅" : "⏭️ (nothing to change)"} ${eventType} ${clean.orderNumber ?? clean.orderId ?? clean.tableName ?? ""}`);
+    return { synced: applied };
+  }),
+  { connection, concurrency: CONCURRENCY, maxStalledCount: MAX_STALLED }
 );
 
 // ─── Inventory Worker ───
 // Handles both "reconcile-order" and the older "deduct-for-order" job name.
 const inventoryWorker = new Worker(
   "inventory-deduction",
-  async (job) => {
-    const { orderId, orderNumber, organizationId } = job.data as {
-      orderId?: string;
-      orderNumber?: string;
-      organizationId?: string;
-    };
+  patiently(async (job) => {
+    const { orderId, orderNumber, organizationId, inboxId } = job.data as { orderId?: string; orderNumber?: string; organizationId?: string; inboxId?: string };
     if (!isUuid(orderId) || !isUuid(organizationId)) {
       console.warn(`[Inventory] Job ${job.id} has no valid order / organization — skipped`);
+      eventDone(inboxId);
       return { applied: false };
     }
-
-    const result = await reconcileInventoryForOrder(orderId, organizationId, pubClient);
+    const result = await reconcileInventoryForOrder(orderId, organizationId);
+    eventDone(inboxId);
     if (result.movements.length > 0) {
-      console.log(
-        `[Inventory] ✅ ${result.movements.length} stock movement(s) for order ${orderNumber ?? orderId}`
-      );
+      console.log(`[Inventory] ✅ ${result.movements.length} stock movement(s) for order ${orderNumber ?? orderId}`);
     }
     return result;
-  },
-  { connection, concurrency: 3 }
+  }),
+  { connection, concurrency: 3, maxStalledCount: MAX_STALLED }
 );
 
 // ─── Webhook Worker ───
 
 const webhookWorker = new Worker(
   "webhook-processing",
-  async (job) => {
+  patiently(async (job) => {
     console.log(`[Webhook] Processing ${job.name}`);
 
     if (job.name === "process-zomato-webhook") {
@@ -911,18 +351,10 @@ const webhookWorker = new Worker(
       payload.items = mappedItems;
 
       // 1. Zomato order received → route to outlet POS
-      pubClient.publish(
-        "sync-events",
-        JSON.stringify({
-          eventType: "ONLINE_ORDER_RECEIVED",
-          organizationId,
-          outletId,
-          payload: {
+      publish("ONLINE_ORDER_RECEIVED", organizationId, outletId, {
             onlineOrderId,
             ...payload,
-          },
-        })
-      ).catch(err => console.error("[Webhook] Pub/Sub Error:", err));
+          });
 
       // 2. Schedule timeout check (Phase 3: 2-minute fallback)
       await webhookQueue.add(
@@ -934,94 +366,92 @@ const webhookWorker = new Worker(
     else if (job.name === "check-zomato-ack") {
       const { onlineOrderId, organizationId, outletId } = job.data;
       
-      const order = await db.query.onlineOrders.findFirst({
-        where: eq(schema.onlineOrders.id, onlineOrderId),
-      });
+      // In one step: the outlet may be accepting it at this very moment
+      const [rejected] = await db
+        .update(schema.onlineOrders)
+        .set({ status: "REJECTED", updatedAt: new Date() })
+        .where(and(eq(schema.onlineOrders.id, onlineOrderId), eq(schema.onlineOrders.status, "RECEIVED")))
+        .returning({ externalOrderId: schema.onlineOrders.externalOrderId });
 
-      if (order && order.status === "RECEIVED") {
-        console.log(`[Webhook] ⚠️ POS timeout! Auto-rejecting Zomato order ${order.externalOrderId}`);
-        
-        await db
-          .update(schema.onlineOrders)
-          .set({ status: "REJECTED", updatedAt: new Date() })
-          .where(eq(schema.onlineOrders.id, onlineOrderId));
-
-        // (See setOnlineOrderStatus: the aggregator is not called from here.)
+      if (rejected) {
+        console.log(`[Webhook] ⚠️ POS timeout! Auto-rejecting Zomato order ${rejected.externalOrderId}`);
+        // (See onlineOrderStatus: the aggregator is not called from here.)
         
         // Notify POS that it was auto-rejected
-        pubClient.publish(
-          "sync-events",
-          JSON.stringify({
-            eventType: "ONLINE_ORDER_AUTO_REJECTED",
-            organizationId,
-            outletId,
-            payload: { onlineOrderId },
-          })
-        ).catch(err => console.error("[Webhook] Pub/Sub Error:", err));
+        publish("ONLINE_ORDER_AUTO_REJECTED", organizationId, outletId, { onlineOrderId });
       } else {
-        console.log(`[Webhook] Order ${onlineOrderId} was acknowledged (status: ${order?.status})`);
+        console.log(`[Webhook] Order ${onlineOrderId} was already answered`);
       }
     }
 
     return { processed: true };
-  },
-  { connection, concurrency: 2 }
+  }),
+  { connection, concurrency: 2, maxStalledCount: MAX_STALLED }
 );
+
+// ─── Lost Jobs ───
+// Redis may come back empty after a restart. Everything a till or aggregator was
+// told is delivered is also in Postgres, so look for jobs that are gone.
+const SWEEP_MS = 15_000;
+let sweeping = false;
+async function sweep(): Promise<void> {
+  if (sweeping || shuttingDown || redis.status !== "ready") return;
+  sweeping = true;
+  try {
+    const lost = await requeueLostEvents(posSyncQueue);
+    if (lost > 0) console.warn(`[Inbox] ♻️ ${lost} till event(s) were no longer in Redis — queued again`);
+    await requeueLostOnlineOrders(webhookQueue);
+  } catch (err) {
+    console.error(`[Inbox] Could not look for lost events, trying again in ${SWEEP_MS / 1000}s: ${errorCode(err) ?? (err as Error).message}`);
+  } finally {
+    sweeping = false;
+  }
+}
+const sweeper = setInterval(() => void sweep(), SWEEP_MS);
 
 // ─── Event Handlers ───
 
-syncWorker.on("completed", (job) => {
-  console.log(`[Sync] Job ${job.id} completed`);
-});
-
-syncWorker.on("failed", (job, err) => {
-  const pgCode = extractPgErrorCode(err);
-  const isSchemaError = pgCode === "42703" || pgCode === "42P01";
-
-  if (isSchemaError) {
+for (const worker of [syncWorker, inventoryWorker, webhookWorker]) {
+  worker.on("error", (err) => console.error("[Worker] Connection error:", err.message));
+  worker.on("failed", (job, err) => {
+    const final = !job || err instanceof UnrecoverableError || err.name === "UnrecoverableError" || job.attemptsMade >= (job.opts.attempts ?? 1);
+    if (!final) {
+      console.warn(`[${worker.name}] ${job.name} ${job.id} failed (attempt ${job.attemptsMade}), retrying: ${err.message}`);
+      return;
+    }
+    void eventGivenUp(job?.data?.inboxId).catch(() => undefined); // the next sweep marks it
+    // Given up: the cloud is now missing this event until someone looks at it
     console.error(
-      JSON.stringify(
-        {
-          level: "error",
-          service: "sync-worker",
-          event: "SYNC_JOB_FAILED_SCHEMA_ERROR",
-          jobId: job?.id,
-          attemptsMade: job?.attemptsMade,
-          pgCode,
-          pgErrorName: pgCode === "42703" ? "UNDEFINED_COLUMN" : "UNDEFINED_TABLE",
-          errorMessage: err.message,
-          migrationHint:
-            "Database schema is missing required columns/tables. Run: DATABASE_URL=<cloud_url> pnpm --filter @gusto/db-schema db:migrate",
-          timestamp: new Date().toISOString(),
-        },
-        null,
-        2
-      )
+      JSON.stringify({
+        level: "error",
+        service: "sync-worker",
+        event: "SYNC_JOB_GIVEN_UP",
+        queue: worker.name,
+        jobId: job?.id,
+        jobName: job?.name,
+        orderId: job?.data?.payload?.orderId ?? job?.data?.orderId ?? null,
+        orderNumber: job?.data?.payload?.orderNumber ?? job?.data?.orderNumber ?? null,
+        outletId: job?.data?.payload?.outletId ?? job?.data?.outletId ?? null,
+        pgCode: errorCode(err),
+        message: err.message,
+        hint: "Kept in the failed list for 7 days. After fixing the cause: pnpm --filter @gusto/sync-worker retry-failed",
+        timestamp: new Date().toISOString(),
+      })
     );
-  } else {
-    console.error(`[Sync] Job ${job?.id} failed:`, err.message);
-  }
-});
-
-inventoryWorker.on("completed", (job) => {
-  console.log(`[Inventory] Job ${job.id} completed`);
-});
-
-inventoryWorker.on("failed", (job, err) => {
-  console.error(`[Inventory] Job ${job?.id} failed:`, err.message);
-});
+    Sentry.captureException(err, { tags: { queue: worker.name, job: job?.name } });
+  });
+}
 
 console.log(`
 ╔══════════════════════════════════════════════╗
 ║       ⚙️  Gusto Sync Worker                  ║
 ╠══════════════════════════════════════════════╣
-║  Redis:       ${REDIS_URL.slice(0, 30).padEnd(30)}║
-║  Concurrency: ${CONCURRENCY}                              ║
+║  Redis:       ${`${connection.host}:${connection.port}/${connection.db}`.slice(0, 30).padEnd(30)} ║
+║  Concurrency: ${String(CONCURRENCY).padEnd(30)} ║
 ║  Queues:      pos-sync, inventory, webhooks  ║
 ║  Status:      ✅ Listening                    ║
 ╚══════════════════════════════════════════════╝
 `);
-
 
 // ─── Graceful Shutdown ───
 // Let in-flight jobs finish (BullMQ returns unfinished ones to the queue),
@@ -1030,14 +460,16 @@ let shuttingDown = false;
 async function shutdown(signal: string, exitCode = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
+  clearInterval(sweeper);
   console.log(`[${signal}] Sync worker shutting down...`);
   setTimeout(() => process.exit(exitCode || 1), 30_000).unref();
 
   const results = await Promise.allSettled([syncWorker.close(), inventoryWorker.close(), webhookWorker.close()]);
   for (const r of results) if (r.status === "rejected") console.error("[Shutdown] Worker close failed:", r.reason);
 
-  await Promise.allSettled([syncQueue.close(), inventoryQueue.close(), webhookQueue.close()]);
-  await pubClient.quit().catch(() => pubClient.disconnect());
+  await clearDone();
+  await Promise.allSettled([posSyncQueue.close(), inventoryQueue.close(), webhookQueue.close()]);
+  await redis.quit().catch(() => redis.disconnect());
   await closeDb().catch((err) => console.error("[Shutdown] Database close failed:", err));
   await Sentry.close(2_000).catch(() => undefined);
   process.exit(exitCode);
@@ -1053,11 +485,4 @@ process.on("uncaughtException", (err) => {
   Sentry.captureException(err);
   console.error("[Sync Worker] Uncaught exception:", err);
   void shutdown("uncaughtException", 1);
-});
-
-for (const worker of [syncWorker, inventoryWorker, webhookWorker]) {
-  worker.on("error", (err) => console.error("[Worker] Connection error:", err.message));
-}
-webhookWorker.on("failed", (job, err) => {
-  console.error(`[Webhook] Job ${job?.id} failed:`, err.message);
 });

@@ -5,7 +5,7 @@
  */
 
 import type { FastifyInstance } from "fastify";
-import { eq, and, count, desc } from "drizzle-orm";
+import { eq, and, count, desc, inArray } from "drizzle-orm";
 import { listStockTransactionsQuerySchema } from "@gusto/api-contracts";
 import * as cloudSchema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
@@ -41,7 +41,7 @@ export async function stockRoutes(fastify: FastifyInstance) {
         where,
         limit: query.limit,
         offset: (query.page - 1) * query.limit,
-        orderBy: [desc(cloudSchema.stockTransactions.createdAt)],
+        orderBy: [desc(cloudSchema.stockTransactions.createdAt), desc(cloudSchema.stockTransactions.id)],
       }),
       db.select({ count: count() }).from(cloudSchema.stockTransactions).where(where),
     ]);
@@ -70,7 +70,8 @@ export async function stockRoutes(fastify: FastifyInstance) {
     if (inventoryItemIds.length > 0) {
       const inventoryItems = await db.query.inventoryItems.findMany({
         where: and(
-          eq(cloudSchema.inventoryItems.organizationId, orgId)
+          eq(cloudSchema.inventoryItems.organizationId, orgId),
+          inArray(cloudSchema.inventoryItems.id, inventoryItemIds)
         ),
         columns: { id: true, name: true }
       });

@@ -26,6 +26,9 @@ import type {
 } from "../types";
 import { payloadToKDSKot, listItemToKDSKot } from "./useKOTStore";
 import { useBumpQueue } from "./useBumpQueue";
+
+/** "sent": the POS has it. "queued": saved on this screen, sent when the POS is reachable. */
+export type BumpResult = "sent" | "queued";
 import type { KDSKot } from "../types";
 
 const getInitialServerUrl = (): string => {
@@ -34,11 +37,17 @@ const getInitialServerUrl = (): string => {
     const serverParam = params.get("server");
     if (serverParam) return serverParam;
 
+    // Served by the POS itself (http://<POS>:8080/kds/): that POS is the
+    // server. A saved address must not win here, or a screen whose POS moved
+    // to a new IP would load the page from the new POS but listen to the old one.
+    if (window.location.pathname.startsWith("/kds")) {
+      return window.location.origin;
+    }
+
     const stored = localStorage.getItem("gusto_kds_server_url");
     if (stored) return stored;
 
-    // If served directly from the POS local server on port 8080 or /kds
-    if (window.location.port === "8080" || window.location.pathname.startsWith("/kds")) {
+    if (window.location.port === "8080") {
       return window.location.origin;
     }
 
@@ -313,7 +322,7 @@ export function useSocket({
   }, [serverUrl]);
 
   // ─── Mark KOT as Ready (via REST API) — with offline bump queue ───
-  const markReady = useCallback(async (kotId: string) => {
+  const markReady = useCallback(async (kotId: string): Promise<BumpResult> => {
     try {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (AUTH_TOKEN) {
@@ -329,9 +338,11 @@ export function useSocket({
       if (!data.success) {
         console.error("[KDS] Failed to mark KOT ready:", data.message);
       }
+      return "sent";
     } catch (err) {
       console.error("[KDS] Network error marking KOT ready, queuing offline:", err);
       enqueueBump(kotId, "READY");
+      return "queued";
     }
   }, [serverUrl, enqueueBump]);
 
@@ -382,16 +393,18 @@ export function useSocket({
   }, [serverUrl, enqueueBump]);
 
   // ─── Station-scoped bump: this station finished its part of the KOT ───
-  const markStationReady = useCallback(async (kotId: string, stationId: string) => {
+  const markStationReady = useCallback(async (kotId: string, stationId: string): Promise<BumpResult> => {
     try {
       await kdsFetch(serverUrl, `/api/kots/${kotId}/stations/${stationId}/ready`, { method: "POST" });
+      return "sent";
     } catch (err) {
       if (err instanceof TypeError) {
         console.error("[KDS] Network error on station bump, queuing offline:", err);
         enqueueBump(kotId, "READY", stationId);
-      } else {
-        console.error("[KDS] Station bump rejected:", err);
+        return "queued";
       }
+      console.error("[KDS] Station bump rejected:", err);
+      return "sent";
     }
   }, [serverUrl, enqueueBump]);
 

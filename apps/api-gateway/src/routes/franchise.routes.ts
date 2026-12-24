@@ -5,11 +5,13 @@
  * POST   /api/v1/franchises     — Create franchise
  * GET    /api/v1/franchises/:id — Get franchise
  * PUT    /api/v1/franchises/:id — Update franchise
- * DELETE /api/v1/franchises/:id — Delete franchise
+ * DELETE /api/v1/franchises/:id — Delete franchise (only when it has no branches)
+ *
+ * A branch user only sees the franchise their own branch belongs to.
  */
 
-import type { FastifyInstance } from "fastify";
-import { eq, and } from "drizzle-orm";
+import type { FastifyInstance, FastifyRequest } from "fastify";
+import { eq, and, sql, type SQL } from "drizzle-orm";
 import {
   createFranchiseSchema,
   updateFranchiseSchema,
@@ -18,6 +20,20 @@ import * as cloudSchema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
 import { requireMinRole, getOrganizationId } from "../middleware/auth.js";
 import { success, error } from "../utils/response.js";
+import { branchScope, inBranch } from "../utils/branch-scope.js";
+import { OUTLET_COLUMNS } from "../utils/columns.js";
+import { HttpError } from "../utils/http-error.js";
+
+/** Limits a branch user to the franchise of their own branch. */
+async function ownFranchise(request: FastifyRequest): Promise<SQL | undefined> {
+  const scope = branchScope(request);
+  if (!scope) return undefined;
+  const branch = await db.query.outlets.findFirst({
+    where: eq(cloudSchema.outlets.id, scope),
+    columns: { franchiseId: true },
+  });
+  return branch ? eq(cloudSchema.franchises.id, branch.franchiseId) : sql`false`;
+}
 
 export async function franchiseRoutes(fastify: FastifyInstance) {
   fastify.addHook("preHandler", fastify.authenticate);
@@ -27,7 +43,7 @@ export async function franchiseRoutes(fastify: FastifyInstance) {
     const orgId = getOrganizationId(request);
 
     const franchises = await db.query.franchises.findMany({
-      where: eq(cloudSchema.franchises.organizationId, orgId),
+      where: and(eq(cloudSchema.franchises.organizationId, orgId), await ownFranchise(request)),
       orderBy: (f, { asc }) => [asc(f.name)],
     });
 
@@ -63,10 +79,11 @@ export async function franchiseRoutes(fastify: FastifyInstance) {
     const franchise = await db.query.franchises.findFirst({
       where: and(
         eq(cloudSchema.franchises.id, id),
-        eq(cloudSchema.franchises.organizationId, orgId)
+        eq(cloudSchema.franchises.organizationId, orgId),
+        await ownFranchise(request)
       ),
       with: {
-        outlets: true,
+        outlets: { columns: OUTLET_COLUMNS, where: inBranch(request, cloudSchema.outlets.id) },
       },
     });
 
@@ -114,20 +131,22 @@ export async function franchiseRoutes(fastify: FastifyInstance) {
       const { id } = request.params as { id: string };
       const orgId = getOrganizationId(request);
 
-      const results = await db
-        .delete(cloudSchema.franchises)
-        .where(
-          and(
-            eq(cloudSchema.franchises.id, id),
-            eq(cloudSchema.franchises.organizationId, orgId)
-          )
-        )
-        .returning();
+      await db.transaction(async (tx) => {
+        // Locked, so no branch can be opened in it while it is being deleted
+        const [franchise] = await tx
+          .select({ id: cloudSchema.franchises.id, name: cloudSchema.franchises.name })
+          .from(cloudSchema.franchises)
+          .where(and(eq(cloudSchema.franchises.id, id), eq(cloudSchema.franchises.organizationId, orgId)))
+          .for("update");
+        if (!franchise) throw new HttpError(404, "Franchise not found");
 
-      const deleted = results[0];
-      if (!deleted) {
-        return reply.status(404).send(error("Franchise not found"));
-      }
+        // Deleting it would take every branch with it, including their bills
+        const branches = await tx.$count(cloudSchema.outlets, eq(cloudSchema.outlets.franchiseId, id));
+        if (branches > 0) {
+          throw new HttpError(409, `${franchise.name} still has ${branches} ${branches === 1 ? "branch" : "branches"}. Only a franchise without branches can be deleted.`);
+        }
+        await tx.delete(cloudSchema.franchises).where(eq(cloudSchema.franchises.id, id));
+      });
 
       return reply.send(success(null, "Franchise deleted"));
     }

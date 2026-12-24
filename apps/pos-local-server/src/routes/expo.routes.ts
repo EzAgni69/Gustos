@@ -50,7 +50,7 @@ router.get("/expo/orders", (_req, res) => {
 });
 
 router.get("/expo/recent", (req, res) => {
-  const limit = Math.min(Number(req.query.limit) || 20, 100);
+  const limit = Math.min(Math.max(Math.floor(Number(req.query.limit)) || 20, 1), 100);
   res.json({ success: true, data: getRecentExpoBumps(limit) });
 });
 

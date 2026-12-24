@@ -1,5 +1,56 @@
 import { z } from "zod";
 
+// ─── Building blocks for request schemas ───
+
+/** A name people read: surrounding spaces are dropped, and it cannot be only spaces */
+const nameText = (max = 255) => z.string().trim().min(1).max(max);
+/** Largest amounts and quantities the database columns hold */
+const MAX_MONEY = 99_999_999;
+const MAX_QUANTITY = 9_999_999;
+const MAX_COUNT = 1_000_000;
+const sortNumber = z.number().int().min(-MAX_COUNT).max(MAX_COUNT);
+
+/** ?flag=true / ?flag=false. (z.coerce.boolean() turns the text "false" into true.) */
+const queryFlag = z.preprocess((v) => {
+  const text = String(v).toLowerCase();
+  return v === undefined || v === "" ? undefined : ["true", "1", "yes"].includes(text) ? true : ["false", "0", "no"].includes(text) ? false : v;
+}, z.boolean().optional());
+
+/** YYYY-MM-DD that exists in the calendar */
+const calendarDay = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, "Must be YYYY-MM-DD")
+  .refine((v) => {
+    const d = new Date(`${v}T00:00:00Z`);
+    return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v && d.getUTCFullYear() >= 1970;
+  }, "This date does not exist");
+const calendarMonth = z.string().regex(/^(19[7-9]\d|[2-9]\d{3})-(0[1-9]|1[0-2])$/, "Must be YYYY-MM");
+const clockTime = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "Must be a time between 00:00 and 23:59");
+/** A moment within a range that makes sense for a restaurant's records */
+const moment = z.coerce.date().min(new Date("1970-01-02"), "Date is too early").max(new Date("2199-12-31"), "Date is too late");
+
+const timeZoneName = z
+  .string()
+  .max(100)
+  .refine((tz) => {
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: tz });
+      return true;
+    } catch {
+      return false;
+    }
+  }, "Unknown time zone");
+
+/** Menu sizes, stored as text: '[{"name":"Large","price":250}]' */
+const variantsJson = z.string().max(20_000).refine((v) => {
+  if (v.trim() === "") return true;
+  try {
+    return Array.isArray(JSON.parse(v));
+  } catch {
+    return false;
+  }
+}, "Sizes must be a list");
+
 // ─── Tenant Hierarchy ───
 
 export const organizationSchema = z.object({
@@ -346,7 +397,7 @@ export const loginRequestSchema = z.object({
 
 export const registerRequestSchema = z.object({
   // Organization details
-  organizationName: z.string().min(1).max(255),
+  organizationName: nameText(),
   organizationSlug: z
     .string()
     .min(1)
@@ -357,7 +408,7 @@ export const registerRequestSchema = z.object({
     ),
   gstNumber: z.string().max(20).optional(),
   // Owner user details
-  name: z.string().min(1).max(255),
+  name: nameText(),
   email: z.string().email("Invalid email address"),
   password: z.string().min(6, "Password must be at least 6 characters"),
   phone: z.string().max(20).optional(),
@@ -371,7 +422,7 @@ export const authResponseSchema = z.object({
 // ─── Pagination & Query ───
 
 export const paginationSchema = z.object({
-  page: z.coerce.number().int().min(1).default(1),
+  page: z.coerce.number().int().min(1).max(10_000_000).default(1),
   limit: z.coerce.number().int().min(1).max(500).default(20),
   sortBy: z.string().optional(),
   order: z.enum(["asc", "desc"]).default("desc"),
@@ -390,7 +441,7 @@ export const createOrganizationSchema = z.object({
 });
 
 export const createFranchiseSchema = z.object({
-  name: z.string().min(1).max(255),
+  name: nameText(),
 });
 
 /** 1–8 capital letters / digits, e.g. "AND" or "B2" */
@@ -408,8 +459,8 @@ const optionalBillPrefixSchema = z.preprocess(
 
 export const createOutletSchema = z.object({
   franchiseId: z.string().uuid("Invalid franchise ID"),
-  name: z.string().min(1).max(255),
-  address: z.string().min(1, "Address is required"),
+  name: nameText(),
+  address: z.string().trim().min(1, "Address is required").max(1000),
   phone: z.string().max(20).optional(),
   gstNumber: z.string().max(20).optional(),
   fssaiLicenseNo: z.string().max(20).optional(),
@@ -422,7 +473,7 @@ export const createOutletSchema = z.object({
 
 export const createUserSchema = z.object({
   outletId: z.string().uuid("Invalid outlet ID").optional(),
-  name: z.string().min(1).max(255),
+  name: nameText(),
   email: z.string().email("Invalid email address").optional(),
   phone: z.string().max(20).optional(),
   password: z.string().min(6).optional(),
@@ -436,38 +487,38 @@ export const createUserSchema = z.object({
 
 export const createMenuCategorySchema = z.object({
   outletId: z.string().uuid("Invalid outlet ID"),
-  name: z.string().min(1).max(255),
-  sortOrder: z.number().int().default(0),
+  name: nameText(),
+  sortOrder: sortNumber.default(0),
 });
 
 export const createMenuItemSchema = z.object({
   categoryId: z.string().uuid("Invalid category ID"),
   outletId: z.string().uuid("Invalid outlet ID"),
-  name: z.string().min(1).max(255),
+  name: nameText(),
   description: z.string().nullable().optional(),
-  variants: z.string().nullable().optional(),
-  price: z.number().positive("Price must be positive"),
+  variants: variantsJson.nullable().optional(),
+  price: z.number().positive("Price must be positive").max(MAX_MONEY),
   gstRate: z.enum(["0", "5", "12", "18", "28"]).default("5"),
   isVeg: z.boolean().default(true),
   isAvailable: z.boolean().default(true),
-  sortOrder: z.number().int().default(0),
+  sortOrder: sortNumber.default(0),
 });
 
 export const createDiningTableSchema = z.object({
   outletId: z.string().uuid("Invalid outlet ID"),
-  name: z.string().min(1).max(50),
-  capacity: z.number().int().positive("Capacity must be positive"),
+  name: nameText(50),
+  capacity: z.number().int().positive("Capacity must be positive").max(1000),
   section: z.string().max(100).optional(),
-  sortOrder: z.number().int().default(0),
+  sortOrder: sortNumber.default(0),
   width: gridSpan.optional(),
   height: gridSpan.optional(),
   shape: tableShapeEnum.optional(),
 });
 
 export const createCustomerSchema = z.object({
-  name: z.string().min(1).max(255),
-  phone: z.string().min(1).max(20),
-  email: z.string().email().optional(),
+  name: nameText(),
+  phone: z.string().trim().min(1).max(20),
+  email: z.string().email().max(255).optional(),
   notes: z.string().optional(),
 });
 
@@ -481,21 +532,21 @@ export const createTableReservationSchema = z.object({
 // ─── Update Schemas ───
 
 export const updateOrganizationSchema = z.object({
-  name: z.string().min(1).max(255).optional(),
+  name: nameText().optional(),
   gstNumber: z.string().max(20).optional().nullable(),
-  timezone: z.string().max(100).optional(),
+  timezone: timeZoneName.optional(),
   currency: z.string().max(10).optional(),
   notificationSettings: z.string().optional().nullable(),
   billingSettings: z.string().optional().nullable(),
 });
 
 export const updateFranchiseSchema = z.object({
-  name: z.string().min(1).max(255).optional(),
+  name: nameText().optional(),
 });
 
 export const updateOutletSchema = z.object({
-  name: z.string().min(1).max(255).optional(),
-  address: z.string().optional(),
+  name: nameText().optional(),
+  address: z.string().trim().min(1).max(1000).optional(),
   phone: z.string().max(20).optional().nullable(),
   gstNumber: z.string().max(20).optional().nullable(),
   fssaiLicenseNo: z.string().max(20).optional().nullable(),
@@ -509,8 +560,8 @@ export const updateOutletSchema = z.object({
 
 export const updateUserSchema = z.object({
   outletId: z.string().uuid().optional().nullable(),
-  name: z.string().min(1).max(255).optional(),
-  email: z.string().email().optional().nullable(),
+  name: nameText().optional(),
+  email: z.string().email().max(255).optional().nullable(),
   phone: z.string().max(20).optional().nullable(),
   password: z.string().min(6).optional(),
   pin: z
@@ -524,21 +575,21 @@ export const updateUserSchema = z.object({
 });
 
 export const updateMenuCategorySchema = z.object({
-  name: z.string().min(1).max(255).optional(),
-  sortOrder: z.number().int().optional(),
+  name: nameText().optional(),
+  sortOrder: sortNumber.optional(),
   isActive: z.boolean().optional(),
 });
 
 export const updateMenuItemSchema = z.object({
   categoryId: z.string().uuid().optional(),
-  name: z.string().min(1).max(255).optional(),
+  name: nameText().optional(),
   description: z.string().optional().nullable(),
-  variants: z.string().optional().nullable(),
-  price: z.number().positive().optional(),
+  variants: variantsJson.optional().nullable(),
+  price: z.number().positive().max(MAX_MONEY).optional(),
   gstRate: z.enum(["0", "5", "12", "18", "28"]).optional(),
   isVeg: z.boolean().optional(),
   isAvailable: z.boolean().optional(),
-  sortOrder: z.number().int().optional(),
+  sortOrder: sortNumber.optional(),
 });
 
 // ─── Menu Add-ons ───
@@ -573,10 +624,10 @@ export const createAddOnGroupSchema = z.object({
 export const updateAddOnGroupSchema = createAddOnGroupSchema.omit({ outletId: true }).partial();
 
 export const updateDiningTableSchema = z.object({
-  name: z.string().min(1).max(50).optional(),
-  capacity: z.number().int().positive().optional(),
+  name: nameText(50).optional(),
+  capacity: z.number().int().positive().max(1000).optional(),
   section: z.string().max(100).optional().nullable(),
-  sortOrder: z.number().int().optional(),
+  sortOrder: sortNumber.optional(),
   width: gridSpan.optional(),
   height: gridSpan.optional(),
   shape: tableShapeEnum.optional(),
@@ -587,9 +638,9 @@ export const updateTableStatusSchema = z.object({
 });
 
 export const updateCustomerSchema = z.object({
-  name: z.string().min(1).max(255).optional(),
-  phone: z.string().max(20).optional(),
-  email: z.string().email().optional().nullable(),
+  name: nameText().optional(),
+  phone: z.string().trim().min(1).max(20).optional(),
+  email: z.string().email().max(255).optional().nullable(),
   notes: z.string().optional().nullable(),
 });
 
@@ -606,8 +657,8 @@ export const updateTableReservationSchema = z.object({
 export const listMenuItemsQuerySchema = paginationSchema.extend({
   outletId: z.string().uuid("outletId is required"),
   categoryId: z.string().uuid().optional(),
-  isVeg: z.coerce.boolean().optional(),
-  isAvailable: z.coerce.boolean().optional(),
+  isVeg: queryFlag,
+  isAvailable: queryFlag,
   search: z.string().optional(),
 });
 
@@ -623,12 +674,14 @@ export const listTablesQuerySchema = z.object({
 export const listUsersQuerySchema = paginationSchema.extend({
   outletId: z.string().uuid().optional(),
   role: userRoleEnum.optional(),
-  isActive: z.coerce.boolean().optional(),
+  isActive: queryFlag,
 });
 
 export const listOutletsQuerySchema = paginationSchema.extend({
   franchiseId: z.string().uuid().optional(),
-  isActive: z.coerce.boolean().optional(),
+  isActive: queryFlag,
+  // Branch pickers ask for "all my branches": a chain must not lose the 21st
+  limit: z.coerce.number().int().min(1).max(500).default(500),
 });
 
 export const listCustomersQuerySchema = paginationSchema.extend({
@@ -742,23 +795,23 @@ export const inventoryItemSchema = z.object({
 export const createInventoryItemSchema = z.object({
   /** Branch that receives the opening stock (required when currentStock > 0) */
   outletId: z.preprocess((v) => (v === "" ? undefined : v), z.string().uuid().optional()),
-  name: z.string().min(1).max(255),
-  unit: z.string().max(50),
-  currentStock: z.number().default(0),
-  minimumStock: z.number().default(0),
-  costPerUnit: z.number().default(0),
-  expiryDate: z.coerce.date().nullable().optional(),
+  name: nameText(),
+  unit: z.string().trim().min(1).max(50),
+  currentStock: z.number().min(0, "Stock cannot be negative").max(MAX_QUANTITY).default(0),
+  minimumStock: z.number().min(0, "Stock cannot be negative").max(MAX_QUANTITY).default(0),
+  costPerUnit: z.number().min(0, "Cost cannot be negative").max(MAX_MONEY).default(0),
+  expiryDate: moment.nullable().optional(),
 });
 
 export const updateInventoryItemSchema = z.object({
   /** Branch whose stock / minimum is being changed (required for those fields) */
   outletId: z.preprocess((v) => (v === "" ? undefined : v), z.string().uuid().optional()),
-  name: z.string().min(1).max(255).optional(),
-  unit: z.string().max(50).optional(),
-  currentStock: z.number().optional(),
-  minimumStock: z.number().optional(),
-  costPerUnit: z.number().optional(),
-  expiryDate: z.coerce.date().nullable().optional(),
+  name: nameText().optional(),
+  unit: z.string().trim().min(1).max(50).optional(),
+  currentStock: z.number().min(0, "Stock cannot be negative").max(MAX_QUANTITY).optional(),
+  minimumStock: z.number().min(0, "Stock cannot be negative").max(MAX_QUANTITY).optional(),
+  costPerUnit: z.number().min(0, "Cost cannot be negative").max(MAX_MONEY).optional(),
+  expiryDate: moment.nullable().optional(),
 });
 
 export const listInventoryQuerySchema = paginationSchema.extend({
@@ -772,7 +825,7 @@ export const stockTransferSchema = z
     fromOutletId: z.string().uuid(),
     toOutletId: z.string().uuid(),
     inventoryItemId: z.string().uuid(),
-    quantity: z.number().positive(),
+    quantity: z.number().min(0.001, "Quantity must be at least 0.001").max(MAX_QUANTITY),
     notes: z.string().max(500).optional(),
   })
   .refine((v) => v.fromOutletId !== v.toOutletId, { message: "Pick two different branches", path: ["toOutletId"] });
@@ -807,8 +860,8 @@ export const createRecipeSchema = z.object({
   ingredients: z.array(
     z.object({
       inventoryItemId: z.string().uuid(),
-      quantity: z.number().positive(),
-      unit: z.string(),
+      quantity: z.number().min(0.001).max(MAX_QUANTITY),
+      unit: z.string().trim().min(1).max(50),
     })
   ).min(1, "At least one ingredient is required"),
 });
@@ -853,6 +906,13 @@ export type StockTransactionType = z.infer<typeof stockTransactionTypeEnum>;
 
 // ─── Orders ───
 
+/** An add-on on an order typed in the ERP: it can never lower the bill */
+const orderItemAddOnInputSchema = orderItemAddOnSchema.extend({
+  name: nameText(),
+  quantity: z.number().int().positive().max(1000).default(1),
+  unitPrice: z.number().min(0, "Price cannot be negative").max(MAX_MONEY).default(0),
+});
+
 export const createOrderSchema = z.object({
   outletId: z.string().uuid(),
   tableId: z.string().uuid().optional(),
@@ -860,17 +920,17 @@ export const createOrderSchema = z.object({
   status: orderStatusEnum.default("DRAFT"),
   items: z.array(z.object({
     menuItemId: z.string().uuid(),
-    quantity: z.number().int().positive(),
-    variantName: z.string().optional(),
-    notes: z.string().optional(),
-    modifiers: z.array(z.string()).default([]),
-    addOns: z.array(orderItemAddOnSchema).default([]),
+    quantity: z.number().int().positive().max(10_000),
+    variantName: z.string().max(255).optional(),
+    notes: z.string().max(2000).optional(),
+    modifiers: z.array(z.string().max(500)).max(50).default([]),
+    addOns: z.array(orderItemAddOnInputSchema).max(50).default([]),
   })).default([]),
   paymentMode: paymentModeEnum.optional(),
   paymentSubMethod: paymentSubMethodEnum.optional(),
   paymentSplits: z.array(paymentSplitEntrySchema).default([]),
   customerId: z.string().uuid().optional(),
-  customerName: z.string().optional(),
+  customerName: z.string().max(255).optional(),
   waiterId: z.string().uuid().optional(),
   cashierId: z.string().uuid().optional(),
   cashierName: z.string().optional(),
@@ -884,17 +944,17 @@ export const updateOrderSchema = z.object({
   status: orderStatusEnum.optional(),
   items: z.array(z.object({
     menuItemId: z.string().uuid(),
-    quantity: z.number().int().positive(),
-    variantName: z.string().optional(),
-    notes: z.string().optional(),
-    modifiers: z.array(z.string()).default([]),
-    addOns: z.array(orderItemAddOnSchema).default([]),
+    quantity: z.number().int().positive().max(10_000),
+    variantName: z.string().max(255).optional(),
+    notes: z.string().max(2000).optional(),
+    modifiers: z.array(z.string().max(500)).max(50).default([]),
+    addOns: z.array(orderItemAddOnInputSchema).max(50).default([]),
   })).optional(),
   paymentMode: paymentModeEnum.optional().nullable(),
   paymentSubMethod: paymentSubMethodEnum.optional().nullable(),
   paymentSplits: z.array(paymentSplitEntrySchema).optional(),
   customerId: z.string().uuid().optional().nullable(),
-  customerName: z.string().optional().nullable(),
+  customerName: z.string().max(255).optional().nullable(),
   waiterId: z.string().uuid().optional().nullable(),
   cashierId: z.string().uuid().optional().nullable(),
   cashierName: z.string().optional().nullable(),
@@ -912,14 +972,14 @@ export const listOrdersQuerySchema = paginationSchema.extend({
 
 export const orderHistoryQuerySchema = paginationSchema.extend({
   outletId: z.string().optional(),
-  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Must be YYYY-MM-DD").optional(),
-  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Must be YYYY-MM-DD").optional(),
+  startDate: calendarDay.optional(),
+  endDate: calendarDay.optional(),
   status: orderStatusEnum.optional(),
   paymentMode: paymentModeEnum.optional(),
   orderMode: orderTypeEnum.optional(),
   search: z.string().optional(),
-  minAmount: z.coerce.number().optional(),
-  maxAmount: z.coerce.number().optional(),
+  minAmount: z.coerce.number().finite().optional(),
+  maxAmount: z.coerce.number().finite().optional(),
   sortBy: z.enum(["date", "amount", "orderNumber"]).default("date"),
   order: z.enum(["asc", "desc"]).default("desc"),
 });
@@ -998,8 +1058,8 @@ export const listIntegrationConfigsQuerySchema = z.object({
 
 // Zomato Webhook Payload — models a typical Zomato order push
 export const zomatoWebhookOrderSchema = z.object({
-  order_id: z.string(),
-  restaurant_id: z.string(),
+  order_id: z.union([z.string(), z.number()]).transform((v) => String(v).trim()).pipe(z.string().min(1)),
+  restaurant_id: z.union([z.string(), z.number()]).transform(String).pipe(z.string().min(1)),
   status: z.string(),
   customer: z.object({
     name: z.string().optional(),
@@ -1011,11 +1071,11 @@ export const zomatoWebhookOrderSchema = z.object({
     item_id: z.union([z.string(), z.number()]).transform(String).optional(),
     name: z.string(),
     quantity: z.number().int().positive(),
-    price: z.number(),
+    price: z.number().nonnegative(),
     instructions: z.string().optional(),
   })),
-  subtotal: z.number(),
-  total: z.number(),
+  subtotal: z.number().nonnegative(),
+  total: z.number().nonnegative(),
   commission: z.number().optional(),
 });
 
@@ -1126,39 +1186,39 @@ export const couponSchema = z.object({
 });
 
 export const createCouponSchema = z.object({
-  code: z.string().min(1).max(50).transform(val => val.toUpperCase()),
-  description: z.string().optional(),
+  code: z.string().trim().min(1).max(50).transform(val => val.toUpperCase()),
+  description: z.string().max(1000).optional(),
   type: couponTypeEnum,
-  value: z.number().positive("Value must be positive"),
-  minOrderAmount: z.number().min(0).optional(),
-  maxDiscountAmount: z.number().min(0).optional(),
-  usageLimit: z.number().int().positive().optional(),
+  value: z.number().positive("Value must be positive").max(MAX_MONEY),
+  minOrderAmount: z.number().min(0).max(MAX_MONEY).optional(),
+  maxDiscountAmount: z.number().min(0).max(MAX_MONEY).optional(),
+  usageLimit: z.number().int().positive().max(1_000_000_000).optional(),
   outletIds: z.array(z.string().uuid()).optional(),
-  validFrom: z.coerce.date(),
-  validUntil: z.coerce.date(),
+  validFrom: moment,
+  validUntil: moment,
   isActive: z.boolean().default(true),
 });
 
 export const updateCouponSchema = z.object({
   description: z.string().optional().nullable(),
-  value: z.number().positive().optional(),
-  minOrderAmount: z.number().min(0).optional().nullable(),
-  maxDiscountAmount: z.number().min(0).optional().nullable(),
-  usageLimit: z.number().int().positive().optional().nullable(),
+  value: z.number().positive().max(MAX_MONEY).optional(),
+  minOrderAmount: z.number().min(0).max(MAX_MONEY).optional().nullable(),
+  maxDiscountAmount: z.number().min(0).max(MAX_MONEY).optional().nullable(),
+  usageLimit: z.number().int().positive().max(1_000_000_000).optional().nullable(),
   outletIds: z.array(z.string().uuid()).optional(),
-  validFrom: z.coerce.date().optional(),
-  validUntil: z.coerce.date().optional(),
+  validFrom: moment.optional(),
+  validUntil: moment.optional(),
   isActive: z.boolean().optional(),
 });
 
 export const validateCouponSchema = z.object({
-  code: z.string().min(1).transform(val => val.toUpperCase()),
+  code: z.string().trim().min(1).max(50).transform(val => val.toUpperCase()),
   outletId: z.string().uuid(),
-  orderAmount: z.number().positive(),
+  orderAmount: z.number().positive().max(MAX_MONEY),
 });
 
 export const listCouponsQuerySchema = paginationSchema.extend({
-  isActive: z.coerce.boolean().optional(),
+  isActive: queryFlag,
   search: z.string().optional(),
 });
 
@@ -1192,18 +1252,18 @@ export const loyaltyTransactionSchema = z.object({
 export const earnLoyaltySchema = z.object({
   customerId: z.string().uuid(),
   orderId: z.string().uuid(),
-  orderAmount: z.number().positive(),
+  orderAmount: z.number().positive().max(MAX_MONEY),
 });
 
 export const redeemLoyaltySchema = z.object({
   customerId: z.string().uuid(),
   orderId: z.string().uuid().optional(),
-  points: z.number().int().positive("Points must be positive"),
+  points: z.number().int().positive("Points must be positive").max(MAX_COUNT * 100),
 });
 
 export const adjustLoyaltySchema = z.object({
   customerId: z.string().uuid(),
-  points: z.number().int(), // positive or negative
+  points: z.number().int().min(-MAX_COUNT * 100).max(MAX_COUNT * 100), // positive or negative
   description: z.string().min(1, "Adjustment reason is required"),
 });
 
@@ -1234,16 +1294,16 @@ export const shiftSchema = z.object({
 
 export const createShiftSchema = z.object({
   outletId: z.string().uuid("Invalid outlet ID"),
-  name: z.string().min(1).max(100),
-  startTime: z.string().regex(/^\d{2}:\d{2}$/, "Must be HH:mm format"),
-  endTime: z.string().regex(/^\d{2}:\d{2}$/, "Must be HH:mm format"),
+  name: nameText(100),
+  startTime: clockTime,
+  endTime: clockTime,
   isActive: z.boolean().default(true),
 });
 
 export const updateShiftSchema = z.object({
-  name: z.string().min(1).max(100).optional(),
-  startTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
-  endTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+  name: nameText(100).optional(),
+  startTime: clockTime.optional(),
+  endTime: clockTime.optional(),
   isActive: z.boolean().optional(),
 });
 
@@ -1285,17 +1345,17 @@ export const createAttendanceSchema = z.object({
   userId: z.string().uuid(),
   outletId: z.string().uuid(),
   shiftId: z.string().uuid().optional(),
-  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Must be YYYY-MM-DD"),
+  date: calendarDay,
   status: attendanceStatusEnum.default("PRESENT"),
-  clockIn: z.coerce.date().optional(),
-  clockOut: z.coerce.date().optional(),
+  clockIn: moment.optional(),
+  clockOut: moment.optional(),
   notes: z.string().optional(),
 });
 
 export const updateAttendanceSchema = z.object({
   status: attendanceStatusEnum.optional(),
-  clockIn: z.coerce.date().optional().nullable(),
-  clockOut: z.coerce.date().optional().nullable(),
+  clockIn: moment.optional().nullable(),
+  clockOut: moment.optional().nullable(),
   notes: z.string().optional().nullable(),
 });
 
@@ -1312,8 +1372,8 @@ export const clockOutSchema = z.object({
 export const listAttendanceQuerySchema = paginationSchema.extend({
   outletId: z.string().uuid("outletId is required"),
   userId: z.string().uuid().optional(),
-  date: z.string().optional(),
-  month: z.string().regex(/^\d{4}-\d{2}$/).optional(), // YYYY-MM
+  date: calendarDay.optional(),
+  month: calendarMonth.optional(), // YYYY-MM
   status: attendanceStatusEnum.optional(),
 });
 
@@ -1354,15 +1414,15 @@ export const payrollSchema = z.object({
 
 export const generatePayrollSchema = z.object({
   outletId: z.string().uuid("Invalid outlet ID"),
-  month: z.string().regex(/^\d{4}-\d{2}$/, "Must be YYYY-MM format"),
+  month: calendarMonth,
   userId: z.string().uuid().optional(), // optional: generate for single user
 });
 
 export const updatePayrollSchema = z.object({
-  baseSalary: z.number().positive().optional(),
-  deductions: z.number().min(0).optional(),
-  bonus: z.number().min(0).optional(),
-  overtimeRate: z.number().min(0).optional(),
+  baseSalary: z.number().positive().max(MAX_MONEY).optional(),
+  deductions: z.number().min(0).max(MAX_MONEY).optional(),
+  bonus: z.number().min(0).max(MAX_MONEY).optional(),
+  overtimeRate: z.number().min(0).max(MAX_MONEY).optional(),
   status: payrollStatusEnum.optional(),
   notes: z.string().optional().nullable(),
 });
@@ -1370,7 +1430,7 @@ export const updatePayrollSchema = z.object({
 export const listPayrollsQuerySchema = paginationSchema.extend({
   outletId: z.string().uuid().optional(),
   userId: z.string().uuid().optional(),
-  month: z.string().regex(/^\d{4}-\d{2}$/).optional(),
+  month: calendarMonth.optional(),
   status: payrollStatusEnum.optional(),
 });
 
@@ -1383,21 +1443,21 @@ export type PayrollStatus = z.infer<typeof payrollStatusEnum>;
 
 export const salesReportQuerySchema = z.object({
   outletId: z.string().optional(),
-  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Must be YYYY-MM-DD"),
-  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Must be YYYY-MM-DD"),
+  startDate: calendarDay,
+  endDate: calendarDay,
   groupBy: z.enum(["day", "week", "month"]).default("day"),
 });
 
 export const inventoryReportQuerySchema = z.object({
   /** A branch id, or "all" / absent for every branch */
   outletId: z.string().optional(),
-  lowStockOnly: z.coerce.boolean().default(false),
+  lowStockOnly: queryFlag.transform((v) => v ?? false),
 });
 
 export const profitabilityReportQuerySchema = z.object({
   outletId: z.string().optional(),
-  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Must be YYYY-MM-DD"),
-  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Must be YYYY-MM-DD"),
+  startDate: calendarDay,
+  endDate: calendarDay,
 });
 
 export type SalesReportQuery = z.infer<typeof salesReportQuerySchema>;
@@ -1472,12 +1532,12 @@ export const grnItemSchema = z.object({
 
 export type Vendor = z.infer<typeof vendorSchema>;
 export const createVendorSchema = z.object({
-  name: z.string().min(1).max(255),
-  contactName: z.string().optional().nullable(),
-  phone: z.string().optional().nullable(),
-  email: z.string().email().optional().nullable(),
-  address: z.string().optional().nullable(),
-  gstNumber: z.string().optional().nullable(),
+  name: nameText(),
+  contactName: z.string().max(255).optional().nullable(),
+  phone: z.string().max(20).optional().nullable(),
+  email: z.string().email().max(255).optional().nullable(),
+  address: z.string().max(1000).optional().nullable(),
+  gstNumber: z.string().max(20).optional().nullable(),
 });
 export const updateVendorSchema = createVendorSchema.partial();
 export type CreateVendor = z.infer<typeof createVendorSchema>;
@@ -1491,21 +1551,21 @@ export type GRNItem = z.infer<typeof grnItemSchema>;
 
 const procurementLineSchema = z.object({
   inventoryItemId: z.string().uuid(),
-  quantity: z.number().positive().max(1_000_000),
+  quantity: z.number().min(0.001).max(1_000_000),
   unitPrice: z.number().min(0).max(10_000_000),
 });
 
 export const createPurchaseOrderSchema = z.object({
   outletId: z.string().uuid(),
   vendorId: z.string().uuid(),
-  expectedDeliveryDate: z.coerce.date().optional().nullable(),
+  expectedDeliveryDate: moment.optional().nullable(),
   notes: z.string().max(2000).optional().nullable(),
   items: z.array(procurementLineSchema).min(1, "Add at least one item").max(200),
 });
 
 export const updatePurchaseOrderSchema = z.object({
   vendorId: z.string().uuid().optional(),
-  expectedDeliveryDate: z.coerce.date().optional().nullable(),
+  expectedDeliveryDate: moment.optional().nullable(),
   notes: z.string().max(2000).optional().nullable(),
   items: z.array(procurementLineSchema).min(1).max(200).optional(),
 });
@@ -1518,13 +1578,13 @@ export const updatePurchaseOrderStatusSchema = z.object({
 export const createGrnSchema = z.object({
   outletId: z.string().uuid(),
   purchaseOrderId: z.string().uuid().optional().nullable(),
-  receivedDate: z.coerce.date().optional(),
+  receivedDate: moment.optional(),
   notes: z.string().max(2000).optional().nullable(),
   items: z
     .array(
       z.object({
         inventoryItemId: z.string().uuid(),
-        receivedQuantity: z.number().positive().max(1_000_000),
+        receivedQuantity: z.number().min(0.001).max(1_000_000),
         unitPrice: z.number().min(0).max(10_000_000),
       })
     )
@@ -1536,7 +1596,7 @@ export const listProcurementQuerySchema = z.object({
   outletId: z.string().optional(),
   status: purchaseOrderStatusEnum.optional(),
   vendorId: z.string().uuid().optional(),
-  page: z.coerce.number().int().min(1).default(1),
+  page: z.coerce.number().int().min(1).max(10_000_000).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
 
@@ -1593,7 +1653,7 @@ export const taxRuleSchema = z.object({
 });
 
 export const createTaxRuleSchema = z.object({
-  name: z.string().min(1).max(100),
+  name: nameText(100),
   type: z.enum(["GST", "VAT", "SERVICE_CHARGE"]),
   percentage: z.number().min(0).max(100),
   isCgstSgstSplit: z.boolean().default(false),
@@ -1651,7 +1711,7 @@ export type DeletionRequestStatus = (typeof DELETION_REQUEST_STATUSES)[number];
 export const listDeletionRequestsQuerySchema = z.object({
   status: z.enum(DELETION_REQUEST_STATUSES).optional(),
   outletId: z.string().uuid().optional(),
-  page: z.coerce.number().int().min(1).default(1),
+  page: z.coerce.number().int().min(1).max(10_000_000).default(1),
   limit: z.coerce.number().int().min(1).max(200).default(50),
 });
 

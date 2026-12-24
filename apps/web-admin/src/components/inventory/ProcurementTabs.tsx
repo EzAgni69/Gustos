@@ -21,7 +21,10 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { EmptyState } from "@/components/shared/EmptyState";
+import { localDay } from "@/lib/day";
+import { useLatest } from "@/lib/use-latest";
 import { apiFetch } from "@/lib/api-client";
+import { fetchAll } from "@/lib/fetch-all";
 import { getPersistedOutletId } from "@/lib/outlet-context";
 import { calculatePOTotal } from "@/lib/po-utils";
 import { useToast } from "@/lib/toast";
@@ -129,9 +132,9 @@ function useProcurementReferenceData(enabled: boolean) {
   const load = useCallback(async () => {
     setError(null);
     const [o, v, m] = await Promise.all([
-      apiFetch<Outlet[]>("/outlets?limit=100"),
+      apiFetch<Outlet[]>("/outlets"),
       apiFetch<Vendor[]>("/vendors"),
-      apiFetch<InventoryItem[]>("/inventory?limit=100"),
+      fetchAll<InventoryItem>("/inventory"),
     ]);
     if (!o.success || !v.success || !m.success) {
       setError(o.message ?? v.message ?? m.message ?? "Failed to load outlets, vendors and materials.");
@@ -312,12 +315,15 @@ export function PurchaseOrdersTab({ active }: { active: boolean }) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<{ po: PoRow; action: "SENT" | "CANCELLED" | "DELETE" } | null>(null);
 
+  const startLoad = useLatest();
   const load = useCallback(async () => {
+    const stillWanted = startLoad();
     setLoading(true);
     setError(null);
     const params = new URLSearchParams({ page: String(page), limit: String(PAGE_SIZE) });
     if (statusFilter) params.set("status", statusFilter);
     const res = await apiFetch<PoRow[]>(`/purchase-orders?${params}`);
+    if (!stillWanted()) return; // another page or status was picked meanwhile
     if (res.success && res.data) {
       setRows(res.data);
       setTotalPages(res.pagination?.totalPages || 1);
@@ -325,7 +331,7 @@ export function PurchaseOrdersTab({ active }: { active: boolean }) {
       setError(res.message ?? "Failed to load purchase orders.");
     }
     setLoading(false);
-  }, [page, statusFilter]);
+  }, [startLoad, page, statusFilter]);
 
   useEffect(() => {
     if (active) load();
@@ -333,7 +339,7 @@ export function PurchaseOrdersTab({ active }: { active: boolean }) {
 
   const openCreate = () => {
     setEditing(null);
-    setOutletId(defaultOutletId(ref.outlets));
+    setOutletId(defaultOutletId(ref.outlets.filter((o) => o.isActive)));
     setVendorId("");
     setExpectedDate("");
     setNotes("");
@@ -354,7 +360,7 @@ export function PurchaseOrdersTab({ active }: { active: boolean }) {
     setEditing(d);
     setOutletId(d.outletId);
     setVendorId(d.vendorId);
-    setExpectedDate(d.expectedDeliveryDate ? new Date(d.expectedDeliveryDate).toISOString().slice(0, 10) : "");
+    setExpectedDate(d.expectedDeliveryDate ? localDay(d.expectedDeliveryDate) : "");
     setNotes(d.notes ?? "");
     setLines(
       d.items.map((i) => ({ key: ++lineKey, inventoryItemId: i.inventoryItemId, quantity: String(i.quantity), unitPrice: String(i.unitPrice) }))
@@ -363,10 +369,13 @@ export function PurchaseOrdersTab({ active }: { active: boolean }) {
     setFormOpen(true);
   };
 
+  const startDetail = useLatest();
   const openDetail = async (po: PoRow) => {
+    const stillWanted = startDetail();
     setDetail(null);
     setDetailLoading(true);
     const res = await apiFetch<PurchaseOrderDetail>(`/purchase-orders/${po.id}`);
+    if (!stillWanted()) return; // closed or another one opened: do not pop up again
     setDetailLoading(false);
     if (res.success && res.data) setDetail(res.data);
     else toast({ title: "Could not open purchase order", description: res.message, variant: "error" });
@@ -569,7 +578,8 @@ export function PurchaseOrdersTab({ active }: { active: boolean }) {
                 <Label htmlFor="po-outlet">Outlet</Label>
                 <select id="po-outlet" className={selectClass} value={outletId} disabled={!!editing || saving} onChange={(e) => setOutletId(e.target.value)}>
                   <option value="">Select outlet…</option>
-                  {ref.outlets.map((o) => (
+                  {/* A closed branch orders nothing; it can still receive what is on its way */}
+                  {ref.outlets.filter((o) => o.isActive).map((o) => (
                     <option key={o.id} value={o.id}>
                       {o.name}
                     </option>
@@ -620,7 +630,7 @@ export function PurchaseOrdersTab({ active }: { active: boolean }) {
       </Dialog>
 
       {/* Detail */}
-      <Dialog open={detailLoading || !!detail} onOpenChange={(open) => !open && (setDetail(null), setDetailLoading(false))}>
+      <Dialog open={detailLoading || !!detail} onOpenChange={(open) => !open && (startDetail(), setDetail(null), setDetailLoading(false))}>
         <DialogContent className="sm:max-w-[680px] max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{detail ? detail.poNumber : "Purchase order"}</DialogTitle>
@@ -738,10 +748,13 @@ export function GrnTab({ active, onStockChanged }: { active: boolean; onStockCha
   const [detail, setDetail] = useState<GrnDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
 
+  const startLoad = useLatest();
   const load = useCallback(async () => {
+    const stillWanted = startLoad();
     setLoading(true);
     setError(null);
     const res = await apiFetch<GrnRow[]>(`/grns?page=${page}&limit=${PAGE_SIZE}`);
+    if (!stillWanted()) return;
     if (res.success && res.data) {
       setRows(res.data);
       setTotalPages(res.pagination?.totalPages || 1);
@@ -749,20 +762,23 @@ export function GrnTab({ active, onStockChanged }: { active: boolean; onStockCha
       setError(res.message ?? "Failed to load goods received notes.");
     }
     setLoading(false);
-  }, [page]);
+  }, [startLoad, page]);
 
   useEffect(() => {
     if (active) load();
   }, [active, load]);
 
   /** Purchase orders that can still receive goods at an outlet. */
+  const startOpenPos = useLatest();
   const loadOpenPos = async (forOutletId: string) => {
+    const stillWanted = startOpenPos();
     setOpenPos([]);
     if (!forOutletId) return;
     const [sent, partial] = await Promise.all([
       apiFetch<PoRow[]>(`/purchase-orders?outletId=${forOutletId}&status=SENT&limit=100`),
       apiFetch<PoRow[]>(`/purchase-orders?outletId=${forOutletId}&status=PARTIAL&limit=100`),
     ]);
+    if (!stillWanted()) return; // another branch receives the goods
     setOpenPos([...(partial.data ?? []), ...(sent.data ?? [])]);
   };
 
@@ -771,7 +787,7 @@ export function GrnTab({ active, onStockChanged }: { active: boolean; onStockCha
     setOutletId(outlet);
     setPoId("");
     setPo(null);
-    setReceivedDate(new Date().toISOString().slice(0, 10));
+    setReceivedDate(localDay());
     setNotes("");
     setLines([newLine()]);
     setFormError(null);
@@ -779,7 +795,9 @@ export function GrnTab({ active, onStockChanged }: { active: boolean; onStockCha
     loadOpenPos(outlet);
   };
 
+  const startPo = useLatest();
   const choosePo = async (id: string) => {
+    const stillWanted = startPo();
     setPoId(id);
     setPo(null);
     setFormError(null);
@@ -789,6 +807,7 @@ export function GrnTab({ active, onStockChanged }: { active: boolean; onStockCha
     }
     setPoLoading(true);
     const res = await apiFetch<PurchaseOrderDetail>(`/purchase-orders/${id}`);
+    if (!stillWanted()) return;
     setPoLoading(false);
     if (!res.success || !res.data) {
       setPoId("");
@@ -847,10 +866,13 @@ export function GrnTab({ active, onStockChanged }: { active: boolean; onStockCha
     else load();
   };
 
+  const startDetail = useLatest();
   const openDetail = async (grn: GrnRow) => {
+    const stillWanted = startDetail();
     setDetail(null);
     setDetailLoading(true);
     const res = await apiFetch<GrnDetail>(`/grns/${grn.id}`);
+    if (!stillWanted()) return; // closed or another one opened: do not pop up again
     setDetailLoading(false);
     if (res.success && res.data) setDetail(res.data);
     else toast({ title: "Could not open goods received note", description: res.message, variant: "error" });
@@ -982,7 +1004,7 @@ export function GrnTab({ active, onStockChanged }: { active: boolean; onStockCha
                   id="grn-date"
                   type="date"
                   value={receivedDate}
-                  max={new Date().toISOString().slice(0, 10)}
+                  max={localDay()}
                   disabled={saving}
                   onChange={(e) => setReceivedDate(e.target.value)}
                 />
@@ -1029,7 +1051,7 @@ export function GrnTab({ active, onStockChanged }: { active: boolean; onStockCha
       </Dialog>
 
       {/* Detail */}
-      <Dialog open={detailLoading || !!detail} onOpenChange={(open) => !open && (setDetail(null), setDetailLoading(false))}>
+      <Dialog open={detailLoading || !!detail} onOpenChange={(open) => !open && (startDetail(), setDetail(null), setDetailLoading(false))}>
         <DialogContent className="sm:max-w-[620px] max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{detail ? detail.grnNumber : "Goods received note"}</DialogTitle>

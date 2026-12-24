@@ -1,3 +1,4 @@
+import { lineAmount } from "@gusto/core-logic";
 import React from "react";
 import { useCartStore } from "../../store/useCartStore";
 import { useUIStore } from "../../store/useUIStore";
@@ -51,7 +52,7 @@ export const HoldBillsModal: React.FC = () => {
         <div className="p-6 overflow-y-auto space-y-3 flex-1">
           {heldBills.map((bill) => {
             const itemCount = bill.items.reduce((sum, i) => sum + i.quantity, 0);
-            const subtotal = bill.items.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0);
+            const subtotal = bill.items.reduce((sum, i) => sum + lineAmount(i), 0);
             const elapsedMins = Math.round((Date.now() - new Date(bill.heldAt).getTime()) / (1000 * 60));
 
             return (

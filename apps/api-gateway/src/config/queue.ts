@@ -7,6 +7,7 @@
 import { Queue } from "bullmq";
 import Redis from "ioredis";
 import dotenv from "dotenv";
+import { HttpError } from "../utils/http-error.js";
 
 dotenv.config();
 
@@ -51,10 +52,33 @@ export const inventoryQueue = new Queue("inventory-deduction", {
   },
 });
 
+/** Waiting for Redis gives up after this long. */
+const QUEUE_TIMEOUT_MS = 4_000;
+
+/**
+ * Wait until work is safely in the queue, or answer 503 so the sender keeps it
+ * and tries again. (The Redis client itself would wait for ever.) If Redis
+ * comes back later the work may be queued after all, so use a jobId.
+ */
+export async function queued<T>(work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new HttpError(503, "The server cannot take this right now. Please try again in a minute.")), QUEUE_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    work.catch(() => undefined); // it may still fail after we stopped waiting
+  }
+}
+
 /**
  * Ask the worker to bring stock in line with an order's current state.
- * Never throws: a Redis outage must not fail the ERP request (the next
- * change to the order, or a manual stock adjustment, corrects it).
+ * Never throws: a Redis outage must not fail the ERP request. The job is sent
+ * when Redis is back; after a restart `requeueRecentErpOrders` asks again.
  */
 export async function queueInventoryReconcile(input: {
   orderId: string;
@@ -62,12 +86,11 @@ export async function queueInventoryReconcile(input: {
   organizationId: string;
   outletId: string;
 }): Promise<void> {
-  try {
-    await Promise.race([
-      inventoryQueue.add("reconcile-order", input),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("Redis timeout")), 2_000)),
-    ]);
-  } catch (err) {
+  const work = inventoryQueue.add("reconcile-order", input).catch((err) => {
     console.error(`[Inventory] Could not queue stock reconcile for ${input.orderNumber}:`, err instanceof Error ? err.message : err);
-  }
+  });
+  if (redisConnection.status !== "ready") return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([work, new Promise((resolve) => { timer = setTimeout(resolve, 2_000); })]);
+  clearTimeout(timer);
 }

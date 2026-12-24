@@ -1,3 +1,4 @@
+import { lineAmount } from "@gusto/core-logic";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { apiClient } from "../../api/client";
 import { useUIStore } from "../../store/useUIStore";
@@ -294,9 +295,9 @@ export const DayHistoryModal: React.FC = () => {
         name: i.menuItemName,
         quantity: i.quantity,
         unitPrice: i.unitPrice,
-        amount: Math.round(i.unitPrice * i.quantity * 100) / 100,
+        amount: lineAmount(i),
         variantName: i.variantName ?? undefined,
-        modifiers: i.modifiers,
+        modifiers: [...i.modifiers, ...i.addOns.map((a) => `+${a.name}`)],
         notes: i.notes ?? undefined,
       })),
       subtotal: o.invoice?.subtotal ?? o.subtotal,
@@ -712,7 +713,7 @@ const OrderDetail: React.FC<{
                     </td>
                     <td className="text-right px-3 py-1.5 font-mono">{i.quantity}</td>
                     <td className="text-right px-3 py-1.5 font-mono">{inr(i.unitPrice)}</td>
-                    <td className={`text-right px-3 py-1.5 font-mono ${isVoid ? "line-through" : ""}`}>{inr(i.unitPrice * i.quantity)}</td>
+                    <td className={`text-right px-3 py-1.5 font-mono ${isVoid ? "line-through" : ""}`}>{inr(lineAmount(i))}</td>
                   </tr>
                 );
               })}

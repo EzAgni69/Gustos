@@ -7,10 +7,25 @@
  */
 
 import type { Server as SocketIOServer } from "socket.io";
+import { eq } from "drizzle-orm";
+import * as schema from "@gusto/db-schema/local";
+import { db } from "../db/index.js";
 import { afterCommit } from "../db/tx.js";
 
 let io: SocketIOServer | null = null;
 const lockedTables = new Map<string, { lockedBy: string; socketId: string }>(); // tableId -> lock owner
+
+function tableExists(tableId: string): boolean {
+  return !!db.select({ id: schema.diningTables.id }).from(schema.diningTables).where(eq(schema.diningTables.id, tableId)).get();
+}
+
+/** Everything on the shop Wi-Fi can listen here: guests' names and numbers stay out of it. */
+function withoutCustomer(data: Record<string, unknown>): Record<string, unknown> {
+  const order = data.order as Record<string, unknown> | null | undefined;
+  if (!order || typeof order !== "object") return data;
+  const { customerName: _n, customerPhone: _p, customerId: _i, ...rest } = order;
+  return { ...data, order: rest };
+}
 
 /**
  * Initialize Socket.IO event handlers.
@@ -20,12 +35,12 @@ export function initSocketEvents(socketServer: SocketIOServer): void {
 
   io.on("connection", (socket) => {
 
-    socket.on("join:kitchen", (outletId?: string) => {
+    socket.on("join:kitchen", (outletId?: unknown) => {
       socket.join("kitchen");
-      if (outletId) {
+      if (typeof outletId === "string" && outletId && outletId.length <= 64) {
         socket.join(`kitchen:${outletId}`);
       }
-      console.log(`[Socket.IO] ${socket.id} joined kitchen channel${outletId ? ` (${outletId})` : ""}`);
+      console.log(`[Socket.IO] ${socket.id} joined kitchen channel`);
     });
 
     socket.on("join:captain", () => {
@@ -50,8 +65,8 @@ export function initSocketEvents(socketServer: SocketIOServer): void {
 
     socket.on("table:lock", (data: { tableId?: unknown; lockedBy?: unknown } | undefined) => {
       const tableId = typeof data?.tableId === "string" ? data.tableId : "";
-      const lockedBy = typeof data?.lockedBy === "string" && data.lockedBy.trim() ? data.lockedBy.trim() : "Staff";
-      if (!tableId) return;
+      const lockedBy = typeof data?.lockedBy === "string" && data.lockedBy.trim() ? data.lockedBy.trim().slice(0, 60) : "Staff";
+      if (!tableId || tableId.length > 64 || !tableExists(tableId)) return;
 
       const existing = lockedTables.get(tableId);
       if (existing && existing.socketId !== socket.id) {
@@ -114,7 +129,7 @@ export function emitKOTStatusUpdate(
  * Emit an order update to captains and POS.
  */
 export function emitOrderUpdated(orderData: Record<string, unknown>): void {
-  afterCommit(() => { io?.emit("order:updated", orderData); });
+  afterCommit(() => { io?.emit("order:updated", withoutCustomer(orderData)); });
 
   // Every local order change (POS or Captain app) is mirrored to the Cloud ERP.
   // Updates relayed *from* the cloud carry no local change, so the snapshot hash
@@ -213,12 +228,14 @@ export function emitTableSwapped(data: {
   tableBName: string;
   orderAId?: string | null;
   orderBId?: string | null;
+  statusA?: string;
+  statusB?: string;
 }): void {
   afterCommit(() => { io?.emit("table:swapped", data); });
   // Clients (Captain, POS UI) and the Cloud ERP only react to the generic events,
   // so re-announce both tables and both orders.
-  emitTableStatusChanged({ tableId: data.tableAId, tableName: data.tableAName, status: "OCCUPIED", orderId: data.orderBId ?? undefined });
-  emitTableStatusChanged({ tableId: data.tableBId, tableName: data.tableBName, status: "OCCUPIED", orderId: data.orderAId ?? undefined });
+  emitTableStatusChanged({ tableId: data.tableAId, tableName: data.tableAName, status: data.statusA ?? "OCCUPIED", orderId: data.orderBId ?? undefined });
+  emitTableStatusChanged({ tableId: data.tableBId, tableName: data.tableBName, status: data.statusB ?? "OCCUPIED", orderId: data.orderAId ?? undefined });
   if (data.orderAId) emitOrderUpdated({ type: "TABLE_SWAPPED", orderId: data.orderAId });
   if (data.orderBId) emitOrderUpdated({ type: "TABLE_SWAPPED", orderId: data.orderBId });
 }

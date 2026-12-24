@@ -10,6 +10,7 @@
  * PUT    /api/v1/inventory/:id       — Update item; currentStock / minimumStock need body.outletId
  * DELETE /api/v1/inventory/:id       — Delete item (owner / head office)
  * POST   /api/v1/inventory/transfer  — Move stock from one branch to another
+ * GET    /api/v1/inventory/transfer-targets — Branches stock can be sent to (id and name only)
  *
  * A branch user only sees and changes their own branch's stock (their
  * `outletId` is filled in for them), and may send stock to another branch
@@ -17,7 +18,7 @@
  */
 
 import type { FastifyInstance, FastifyRequest } from "fastify";
-import { eq, and, count, ilike, inArray, sql } from "drizzle-orm";
+import { eq, and, count, ilike, inArray } from "drizzle-orm";
 import {
   createInventoryItemSchema,
   updateInventoryItemSchema,
@@ -29,19 +30,16 @@ import { db } from "../db/index.js";
 import { getOrganizationId, requireMinRole } from "../middleware/auth.js";
 import { success, paginated, error } from "../utils/response.js";
 import { branchScope, requireAllBranches } from "../utils/branch-scope.js";
-import { branchBalance, moveStock, setMinimumStock } from "../utils/stock.js";
+import { branchBalance, lockStock, moveStock, setMinimumStock } from "../utils/stock.js";
+import { canAccessOutlet } from "../utils/branch-scope.js";
+import { HttpError } from "../utils/http-error.js";
+import { outletInOrg, requireOpenOutlet, requireOutlet } from "../utils/outlets.js";
+import { contains } from "../utils/search.js";
 
 type ItemRow = typeof cloudSchema.inventoryItems.$inferSelect;
 
 const isBranchId = (v: unknown): v is string =>
   typeof v === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
-
-async function outletInOrg(orgId: string, outletId: string) {
-  return db.query.outlets.findFirst({
-    where: and(eq(cloudSchema.outlets.id, outletId), eq(cloudSchema.outlets.organizationId, orgId)),
-    columns: { id: true, name: true },
-  });
-}
 
 /**
  * Attach stock to catalogue items: one branch's numbers, or the total over
@@ -69,8 +67,11 @@ async function withStock(orgId: string, items: ItemRow[], outletId: string | nul
         )
     : [];
 
+  const byItem = new Map<string, typeof rows>();
+  for (const r of rows) byItem.set(r.inventoryItemId, [...(byItem.get(r.inventoryItemId) ?? []), r]);
+
   return items.map((item) => {
-    const mine = rows.filter((r) => r.inventoryItemId === item.id);
+    const mine = byItem.get(item.id) ?? [];
     const base = {
       id: item.id,
       organizationId: item.organizationId,
@@ -125,7 +126,7 @@ export async function inventoryRoutes(fastify: FastifyInstance) {
     if (outletId && !(await outletInOrg(orgId, outletId))) return reply.status(404).send(error("Outlet not found"));
 
     const conditions = [eq(cloudSchema.inventoryItems.organizationId, orgId)];
-    if (query.search) conditions.push(ilike(cloudSchema.inventoryItems.name, `%${query.search}%`));
+    if (query.search) conditions.push(ilike(cloudSchema.inventoryItems.name, contains(query.search)));
     const where = and(...conditions);
 
     const [items, totalResult] = await Promise.all([
@@ -133,7 +134,7 @@ export async function inventoryRoutes(fastify: FastifyInstance) {
         where,
         limit: query.limit,
         offset: (query.page - 1) * query.limit,
-        orderBy: (i, { asc }) => [asc(i.name)],
+        orderBy: (i, { asc }) => [asc(i.name), asc(i.id)],
       }),
       db.select({ count: count() }).from(cloudSchema.inventoryItems).where(where),
     ]);
@@ -152,9 +153,7 @@ export async function inventoryRoutes(fastify: FastifyInstance) {
     if (body.currentStock !== 0 && !body.outletId) {
       return reply.status(400).send(error("Choose the branch that holds the opening stock"));
     }
-    if (body.outletId && !(await outletInOrg(orgId, body.outletId))) {
-      return reply.status(400).send(error("Outlet not found in your organization"));
-    }
+    if (body.outletId) await requireOutlet(orgId, body.outletId);
 
     const item = await db.transaction(async (tx) => {
       const [created] = await tx
@@ -194,62 +193,67 @@ export async function inventoryRoutes(fastify: FastifyInstance) {
     const orgId = getOrganizationId(request);
     const body = stockTransferSchema.parse(request.body);
 
+    // Stock may leave a closed branch, but not arrive there
     const [from, to, item] = await Promise.all([
-      outletInOrg(orgId, body.fromOutletId),
-      outletInOrg(orgId, body.toOutletId),
+      requireOutlet(orgId, body.fromOutletId),
+      requireOpenOutlet(orgId, body.toOutletId),
       db.query.inventoryItems.findFirst({
         where: and(eq(cloudSchema.inventoryItems.id, body.inventoryItemId), eq(cloudSchema.inventoryItems.organizationId, orgId)),
       }),
     ]);
-    if (!from || !to) return reply.status(400).send(error("Outlet not found in your organization"));
     if (!item) return reply.status(404).send(error("Inventory item not found"));
 
     const qty = Math.round(body.quantity * 1000) / 1000;
     const note = body.notes?.trim() ? ` — ${body.notes.trim()}` : "";
-    try {
-      const result = await db.transaction(async (tx) => {
-        // Lock the sending branch's row so two transfers cannot overdraw it
-        await tx.execute(
-          sql`select 1 from ${cloudSchema.outletStock} where ${cloudSchema.outletStock.outletId} = ${from.id} and ${cloudSchema.outletStock.inventoryItemId} = ${item.id} for update`
-        );
-        const available = await branchBalance(tx, from.id, item.id);
-        if (available + 0.0005 < qty) {
-          throw Object.assign(new Error(`${from.name} only has ${available} ${item.unit} of ${item.name}`), { statusCode: 400 });
-        }
-        const out = await moveStock(tx, {
-          organizationId: orgId,
-          outletId: from.id,
-          inventoryItemId: item.id,
-          delta: -qty,
-          type: "MANUAL_REMOVE",
-          notes: `Transfer to ${to.name}${note}`,
-        });
-        const into = await moveStock(tx, {
-          organizationId: orgId,
-          outletId: to.id,
-          inventoryItemId: item.id,
-          delta: qty,
-          type: "MANUAL_ADD",
-          notes: `Transfer from ${from.name}${note}`,
-        });
-        return { from: out.currentStock, to: into.currentStock };
+    const result = await db.transaction(async (tx) => {
+      // Both balances are held, so two transfers can neither overdraw nor deadlock
+      await lockStock(tx, orgId, [from, to].map((o) => ({ outletId: o.id, inventoryItemId: item.id })));
+      const available = await branchBalance(tx, from.id, item.id);
+      if (available + 0.0005 < qty) {
+        throw new HttpError(400, `${from.name} only has ${available} ${item.unit} of ${item.name}`);
+      }
+      const out = await moveStock(tx, {
+        organizationId: orgId,
+        outletId: from.id,
+        inventoryItemId: item.id,
+        delta: -qty,
+        type: "MANUAL_REMOVE",
+        notes: `Transfer to ${to.name}${note}`,
       });
-      return reply.send(
-        success(
-          {
-            inventoryItemId: item.id,
-            quantity: qty,
-            from: { outletId: from.id, outletName: from.name, currentStock: result.from },
-            to: { outletId: to.id, outletName: to.name, currentStock: result.to },
-          },
-          `Moved ${qty} ${item.unit} of ${item.name} from ${from.name} to ${to.name}`
-        )
-      );
-    } catch (err) {
-      const status = (err as { statusCode?: number }).statusCode;
-      if (status && status < 500) return reply.status(status).send(error((err as Error).message));
-      throw err;
-    }
+      const into = await moveStock(tx, {
+        organizationId: orgId,
+        outletId: to.id,
+        inventoryItemId: item.id,
+        delta: qty,
+        type: "MANUAL_ADD",
+        notes: `Transfer from ${from.name}${note}`,
+      });
+      return { from: out.currentStock, to: into.currentStock };
+    });
+    return reply.send(
+      success(
+        {
+          inventoryItemId: item.id,
+          quantity: qty,
+          from: { outletId: from.id, outletName: from.name, currentStock: result.from },
+          // How much another branch holds is not this branch's business
+          to: { outletId: to.id, outletName: to.name, currentStock: canAccessOutlet(request, to.id) ? result.to : null },
+        },
+        `Moved ${qty} ${item.unit} of ${item.name} from ${from.name} to ${to.name}`
+      )
+    );
+  });
+
+  // ─── Branches stock can be sent to ───
+  // A branch user cannot list other branches; to send stock they need the names.
+  fastify.get("/api/v1/inventory/transfer-targets", { preHandler: [requireMinRole("MANAGER")] }, async (request, reply) => {
+    const outlets = await db.query.outlets.findMany({
+      where: and(eq(cloudSchema.outlets.organizationId, getOrganizationId(request)), eq(cloudSchema.outlets.isActive, true)),
+      columns: { id: true, name: true },
+      orderBy: (o, { asc }) => [asc(o.name), asc(o.id)],
+    });
+    const own = branchScope(request);
+    return reply.send(success(outlets.filter((o) => o.id !== own)));
   });
 
   // ─── Get Inventory Item ───
@@ -282,9 +286,7 @@ export async function inventoryRoutes(fastify: FastifyInstance) {
     if (changesStock && !body.outletId) {
       return reply.status(400).send(error("Choose the branch whose stock you are changing"));
     }
-    if (body.outletId && !(await outletInOrg(orgId, body.outletId))) {
-      return reply.status(400).send(error("Outlet not found in your organization"));
-    }
+    if (body.outletId) await requireOutlet(orgId, body.outletId);
     // The catalogue is shared by every branch, so only the owner / head office renames or re-prices it
     const changesCatalogue =
       body.name !== undefined || body.unit !== undefined || body.costPerUnit !== undefined || body.expiryDate !== undefined;
@@ -299,14 +301,13 @@ export async function inventoryRoutes(fastify: FastifyInstance) {
         if (body.expiryDate !== undefined) updateData.expiryDate = body.expiryDate || null;
         await tx.update(cloudSchema.inventoryItems).set(updateData).where(eq(cloudSchema.inventoryItems.id, id));
       }
+      // Held before looking, so two counts at once are booked one after the other
+      if (body.outletId && changesStock) await lockStock(tx, orgId, [{ outletId: body.outletId, inventoryItemId: id }]);
       if (body.outletId && body.minimumStock !== undefined) {
         await setMinimumStock(tx, orgId, body.outletId, id, body.minimumStock);
       }
       if (body.outletId && body.currentStock !== undefined) {
         // A stock count: book the difference so the history adds up
-        await tx.execute(
-          sql`select 1 from ${cloudSchema.outletStock} where ${cloudSchema.outletStock.outletId} = ${body.outletId} and ${cloudSchema.outletStock.inventoryItemId} = ${id} for update`
-        );
         const before = await branchBalance(tx, body.outletId, id);
         const delta = Math.round((body.currentStock - before) * 1000) / 1000;
         if (delta !== 0) {

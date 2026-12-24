@@ -1,8 +1,8 @@
 "use client";
 
 import { useToast } from "@/lib/toast";
-import { useEffect, useState } from "react";
-import { type Payroll, type Outlet, type PayrollStatus } from "@gusto/api-contracts";
+import { useCallback, useEffect, useState } from "react";
+import { type Payroll, type PayrollStatus } from "@gusto/api-contracts";
 import {
   Card, CardContent, CardDescription, CardHeader, CardTitle,
 } from "@/components/ui/card";
@@ -13,6 +13,9 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { IndianRupee, Loader2 } from "lucide-react";
 import { apiFetch } from "@/lib/api-client";
+import { useBranch } from "@/lib/use-branch";
+import { OutletSwitcher } from "@/components/shared/OutletSwitcher";
+import { fetchAll } from "@/lib/fetch-all";
 import Link from "next/link";
 
 const STATUS_CONFIG: Record<PayrollStatus, { label: string; className: string }> = {
@@ -22,48 +25,59 @@ const STATUS_CONFIG: Record<PayrollStatus, { label: string; className: string }>
   PAID: { label: "Paid", className: "bg-emerald-100 text-emerald-700" },
 };
 
+type PayrollRow = Payroll & { user?: { name: string } | null };
+
+/** This month by the local calendar (in UTC it is still last month early on the 1st). */
+function localMonth(): string {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+}
+
 export default function PayrollPage() {
   const { toast } = useToast();
-  const [payrolls, setPayrolls] = useState<Payroll[]>([]);
-  const [outlets, setOutlets] = useState<Outlet[]>([]);
-  const [selectedOutletId, setSelectedOutletId] = useState("");
-  const [selectedMonth, setSelectedMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [payrolls, setPayrolls] = useState<PayrollRow[]>([]);
+  const { outlets, outletId, selectOutlet, error: branchError } = useBranch();
+  const [selectedMonth, setSelectedMonth] = useState(localMonth);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [isGenerating, setIsGenerating] = useState(false);
 
-  const loadData = async () => {
-    setLoading(true);
-    setError("");
-    const outletsRes = await apiFetch<Outlet[]>("/outlets");
-    if (outletsRes.success && outletsRes.data && outletsRes.data.length > 0) {
-      setOutlets(outletsRes.data);
-      const outletId = outletsRes.data[0]!.id;
-      setSelectedOutletId(outletId);
-      const payrollsRes = await apiFetch<Payroll[]>(`/hr/payrolls?outletId=${outletId}&month=${selectedMonth}&limit=50`);
-      if (payrollsRes.success && payrollsRes.data) {
-        setPayrolls(payrollsRes.data);
-      } else {
-        setError(payrollsRes.message || "Failed to load payroll records.");
-      }
-    } else {
-      setError(outletsRes.message || "Failed to load outlets.");
-    }
+  const loadPayrolls = useCallback(
+    () => fetchAll<PayrollRow>(`/hr/payrolls?outletId=${outletId}&month=${selectedMonth}`),
+    [outletId, selectedMonth]
+  );
+  const show = (res: Awaited<ReturnType<typeof loadPayrolls>>) => {
+    setPayrolls(res.success && res.data ? res.data : []);
+    setError(res.success ? "" : res.message || "Failed to load payroll records.");
     setLoading(false);
   };
 
-  useEffect(() => { loadData(); }, []);
+  // Payroll of the picked branch and month; also after either is changed
+  useEffect(() => {
+    if (!outletId || !selectedMonth) return;
+    let stale = false;
+    setLoading(true);
+    loadPayrolls().then((res) => {
+      if (!stale) show(res); // unless another branch or month was picked meanwhile
+    });
+    return () => { stale = true; };
+  }, [outletId, selectedMonth, loadPayrolls]);
+  useEffect(() => {
+    if (branchError) { setError(branchError); setLoading(false); }
+  }, [branchError]);
 
   const handleGeneratePayroll = async () => {
-    if (!selectedOutletId) return;
+    if (!outletId || !selectedMonth) return;
+    const branch = outlets.find(o => o.id === outletId)?.name;
+    if (!confirm(`Generate the ${selectedMonth} payroll for ${branch}?\n\nEmployees who already have one for this month are skipped.`)) return;
     setIsGenerating(true);
-    const res = await apiFetch<Payroll[]>("/hr/payrolls/generate", {
+    const res = await apiFetch<{ generated: number }>("/hr/payrolls/generate", {
       method: "POST",
-      body: JSON.stringify({ outletId: selectedOutletId, month: selectedMonth }),
+      body: JSON.stringify({ outletId, month: selectedMonth }),
     });
     if (res.success) {
-      toast({ title: "Payroll generated", description: "Payroll records have been created.", variant: "success" });
-      await loadData();
+      toast({ title: "Payroll generated", description: `${res.data?.generated ?? 0} payroll records created.`, variant: "success" });
+      show(await loadPayrolls());
     } else {
       toast({ title: "Generation failed", description: res.message, variant: "error" });
     }
@@ -77,7 +91,8 @@ export default function PayrollPage() {
           <h1 className="text-2xl font-bold tracking-tight text-gray-900">HR — Payroll</h1>
           <p className="text-gray-500">Review and manage employee payroll records.</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <OutletSwitcher outlets={outlets} currentOutletId={outletId} onOutletChange={selectOutlet} />
           <Input
             type="month"
             value={selectedMonth}
@@ -122,7 +137,7 @@ export default function PayrollPage() {
             <Table>
               <TableHeader>
                 <TableRow className="bg-gray-50 hover:bg-gray-50">
-                  <TableHead>Employee ID</TableHead>
+                  <TableHead>Employee</TableHead>
                   <TableHead>Month</TableHead>
                   <TableHead>Days Worked</TableHead>
                   <TableHead>Base Salary</TableHead>
@@ -138,7 +153,7 @@ export default function PayrollPage() {
                   const statusConfig = STATUS_CONFIG[payroll.status];
                   return (
                     <TableRow key={payroll.id}>
-                      <TableCell className="font-mono text-xs text-gray-600">{payroll.userId.slice(0, 8)}...</TableCell>
+                      <TableCell className="font-medium text-gray-900">{payroll.user?.name ?? payroll.userId.slice(0, 8)}</TableCell>
                       <TableCell className="text-gray-700">{payroll.month}</TableCell>
                       <TableCell className="text-gray-600">{payroll.daysWorked}/{payroll.totalDays}</TableCell>
                       <TableCell className="font-medium">₹{Number(payroll.baseSalary).toLocaleString("en-IN")}</TableCell>

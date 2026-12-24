@@ -11,6 +11,7 @@ import { db } from "../db/index.js";
 import { queueSyncEvent } from "../services/sync.service.js";
 import { emitMenuUpdated } from "../socket/events.js";
 import { requireRole } from "../middleware/auth.js";
+import { queryText } from "../utils/input.js";
 import { buildAddOnResolver } from "../services/addon.service.js";
 
 const router = Router();
@@ -45,7 +46,8 @@ router.get("/categories", (_req, res) => {
  * add-ons it can be ordered with (managed in the Cloud ERP), [] if none.
  */
 router.get("/items", (req, res) => {
-  const { categoryId, available } = req.query;
+  const categoryId = queryText(req.query.categoryId);
+  const { available } = req.query;
 
   const activeCategories = db
     .select({ id: schema.menuCategories.id })
@@ -60,7 +62,7 @@ router.get("/items", (req, res) => {
     items = db
       .select()
       .from(schema.menuItems)
-      .where(eq(schema.menuItems.categoryId, categoryId as string))
+      .where(eq(schema.menuItems.categoryId, categoryId))
       .orderBy(schema.menuItems.sortOrder)
       .all();
   } else {

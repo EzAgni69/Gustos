@@ -50,7 +50,7 @@ function TabsList({
   return (
     <div
       className={cn(
-        "inline-flex h-10 items-center gap-1 rounded-lg bg-gray-100 p-1",
+        "inline-flex h-10 max-w-full items-center gap-1 overflow-x-auto rounded-lg bg-gray-100 p-1 [&>*]:shrink-0",
         className
       )}
       role="tablist"

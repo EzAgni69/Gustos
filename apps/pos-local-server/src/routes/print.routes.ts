@@ -14,12 +14,11 @@ import { db } from "../db/index.js";
 import { buildBillReceipt, renderToConsole, renderToEscPos } from "@gusto/printer";
 import {
   buildReceiptFromOrder,
-  calculateCartTotals,
-  type DiscountConfig,
-  type GSTRate,
+  getUniformHalfRate,
   type InvoiceRecord,
 } from "@gusto/core-logic";
 import { printBillTemplate, queuePrint, getPrintQueueStatus, retryAllFailedPrints, triggerCashDrawer, type PrintSource } from "../services/print.service.js";
+import { billTotals } from "../services/order.service.js";
 import { emitTableStatusChanged } from "../socket/events.js";
 
 const router = Router();
@@ -72,6 +71,10 @@ function buildOrderBill(orderId: string, duplicate = false) {
   }
 
   const invoice = db.select().from(schema.invoices).where(eq(schema.invoices.orderId, orderId)).get() ?? null;
+  if (order.status === "CANCELLED" || order.status === "MERGED" || (invoice && !invoice.isPaid)) {
+    // A receipt for it would look like proof of payment
+    return { error: `Order ${order.orderNumber} was ${order.status === "MERGED" ? "merged into another bill" : "cancelled"} — there is no bill to print` };
+  }
   const items = db
     .select()
     .from(schema.orderItems)
@@ -84,36 +87,17 @@ function buildOrderBill(orderId: string, duplicate = false) {
 
   let receiptInvoice: InvoiceRecord | null = invoice;
   if (!receiptInvoice) {
-    const discount: DiscountConfig | undefined = order.discountType && order.discountValue
-      ? {
-          type: order.discountType as "PERCENTAGE" | "FLAT",
-          value: order.discountValue,
-          label: order.discountLabel ?? undefined,
-        }
-      : undefined;
-    const totals = calculateCartTotals(
-      items.map((item) => ({
-        menuItemId: item.menuItemId,
-        menuItemName: item.menuItemName,
-        variantName: item.variantName ?? undefined,
-        quantity: item.quantity,
-        unitPrice: item.unitPrice,
-        gstRate: item.gstRate as GSTRate,
-        modifiers: item.modifiers ? JSON.parse(item.modifiers) : undefined,
-        notes: item.notes ?? undefined,
-        addOns: item.addOns ? JSON.parse(item.addOns) : undefined,
-      })),
-      discount
-    );
+    const totals = billTotals(order, items);
+    const halfRate = getUniformHalfRate(totals.taxBreakdown);
 
     receiptInvoice = {
       invoiceNumber: `BILL-${order.orderNumber}`,
       receiptStatus: "ORIGINAL",
       subtotal: totals.subtotal,
       discountAmount: totals.discountAmount,
-      cgstRate: 2.5,
+      cgstRate: halfRate,
       cgstAmount: totals.totalCgst,
-      sgstRate: 2.5,
+      sgstRate: halfRate,
       sgstAmount: totals.totalSgst,
       totalQuantity: totals.totalQuantity,
       totalAmount: totals.grandTotal,
@@ -194,10 +178,13 @@ router.post("/bill/:orderId", async (req, res) => {
   try {
     const source = parsePrintSource(req.body?.source);
     // Queue the print job for offline resilience
-    await queuePrint(bill.printTemplate, "BILL", source);
-    
+    void queuePrint(bill.printTemplate, "BILL", source); // the counter does not wait for the paper
+
     // If dine-in order and unpaid, mark table as BILLED
-    if (!bill.isPaid && bill.order.tableId) {
+    const table = !bill.isPaid && bill.order.tableId
+      ? db.select().from(schema.diningTables).where(eq(schema.diningTables.id, bill.order.tableId)).get()
+      : undefined;
+    if (bill.order.tableId && table?.currentOrderId === bill.order.id) {
       db.update(schema.diningTables)
         .set({ status: "BILLED" })
         .where(eq(schema.diningTables.id, bill.order.tableId))
@@ -264,8 +251,8 @@ router.post("/reprint/:orderId", async (req, res) => {
   try {
     const source = parsePrintSource(req.body?.source);
     // Queue the reprint job
-    await queuePrint(bill.printTemplate, "BILL", source);
-    
+    void queuePrint(bill.printTemplate, "BILL", source); // the counter does not wait for the paper
+
     res.json({
       success: true,
       data: { printTemplate: bill.printTemplate },
@@ -329,6 +316,7 @@ router.post("/open-drawer", async (req, res) => {
   try {
     const source = parsePrintSource(req.body?.source);
     await triggerCashDrawer(source);
+    console.log(`[Cash Drawer] Opened by ${req.currentUser?.name}`);
     res.json({ success: true, message: "Cash drawer opened" });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "Failed to open cash drawer";
@@ -364,26 +352,8 @@ router.post("/pre-check/:orderId", async (req, res) => {
       return;
     }
 
-    const cartItems = items.map((item) => ({
-      menuItemId: item.menuItemId,
-      menuItemName: item.menuItemName,
-      variantName: item.variantName ?? undefined,
-      quantity: item.quantity,
-      unitPrice: item.unitPrice,
-      gstRate: item.gstRate as GSTRate,
-      modifiers: item.modifiers ? JSON.parse(item.modifiers) : undefined,
-      notes: item.notes ?? undefined,
-    }));
-
-    let discount: DiscountConfig | undefined;
-    if (order.discountType && order.discountValue) {
-      discount = {
-        type: order.discountType as "PERCENTAGE" | "FLAT",
-        value: order.discountValue,
-      };
-    }
-
-    const totals = calculateCartTotals(cartItems, discount);
+    const totals = billTotals(order, items);
+    const halfRate = getUniformHalfRate(totals.taxBreakdown);
     const outlet = getOutletConfig();
 
     let tableName: string | undefined;
@@ -397,7 +367,9 @@ router.post("/pre-check/:orderId", async (req, res) => {
       invoiceNumber: "--- PRE-CHECK ---",
       subtotal: totals.subtotal,
       discountAmount: totals.discountAmount,
+      cgstRate: halfRate,
       cgstAmount: totals.totalCgst,
+      sgstRate: halfRate,
       sgstAmount: totals.totalSgst,
       totalQuantity: totals.totalQuantity,
       totalAmount: totals.grandTotal,
@@ -427,7 +399,7 @@ router.post("/pre-check/:orderId", async (req, res) => {
     // Optionally print
     const source = parsePrintSource(req.body?.source);
     try {
-      await queuePrint(printTemplate, "BILL", source);
+      void queuePrint(printTemplate, "BILL", source);
     } catch (e) {
       console.error("Pre-check print failed", e);
     }
