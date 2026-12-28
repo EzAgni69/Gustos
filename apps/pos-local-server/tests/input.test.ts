@@ -1,6 +1,6 @@
 /** Rubbish in: the till must say no clearly, and keep working. */
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { Pos, TABLES, line, uuid } from "./harness.js";
+import { ITEMS, Pos, TABLES, line, uuid } from "./harness.js";
 
 const pos = new Pos();
 beforeAll(() => pos.start(), 60_000);
@@ -40,6 +40,7 @@ it("never breaks, whatever is typed into any field of any screen", async () => {
     ["POST", `${O}/kot/${kot}/cancel`, ["reason", "approvedBy"]],
     ["PATCH", `/kots/${kot}/status`, ["status"]],
     ["PUT", `/kots/${kot}/progress`, ["items"]],
+    ["POST", `/menu/items/${ITEMS[3]!.id}/back-on-sale`, ["pin"]],
     ["POST", `/orders/${paid.id}/correct-payment`, ["paymentMode", "paymentSubMethod", "paymentSplits", "reason", "approvedBy"], { reason: "r", approvedBy: "m" }],
     ["POST", `/orders/${paid.id}/reorder`, ["tableId", "orderMode"]],
     ["PATCH", `/tables/${TABLES[2]!.id}/status`, ["status"]],
@@ -75,7 +76,7 @@ it("never breaks, whatever is typed into any field of any screen", async () => {
 
   expect([...new Set(problems)].sort()).toEqual([]);
   // And the screens still open
-  for (const route of ["/orders", "/orders?active=true", "/tables", "/kots", "/kots/cancelled", "/expo/orders", "/orders/history", "/tables/reservations", `/shifts/${shift.id}/x-report`]) {
+  for (const route of ["/orders", "/orders?active=true", "/tables", "/kots", "/kots/cancelled", "/expo/orders", "/menu/kitchen", "/orders/history", "/tables/reservations", `/shifts/${shift.id}/x-report`]) {
     expect((await pos.request("GET", route)).status, route).toBe(200);
   }
 }, 90_000);

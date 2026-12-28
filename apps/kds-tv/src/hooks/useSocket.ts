@@ -93,6 +93,8 @@ interface UseSocketOptions {
   onStationStatus?: (payload: KotStationStatusPayload) => void;
   /** Portions ticked off, here or on another screen */
   onItemProgress?: (payload: KotItemProgressPayload) => void;
+  /** A dish was marked sold out or put back, or the menu changed */
+  onMenuUpdated?: () => void;
   /** Pass bumped or recalled a whole order (expo:order-ready / expo:order-recalled) */
   onExpoEvent?: (event: "order-ready" | "order-recalled", payload: Record<string, unknown>) => void;
 }
@@ -117,6 +119,7 @@ export function useSocket({
   onOrderModeChanged,
   onStationStatus,
   onItemProgress,
+  onMenuUpdated,
   onExpoEvent,
 }: UseSocketOptions) {
   const [serverUrl, setServerUrlState] = useState<string>(getInitialServerUrl);
@@ -139,6 +142,7 @@ export function useSocket({
   const onOrderModeChangedRef = useRef(onOrderModeChanged);
   const onStationStatusRef = useRef(onStationStatus);
   const onItemProgressRef = useRef(onItemProgress);
+  const onMenuUpdatedRef = useRef(onMenuUpdated);
   const onExpoEventRef = useRef(onExpoEvent);
 
   useEffect(() => {
@@ -151,8 +155,9 @@ export function useSocket({
     onOrderModeChangedRef.current = onOrderModeChanged;
     onStationStatusRef.current = onStationStatus;
     onItemProgressRef.current = onItemProgress;
+    onMenuUpdatedRef.current = onMenuUpdated;
     onExpoEventRef.current = onExpoEvent;
-  }, [onNewKOT, onStatusUpdate, onHydrate, onCancelKOT, onModifyKOT, onRushKOT, onOrderModeChanged, onStationStatus, onItemProgress, onExpoEvent]);
+  }, [onNewKOT, onStatusUpdate, onHydrate, onCancelKOT, onModifyKOT, onRushKOT, onOrderModeChanged, onStationStatus, onItemProgress, onMenuUpdated, onExpoEvent]);
 
   const setServerUrl = useCallback((url: string) => {
     const trimmed = url.trim().replace(/\/+$/, "");
@@ -324,6 +329,10 @@ export function useSocket({
 
     socket.on("kot:item-progress", (payload: KotItemProgressPayload) => {
       onItemProgressRef.current?.(payload);
+    });
+
+    socket.on("sync:menu-updated", () => {
+      onMenuUpdatedRef.current?.();
     });
 
     // ─── Expo / pass ───

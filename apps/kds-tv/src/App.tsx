@@ -25,6 +25,8 @@ import { ConnectionOverlay } from "./components/ConnectionOverlay";
 import { HistoryPanel } from "./components/HistoryPanel";
 import { ExpoBoard } from "./components/ExpoBoard";
 import { ItemTotals } from "./components/ItemTotals";
+import { SoldOutPanel } from "./components/SoldOutPanel";
+import { useDishes } from "./hooks/useDishes";
 import { MoreBelow } from "./components/MoreBelow";
 import { isFullyCancelled } from "./utils/cancelled";
 import { getItemTotals } from "./utils/itemTotals";
@@ -53,6 +55,9 @@ export function App() {
     }
   });
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [isSoldOutOpen, setIsSoldOutOpen] = useState(false);
+  const [menuRefreshKey, setMenuRefreshKey] = useState(0);
+  const refreshMenu = useCallback(() => setMenuRefreshKey((k) => k + 1), []);
   const [showTotals, setShowTotals] = useState(() => {
     try {
       return localStorage.getItem("kds-show-totals") !== "false";
@@ -194,6 +199,7 @@ export function App() {
     onHydrate: (kots, cancelled) => {
       hydrate(kots, cancelled);
       refreshExpo();
+      refreshMenu();
     },
     onCancelKOT: (payload) => {
       handleCancelKOT(payload);
@@ -213,8 +219,12 @@ export function App() {
     },
     onStationStatus: handleStationStatus,
     onItemProgress: (p) => setTicks(p.kotId, withoutPending(p.kotId, p.items)),
+    onMenuUpdated: refreshMenu,
     onExpoEvent: refreshExpo,
   });
+
+  const { dishes, markSoldOut, putBackOnSale } = useDishes(serverUrl, menuRefreshKey);
+  const closeSoldOut = useCallback(() => setIsSoldOutOpen(false), []);
 
   // ─── Timers ───
   const elapsedMap = useTimers(activeKots);
@@ -353,6 +363,8 @@ export function App() {
         bumpQueueLength={bumpQueueLength}
         showTotals={showTotals}
         onToggleTotals={isExpo ? undefined : toggleTotals}
+        soldOutCount={dishes.filter((d) => !d.isAvailable).length}
+        onOpenSoldOut={() => setIsSoldOutOpen(true)}
       />
 
       <main className={`kds-main ${totalsVisible ? "with-totals" : ""}`}>
@@ -401,6 +413,10 @@ export function App() {
         hasTickets={activeKots.length > 0 || completedKots.length > 0}
         queuedBumps={bumpQueueLength}
       />
+
+      {isSoldOutOpen && (
+        <SoldOutPanel dishes={dishes} onClose={closeSoldOut} onSoldOut={markSoldOut} onBackOnSale={putBackOnSale} />
+      )}
 
       <HistoryPanel
         isOpen={isHistoryOpen}

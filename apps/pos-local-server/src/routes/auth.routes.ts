@@ -5,31 +5,14 @@
  */
 
 import { Router, type Request, type Response } from "express";
-import { eq, and } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import * as schema from "@gusto/db-schema/local";
 import { db } from "../db/index.js";
 import { requireAuth } from "../middleware/auth.js";
-import {
-  issueSessionToken,
-  getLockoutSeconds,
-  recordFailedAttempt,
-  clearAttempts,
-} from "../services/session.service.js";
+import { issueSessionToken } from "../services/session.service.js";
+import { checkPin } from "../services/pin.service.js";
 
 const router = Router();
-
-/** Lower number = less privilege. Unknown roles rank lowest. */
-const ROLE_RANK: Record<string, number> = {
-  KITCHEN: 1,
-  WAITER: 2,
-  CAPTAIN: 2,
-  CASHIER: 3,
-  MANAGER: 4,
-  POS_ADMIN: 5,
-  ADMIN: 5,
-  OWNER: 6,
-  SUPER_ADMIN: 7,
-};
 
 function clientKey(req: Request): string {
   return `ip:${req.ip ?? req.socket.remoteAddress ?? "unknown"}`;
@@ -42,60 +25,22 @@ function clientKey(req: Request): string {
  */
 const handlePinLogin = (req: Request, res: Response) => {
   const body = (req.body ?? {}) as { pin?: unknown; userId?: unknown };
-  const pin = typeof body.pin === "string" ? body.pin.trim() : typeof body.pin === "number" ? String(body.pin) : "";
   const userId = typeof body.userId === "string" && body.userId ? body.userId : undefined;
 
-  if (!pin) {
-    res.status(400).json({ success: false, message: "PIN is required" });
-    return;
-  }
-
-  const ipKey = clientKey(req);
-  const userKey = userId ? `user:${userId}` : null;
-  const wait = Math.max(getLockoutSeconds(ipKey), userKey ? getLockoutSeconds(userKey) : 0);
-  if (wait > 0) {
-    res.setHeader("Retry-After", String(wait));
-    res.status(429).json({
+  const result = checkPin(clientKey(req), body.pin, { userId });
+  if (!result.ok) {
+    if (result.retryAfterSeconds) res.setHeader("Retry-After", String(result.retryAfterSeconds));
+    res.status(result.status).json({
       success: false,
-      message: `Too many incorrect PIN attempts. Try again in ${wait} second(s).`,
-      retryAfterSeconds: wait,
+      message: result.message,
+      ...(result.retryAfterSeconds ? { retryAfterSeconds: result.retryAfterSeconds } : {}),
     });
     return;
   }
 
-  const matches = db
-    .select()
-    .from(schema.localUsers)
-    .where(
-      userId
-        ? and(eq(schema.localUsers.id, userId), eq(schema.localUsers.pin, pin), eq(schema.localUsers.isActive, true))
-        : and(eq(schema.localUsers.pin, pin), eq(schema.localUsers.isActive, true))
-    )
-    .all();
-
-  if (matches.length === 0) {
-    recordFailedAttempt(ipKey);
-    if (userKey) recordFailedAttempt(userKey);
-    res.status(401).json({ success: false, message: "Invalid PIN" });
-    return;
-  }
-
-  // PIN-only login with a PIN shared by several staff: never guess upwards.
-  // Sign in as the least-privileged match so a shared PIN cannot escalate.
-  let user = matches[0]!;
-  if (matches.length > 1) {
-    user = [...matches].sort((a, b) => (ROLE_RANK[a.role] ?? 0) - (ROLE_RANK[b.role] ?? 0))[0]!;
-    console.warn(
-      `[Auth] PIN is shared by ${matches.length} active users (${matches.map((u) => u.name).join(", ")}). ` +
-        `Signed in as ${user.name} (${user.role}). Assign unique PINs in the ERP.`
-    );
-  }
-
-  clearAttempts(ipKey);
-  if (userKey) clearAttempts(userKey);
-
+  const { user } = result;
   const session = issueSessionToken(user.id);
-  const userData = { id: user.id, name: user.name, role: user.role };
+  const userData = user;
 
   res.json({
     success: true,

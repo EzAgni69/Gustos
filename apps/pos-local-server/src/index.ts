@@ -115,7 +115,8 @@ app.get("/health", (_req, res) => {
 //  - logging in and the staff list shown on the login screen
 //  - network discovery used by the Captain app's connect screen
 //  - the kitchen screens (KDS / Expo), which are shared wall-mounted devices
-//    with no user; they can only read tickets and bump their cooking status.
+//    with no user; they can only read tickets, bump their cooking status and mark
+//    dishes sold out (back on sale takes a manager's PIN).
 const PUBLIC_API_ROUTES: Array<{ method: string; pattern: RegExp }> = [
   { method: "POST", pattern: /^\/api\/auth\/(login|pin-login)\/?$/ },
   { method: "GET", pattern: /^\/api\/auth\/users\/?$/ },
@@ -126,6 +127,8 @@ const PUBLIC_API_ROUTES: Array<{ method: string; pattern: RegExp }> = [
   { method: "PUT", pattern: /^\/api\/kots\/[^/]+\/progress\/?$/ },
   { method: "POST", pattern: /^\/api\/kots\/[^/]+\/stations\/[^/]+\/(ready|recall)\/?$/ },
   { method: "GET", pattern: /^\/api\/expo\/(orders|recent)\/?$/ },
+  { method: "GET", pattern: /^\/api\/menu\/kitchen\/?$/ },
+  { method: "POST", pattern: /^\/api\/menu\/items\/[^/]+\/(sold-out|back-on-sale)\/?$/ },
   { method: "POST", pattern: /^\/api\/expo\/orders\/[^/]+\/(bump|recall)\/?$/ },
 ];
 

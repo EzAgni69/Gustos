@@ -29,6 +29,8 @@ interface HeaderProps {
   showTotals: boolean;
   /** Absent on the Expo screen, which has no totals */
   onToggleTotals?: () => void;
+  soldOutCount: number;
+  onOpenSoldOut: () => void;
 }
 
 export function Header({
@@ -43,6 +45,8 @@ export function Header({
   bumpQueueLength,
   showTotals,
   onToggleTotals,
+  soldOutCount,
+  onOpenSoldOut,
 }: HeaderProps) {
   const [time, setTime] = useState(new Date());
 
@@ -135,6 +139,17 @@ export function Header({
             Σ
           </button>
         )}
+
+        <button
+          className="kds-history-toggle-btn"
+          onClick={onOpenSoldOut}
+          title="Sold out dishes"
+          aria-label="Sold out dishes"
+          id="btn-soldout-open"
+        >
+          🚫
+          {soldOutCount > 0 && <span className="kds-history-badge">{soldOutCount}</span>}
+        </button>
 
         {/* History Toggle */}
         <button

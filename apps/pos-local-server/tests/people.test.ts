@@ -1,7 +1,7 @@
 /** Who may do what, on a shop Wi-Fi that strangers may be on too. */
 import { io, type Socket } from "socket.io-client";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { Pos, STAFF, TABLES, line, sleep, until } from "./harness.js";
+import { ITEMS, Pos, STAFF, TABLES, line, sleep, until } from "./harness.js";
 
 const pos = new Pos();
 beforeAll(() => pos.start(), 60_000);
@@ -36,6 +36,45 @@ it("does not let a kitchen login take payments, cancel bills or open the drawer"
   for (const [m, r, b] of [["POST", `/orders/${o.id}/checkout`, { paymentMode: "CASH" }], ["POST", `/orders/${o.id}/cancel`, {}], ["POST", `/orders/${o.id}/items/${o.items[0].id}/void`, { reason: "a", approvedBy: "b" }], ["POST", "/print/open-drawer", {}]] as const) {
     expect((await pos.request(m, r, b, "kitchen")).status, `${m} ${r}`).toBe(403);
   }
+});
+
+it("lets the kitchen mark a dish sold out, but only a manager's PIN puts it back", async () => {
+  const dish = ITEMS[1]!, R = `/menu/items/${dish.id}`;
+  const onSale = async () => (await pos.ok("GET", "/menu/kitchen")).find((d: any) => d.id === dish.id).isAvailable;
+  const back = async (pin?: unknown) => (await pos.request("POST", `${R}/back-on-sale`, { pin }, null)).status;
+  const list = await pos.request("GET", "/menu/kitchen", undefined, null);
+  expect(list.status).toBe(200);
+  expect(JSON.stringify(list.body)).not.toMatch(/price/i);
+
+  const screen = await connect();
+  const heard: any[] = [];
+  screen.on("sync:menu-updated", (d) => heard.push(d));
+  expect((await pos.request("POST", `${R}/sold-out`, {}, null)).status).toBe(200);
+  expect((await pos.request("POST", `${R}/sold-out`, {}, null)).status).toBe(200);
+  expect(await onSale()).toBe(false);
+  await expect(pos.order({ items: [line(1)] })).rejects.toThrow(/unavailable/);
+  const sent = () => pos.read("select payload from sync_outbox where event_type='MENU_ITEM_AVAILABILITY' and payload like ?", `%${dish.id}%`).length;
+  expect(sent()).toBe(1); // the second tap changed nothing
+
+  expect(await back()).toBe(400);
+  expect(await back("0000")).toBe(401);
+  for (const who of ["kitchen", "waiter", "cashier"] as const) expect(await back(STAFF[who].pin), who).toBe(403);
+  expect(await onSale()).toBe(false);
+  expect(await back(STAFF.manager.pin)).toBe(200);
+  expect(await onSale()).toBe(true);
+  expect(sent()).toBe(2);
+  await until(() => heard.length === 2, 3000, "both changes on the other screens");
+  screen.close();
+
+  expect((await pos.request("POST", `/menu/items/nope/sold-out`, {}, null)).status).toBe(404);
+  expect((await pos.request("PATCH", `${R}/availability`, { isAvailable: false }, null)).status).toBe(401);
+
+  // Guessing is slowed down, a cook's own PIN does not reset the count, and the counter can still sign in
+  const seen: number[] = [];
+  for (let i = 0; i < 10; i++) seen.push(await back(i % 2 ? STAFF.kitchen.pin : `1${i}00`));
+  expect(seen).toContain(429);
+  expect(await back(STAFF.manager.pin)).toBe(429);
+  expect((await pos.request("POST", "/auth/pin-login", { pin: STAFF.cashier.pin }, null)).status).toBe(200);
 });
 
 it("locks someone out the moment they are removed", async () => {

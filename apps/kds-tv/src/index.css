@@ -2417,12 +2417,103 @@ body {
   .kds-station-tab { padding: 10px 12px; white-space: nowrap; }
 }
 
-@media (max-width: 1500px) {
+@media (max-width: 1580px) {
   .kds-title-text, .kds-active-count-label { display: none; }
 }
 
-@media (max-width: 1250px) {
+@media (max-width: 1340px) {
   .kds-clock { display: none; }
   .kds-station-filters { gap: 4px; }
   .kds-station-tab { padding: 6px 8px; font-size: 0.75rem; white-space: normal; }
 }
+
+/* ─── Sold-out panel ─── */
+.kds-dish {
+  margin-bottom: 8px;
+  background: var(--kds-surface-elevated);
+  border: 1px solid var(--kds-border);
+  border-radius: 12px;
+}
+
+.kds-dish.is-sold-out { border-color: var(--kds-red); }
+
+.kds-dish-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  min-height: 56px;
+  padding: 10px 16px;
+  background: none;
+  border: 0;
+  border-radius: 12px;
+  color: var(--kds-text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.kds-dish-name {
+  min-width: 0;
+  font-size: 1.1rem;
+  font-weight: 700;
+  overflow-wrap: break-word;
+}
+
+.kds-dish-action {
+  flex-shrink: 0;
+  margin-left: 12px;
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--kds-text-secondary);
+}
+
+.kds-dish-none { margin: 4px 0 12px; color: var(--kds-text-secondary); }
+
+.kds-dish-heading {
+  margin: 20px 0 10px;
+  font-size: 1rem;
+  color: var(--kds-text-secondary);
+}
+
+.kds-dish-categories { display: flex; flex-wrap: wrap; margin: 0 -8px 4px 0; }
+.kds-dish-categories .kds-station-tab { margin: 0 8px 8px 0; }
+
+.kds-dish-confirm { padding: 4px 16px 16px; }
+.kds-dish-confirm p { margin: 0 0 12px; color: var(--kds-text-secondary); }
+.kds-dish-confirm .kds-dish-error { color: var(--kds-red); font-weight: 700; }
+
+.kds-dish-buttons { display: flex; }
+
+.kds-dish-buttons button,
+.kds-pin-pad button {
+  flex: 1;
+  min-height: 56px;
+  background: var(--kds-surface);
+  border: 1px solid var(--kds-border-light);
+  border-radius: 10px;
+  color: var(--kds-text-primary);
+  font-size: 1.05rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.kds-dish-buttons button + button { margin-left: 8px; }
+.kds-dish-buttons .is-danger { background: #b91c1c; border-color: #b91c1c; color: #fff; }
+
+.kds-pin-dots {
+  margin-bottom: 12px;
+  font-size: 1.6rem;
+  letter-spacing: 0.3em;
+  text-align: center;
+}
+
+.kds-pin-pad {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  grid-gap: 8px;
+  margin-bottom: 8px;
+}
+
+.kds-pin-pad button { font-size: 1.3rem; }
+.kds-pin-pad .is-ok { background: #15803d; border-color: #15803d; color: #fff; }
+.kds-pin-pad .is-ok[aria-disabled="true"] { opacity: 0.5; }
