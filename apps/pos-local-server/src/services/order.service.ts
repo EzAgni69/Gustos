@@ -2177,7 +2177,7 @@ export const splitOrderItemQuantity = atomicFn(function splitOrderItemQuantity(
       
     if (kotItem) {
       db.update(schema.kotItems)
-        .set({ quantity: remainingQuantity })
+        .set({ quantity: remainingQuantity, readyQuantity: Math.min(kotItem.readyQuantity, remainingQuantity) })
         .where(eq(schema.kotItems.id, kotItem.id))
         .run();
 
@@ -2188,6 +2188,7 @@ export const splitOrderItemQuantity = atomicFn(function splitOrderItemQuantity(
           orderItemId: newItemId,
           menuItemName: kotItem.menuItemName,
           quantity: splitQuantity,
+          readyQuantity: Math.min(Math.max(0, kotItem.readyQuantity - remainingQuantity), splitQuantity),
           modifiers: kotItem.modifiers,
           notes: kotItem.notes,
         })

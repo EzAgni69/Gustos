@@ -2252,3 +2252,177 @@ body {
 .kot-card.red.fade-out {
   animation: card-exit 0.5s ease forwards;
 }
+
+/* ═══════════════════════════════════════════════
+   CANCELLED FOOD
+   Solid colours, no animation: must stay readable while it waits for the cook
+   ═══════════════════════════════════════════════ */
+
+.kot-card.kot-cancelled {
+  border-color: #dc2626;
+}
+
+.kot-cancel-banner {
+  padding: 12px 20px;
+  background: #b91c1c;
+  color: #fff;
+}
+
+.kot-cancel-banner-title {
+  display: block;
+  font-size: 1.1rem;
+  font-weight: 800;
+  text-transform: uppercase;
+}
+
+.kot-cancel-banner-reason {
+  display: block;
+  margin-top: 2px;
+  font-size: 0.95rem;
+}
+
+.kot-item.kot-item-cancelled {
+  background: rgba(220, 38, 38, 0.14);
+  cursor: default;
+}
+
+.kot-item-cancelled .kot-item-qty,
+.kot-item-cancelled .kot-item-name {
+  color: #fca5a5;
+  text-decoration: line-through;
+}
+
+.kot-item-cancelled-tag {
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: #b91c1c;
+  color: #fff;
+  font-size: 0.75rem;
+  font-weight: 800;
+}
+
+.kot-item-cancel-reason {
+  margin-top: 4px;
+  color: #fca5a5;
+  font-size: 0.9rem;
+}
+
+.kot-btn-stopped {
+  flex: 1;
+  background: #b91c1c;
+  color: #fff;
+}
+
+/* ═══════════════════════════════════════════════
+   ITEM TOTALS
+   ═══════════════════════════════════════════════ */
+
+.kds-history-toggle-btn.is-on {
+  border-color: var(--kds-accent);
+  color: var(--kds-accent);
+}
+
+.kds-main.with-totals {
+  padding-right: calc(260px + var(--kds-card-gap));
+}
+
+.kds-totals {
+  position: fixed;
+  top: var(--kds-header-height);
+  right: 0;
+  bottom: 0;
+  width: 260px;
+  display: flex;
+  flex-direction: column;
+  padding: 16px;
+  background: var(--kds-surface);
+  border-left: 1px solid var(--kds-border);
+}
+
+.kds-totals-title {
+  margin: 0 0 8px;
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--kds-text-secondary);
+}
+
+.kds-totals-list {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow: hidden;
+}
+
+.kds-totals-row {
+  display: flex;
+  align-items: baseline;
+  padding: 7px 0;
+}
+
+.kds-totals-qty {
+  flex-shrink: 0;
+  min-width: 52px;
+  font-size: 1.35rem;
+  font-weight: 900;
+  color: var(--kds-accent);
+}
+
+.kds-totals-name {
+  min-width: 0;
+  font-size: 1.05rem;
+  font-weight: 600;
+  line-height: 1.25;
+  overflow-wrap: break-word;
+}
+
+.kds-totals-variant {
+  color: var(--kds-text-secondary);
+}
+
+.kds-totals-more {
+  min-height: 1.5em;
+  padding-top: 6px;
+  font-size: 0.95rem;
+  color: var(--kds-text-secondary);
+}
+
+/* The "more tickets below" pill belongs to the tickets, not the totals */
+.kds-main.with-totals ~ .kds-more-below {
+  right: 284px;
+}
+
+@media (max-width: 1100px) {
+  .kds-totals { width: 200px; padding: 12px; }
+  .kds-totals-qty { min-width: 44px; }
+  .kds-main.with-totals { padding-right: calc(200px + var(--kds-card-gap)); }
+  .kds-main.with-totals ~ .kds-more-below { right: 224px; }
+}
+
+/* Phones: tickets need the width */
+@media (max-width: 700px) {
+  .kds-totals { display: none; }
+  .kds-main.with-totals { padding-right: var(--kds-card-gap); }
+  .kds-main.with-totals ~ .kds-more-below { right: 24px; }
+}
+
+/* ─── Header on narrower screens (TVs lay out 1600 px wide) ─── */
+@media (max-width: 1650px) {
+  .kds-header { padding: 0 16px; }
+  .kds-header-left { gap: 12px; }
+  .kds-header-right { gap: 8px; }
+  .kds-title { font-size: 1.25rem; white-space: nowrap; }
+  .kds-station-tab { padding: 10px 12px; white-space: nowrap; }
+}
+
+@media (max-width: 1500px) {
+  .kds-title-text, .kds-active-count-label { display: none; }
+}
+
+@media (max-width: 1250px) {
+  .kds-clock { display: none; }
+  .kds-station-filters { gap: 4px; }
+  .kds-station-tab { padding: 6px 8px; font-size: 0.75rem; white-space: normal; }
+}

@@ -28,6 +28,7 @@ vi.mock("../../socket/events.js", () => {
     emitOrderItemsMoved: noop,
     emitOnlineOrderReceived: noop,
     emitKOTStationStatus: noop,
+    emitKOTItemProgress: noop,
     emitExpoOrderReady: noop,
     emitExpoOrderRecalled: noop,
   };

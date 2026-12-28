@@ -1,4 +1,5 @@
 import React from "react";
+import { FEATURES } from "@gusto/core-logic";
 import { useCartStore } from "../../store/useCartStore";
 import { useUIStore, type POSModal } from "../../store/useUIStore";
 import { CashIcon, SplitIcon } from "../common/PaymentIcons";
@@ -14,6 +15,8 @@ export const BottomToolbar: React.FC = () => {
     icon: React.ReactNode;
     color: string;
     action: () => void | Promise<void>;
+    /** false: not released yet */
+    shown?: boolean;
   }[] = [
     {
       key: "F1",
@@ -104,6 +107,7 @@ export const BottomToolbar: React.FC = () => {
       key: "F7",
       alt: "Alt+C",
       label: "Open Drawer",
+      shown: FEATURES.posDrawerButton,
       icon: "🪙",
       color: "bg-surface-hover hover:bg-surface-hover border-border-hover text-text-main",
       action: async () => {
@@ -128,6 +132,7 @@ export const BottomToolbar: React.FC = () => {
       key: "F9",
       alt: "Alt+L",
       label: "Customer / CRM",
+      shown: FEATURES.posCustomer,
       icon: "👤",
       color: "bg-surface-hover hover:bg-surface-hover border-border-hover text-text-main",
       action: () => openModal("CUSTOMER"),
@@ -200,7 +205,7 @@ export const BottomToolbar: React.FC = () => {
 
   return (
     <footer className="bg-surface border-t border-border px-3 py-2 flex items-center justify-between gap-1.5 overflow-x-auto select-none shrink-0">
-      {buttons.map((btn) => (
+      {buttons.filter((b) => b.shown !== false).map((btn) => (
         <button
           key={btn.key}
           onClick={btn.action}

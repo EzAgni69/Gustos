@@ -209,6 +209,9 @@ export function emitKOTModification(data: {
   orderNumber: string;
   tableName?: string;
   modifications: Array<{
+    orderItemId?: string;
+    /** The fired ticket this item is on (one change can touch several tickets) */
+    kotId?: string;
     itemName: string;
     changeType: "MODIFIER_CHANGE" | "QUANTITY_CHANGE" | "NOTE_CHANGE";
     oldValue?: string;
@@ -317,6 +320,13 @@ export function emitKOTStationStatus(data: {
   kotReady: boolean;
 }): void {
   afterCommit(() => { io?.emit("kot:station-status", data); });
+}
+
+/**
+ * Portions were ticked off (or unticked) on a KDS: every kitchen screen shows it.
+ */
+export function emitKOTItemProgress(data: { kotId: string; items: Record<string, number> }): void {
+  afterCommit(() => { io?.emit("kot:item-progress", data); });
 }
 
 /**

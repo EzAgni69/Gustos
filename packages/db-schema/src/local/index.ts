@@ -236,6 +236,8 @@ export const kotItems = sqliteTable("kot_items", {
     .references(() => orderItems.id),
   menuItemName: text("menu_item_name").notNull(),
   quantity: integer("quantity").notNull(),
+  /** Portions the kitchen ticked off on the KDS */
+  readyQuantity: integer("ready_quantity").default(0).notNull(),
   modifiers: text("modifiers"),
   notes: text("notes"),
 }, (t) => [index("kot_items_kot_idx").on(t.kotId), index("kot_items_order_item_idx").on(t.orderItemId)]);

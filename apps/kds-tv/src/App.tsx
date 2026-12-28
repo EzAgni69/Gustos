@@ -24,9 +24,13 @@ import { EmptyState } from "./components/EmptyState";
 import { ConnectionOverlay } from "./components/ConnectionOverlay";
 import { HistoryPanel } from "./components/HistoryPanel";
 import { ExpoBoard } from "./components/ExpoBoard";
+import { ItemTotals } from "./components/ItemTotals";
 import { MoreBelow } from "./components/MoreBelow";
-import { getTimerStatus, TIMER_RED_THRESHOLD, getItemStationId, KDS_STATIONS, EXPO_STATION_ID } from "./types";
-import type { KotStationStatusPayload } from "./types";
+import { isFullyCancelled } from "./utils/cancelled";
+import { getItemTotals } from "./utils/itemTotals";
+import { forgetTicks, withoutPending, type Ticks } from "./hooks/useTickSync";
+import { TIMER_RED_THRESHOLD, getItemStationId, KDS_STATIONS, EXPO_STATION_ID } from "./types";
+import type { KotModificationPayload, KotStationStatusPayload } from "./types";
 
 /**
  * Most tickets drawn at once. A kitchen TV shows a handful; drawing hundreds
@@ -49,6 +53,13 @@ export function App() {
     }
   });
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [showTotals, setShowTotals] = useState(() => {
+    try {
+      return localStorage.getItem("kds-show-totals") !== "false";
+    } catch {
+      return true;
+    }
+  });
   const isExpo = selectedStation === EXPO_STATION_ID;
   // Bumped on every kitchen event so the Expo board refetches its checklist
   const [expoRefreshKey, setExpoRefreshKey] = useState(0);
@@ -78,6 +89,8 @@ export function App() {
     hydrate,
     addKOT,
     cancelKOT,
+    dismissCancelled,
+    setTicks,
     rushKOT,
     setOrderMode,
     modifyKOT,
@@ -91,7 +104,7 @@ export function App() {
   activeKotsRef.current = activeKots;
 
   // ─── Audio ───
-  const { isMuted, toggleMute, playDing, playRush, startAlarm, stopAlarm } = useAudio();
+  const { isMuted, toggleMute, playDing, playCancel, playRush, startAlarm, stopAlarm } = useAudio();
 
   // ─── Socket.IO ───
   const handleNewKOT = useCallback(
@@ -103,11 +116,12 @@ export function App() {
   );
 
   const handleCancelKOT = useCallback(
-    (payload: { kotId: string }) => {
-      cancelKOT(payload.kotId);
-      playDing();
+    (payload: { kotId: string; reason?: string }) => {
+      const onScreen = activeKotsRef.current.some((k) => k.kotId === payload.kotId);
+      cancelKOT(payload.kotId, payload.reason);
+      if (onScreen) playCancel();
     },
-    [cancelKOT, playDing]
+    [cancelKOT, playCancel]
   );
 
   const handleRushKOT = useCallback(
@@ -129,11 +143,12 @@ export function App() {
   );
 
   const handleModifyKOT = useCallback(
-    (payload: { kotId: string; modifications: any[] }) => {
+    (payload: KotModificationPayload) => {
       modifyKOT(payload.kotId, payload.modifications);
-      playDing();
+      if (payload.modifications.some((m) => m.newValue?.startsWith("CANCELLED"))) playCancel();
+      else playDing();
     },
-    [modifyKOT, playDing]
+    [modifyKOT, playCancel, playDing]
   );
 
   const handleStatusUpdate = useCallback(
@@ -161,6 +176,7 @@ export function App() {
   const {
     connectionStatus,
     markReady,
+    sendTicks,
     markInProgress,
     recallKOT: recallKOTOnServer,
     markStationReady,
@@ -175,8 +191,8 @@ export function App() {
       refreshExpo();
     },
     onStatusUpdate: handleStatusUpdate,
-    onHydrate: (kots) => {
-      hydrate(kots);
+    onHydrate: (kots, cancelled) => {
+      hydrate(kots, cancelled);
       refreshExpo();
     },
     onCancelKOT: (payload) => {
@@ -196,6 +212,7 @@ export function App() {
       refreshExpo();
     },
     onStationStatus: handleStationStatus,
+    onItemProgress: (p) => setTicks(p.kotId, withoutPending(p.kotId, p.items)),
     onExpoEvent: refreshExpo,
   });
 
@@ -205,6 +222,7 @@ export function App() {
   // ─── Audio: Alarm when any KOT goes red ───
   useEffect(() => {
     const hasRedKots = activeKots.some((kot) => {
+      if (isFullyCancelled(kot)) return false;
       const elapsed = elapsedMap.get(kot.kotId) ?? 0;
       return elapsed >= TIMER_RED_THRESHOLD;
     });
@@ -247,6 +265,9 @@ export function App() {
       .filter((kot): kot is typeof activeKots[0] => kot !== null);
   }, [activeKots, selectedStation, isExpo]);
 
+  const itemTotals = useMemo(() => getItemTotals(filteredKots), [filteredKots]);
+  const totalsVisible = showTotals && !isExpo && itemTotals.length > 0;
+
   const visibleKots = useMemo(
     () => (filteredKots.length > MAX_VISIBLE_KOTS ? filteredKots.slice(0, MAX_VISIBLE_KOTS) : filteredKots),
     [filteredKots]
@@ -267,6 +288,15 @@ export function App() {
     [selectedStation, isExpo, completeStation, markStationReady, markReady]
   );
 
+  // ─── Tick portions off: shown at once, saved on the POS for every screen ───
+  const handleTick = useCallback(
+    (kotId: string, items: Ticks) => {
+      setTicks(kotId, items);
+      sendTicks(kotId, items);
+    },
+    [setTicks, sendTicks]
+  );
+
   // ─── Mark In Progress handler ───
   const handleMarkInProgress = useCallback(
     async (kotId: string) => {
@@ -280,6 +310,7 @@ export function App() {
     async (kotId: string, stationId?: string) => {
       // Optimistically restore in local state
       recallKOT(kotId, stationId);
+      forgetTicks(kotId);
       // Sync back to server
       if (stationId) {
         await recallStationOnServer(kotId, stationId);
@@ -292,6 +323,17 @@ export function App() {
     [recallKOT, recallKOTOnServer, recallStationOnServer, refreshKots]
   );
 
+  const toggleTotals = useCallback(() => {
+    setShowTotals((prev) => {
+      try {
+        localStorage.setItem("kds-show-totals", String(!prev));
+      } catch {
+        // localStorage unavailable
+      }
+      return !prev;
+    });
+  }, []);
+
   // ─── History toggle ───
   const toggleHistory = useCallback(() => {
     setIsHistoryOpen((prev) => !prev);
@@ -301,7 +343,7 @@ export function App() {
     <div className="kds-app">
       <Header
         connectionStatus={connectionStatus}
-        activeCount={isExpo ? expoCount : filteredKots.length}
+        activeCount={isExpo ? expoCount : filteredKots.filter((k) => !isFullyCancelled(k)).length}
         selectedStation={selectedStation}
         onStationChange={handleStationChange}
         isMuted={isMuted}
@@ -309,9 +351,11 @@ export function App() {
         onToggleHistory={toggleHistory}
         completedCount={completedKots.length}
         bumpQueueLength={bumpQueueLength}
+        showTotals={showTotals}
+        onToggleTotals={isExpo ? undefined : toggleTotals}
       />
 
-      <main className="kds-main">
+      <main className={`kds-main ${totalsVisible ? "with-totals" : ""}`}>
         {isExpo ? (
           <ExpoBoard
             serverUrl={serverUrl}
@@ -330,7 +374,9 @@ export function App() {
                 elapsedSeconds={elapsedMap.get(kot.kotId) ?? 0}
                 onMarkReady={handleMarkReady}
                 onMarkInProgress={handleMarkInProgress}
+                onDismissCancelled={dismissCancelled}
                 holdStatus={holdStatusMap.get(kot.kotId)}
+                onTick={handleTick}
               />
             ))}
             {hiddenKotCount > 0 && (
@@ -343,6 +389,8 @@ export function App() {
           </div>
         )}
       </main>
+
+      {totalsVisible && <ItemTotals totals={itemTotals} />}
 
       {!isExpo && <MoreBelow raised={connectionStatus !== "connected"} notDrawn={hiddenKotCount} />}
 

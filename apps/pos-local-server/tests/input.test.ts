@@ -39,6 +39,7 @@ it("never breaks, whatever is typed into any field of any screen", async () => {
     ["POST", `${O}/kot/modify`, ["modifications", "station"], { modifications: [{ orderItemId: i0.id, changeType: "NOTE_CHANGE", newValue: "a" }] }],
     ["POST", `${O}/kot/${kot}/cancel`, ["reason", "approvedBy"]],
     ["PATCH", `/kots/${kot}/status`, ["status"]],
+    ["PUT", `/kots/${kot}/progress`, ["items"]],
     ["POST", `/orders/${paid.id}/correct-payment`, ["paymentMode", "paymentSubMethod", "paymentSplits", "reason", "approvedBy"], { reason: "r", approvedBy: "m" }],
     ["POST", `/orders/${paid.id}/reorder`, ["tableId", "orderMode"]],
     ["PATCH", `/tables/${TABLES[2]!.id}/status`, ["status"]],
@@ -74,7 +75,7 @@ it("never breaks, whatever is typed into any field of any screen", async () => {
 
   expect([...new Set(problems)].sort()).toEqual([]);
   // And the screens still open
-  for (const route of ["/orders", "/orders?active=true", "/tables", "/kots", "/expo/orders", "/orders/history", "/tables/reservations", `/shifts/${shift.id}/x-report`]) {
+  for (const route of ["/orders", "/orders?active=true", "/tables", "/kots", "/kots/cancelled", "/expo/orders", "/orders/history", "/tables/reservations", `/shifts/${shift.id}/x-report`]) {
     expect((await pos.request("GET", route)).status, route).toBe(200);
   }
 }, 90_000);
@@ -85,7 +86,7 @@ it("still opens every screen when one saved row is damaged", async () => {
     db.prepare("update order_items set modifiers='{bad', add_ons='[bad' where order_id=?").run(o.id);
     db.prepare("update kot_items set modifiers='{bad' where kot_id=?").run(o.kots[0].id);
   });
-  for (const route of [`/orders/${o.id}`, "/orders", "/kots", "/expo/orders", `/orders/${o.id}/kots`, `/tables/${TABLES[5]!.id}/order`, "/orders/history"]) {
+  for (const route of [`/orders/${o.id}`, "/orders", "/kots", "/kots/cancelled", "/expo/orders", `/orders/${o.id}/kots`, `/tables/${TABLES[5]!.id}/order`, "/orders/history"]) {
     expect((await pos.request("GET", route)).status, route).toBe(200);
   }
   for (const route of [`/orders/${o.id}/kot/${o.kots[0].id}/reprint`, `/orders/${o.id}/kot/${o.kots[0].id}/rush`, `/print/bill/${o.id}`, `/print/pre-check/${o.id}`]) {

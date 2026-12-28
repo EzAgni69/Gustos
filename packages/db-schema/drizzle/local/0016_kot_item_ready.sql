@@ -1,0 +1,1 @@
+ALTER TABLE `kot_items` ADD `ready_quantity` integer DEFAULT 0 NOT NULL;

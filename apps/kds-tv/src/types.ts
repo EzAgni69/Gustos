@@ -20,6 +20,13 @@ export type HoldStatus = "HOLD" | "FIRE" | null;
 // ─── KOT Item (as received from Socket.IO / REST) ───
 
 export interface KDSKotItem {
+  /** Identifies the line, so the right one changes when a dish is on a ticket twice */
+  orderItemId?: string | null;
+  /** Portions ticked off, on any screen */
+  readyQuantity?: number;
+  /** Cancelled after it was fired: shown crossed out until the ticket leaves */
+  cancelled?: boolean;
+  cancelReason?: string | null;
   name: string;
   quantity: number;
   modifiers: string[];
@@ -67,6 +74,8 @@ export interface KDSKot {
   previousOrderMode?: OrderMode;
   /** Stations that already finished their part of this KOT (multi-station tickets) */
   readyStations?: string[];
+  /** Why the whole ticket was cancelled */
+  cancelReason?: string | null;
 }
 
 // ─── Completed KOT (for history / recall) ───
@@ -136,6 +145,9 @@ export interface KotModificationPayload {
   orderNumber: string;
   tableName?: string;
   modifications: Array<{
+    orderItemId?: string;
+    /** Ticket the item is on, when it is not the payload's kotId */
+    kotId?: string;
     itemName: string;
     changeType: "MODIFIER_CHANGE" | "QUANTITY_CHANGE" | "NOTE_CHANGE";
     oldValue?: string;
@@ -157,17 +169,30 @@ export interface KotListItem {
   orderMode?: OrderMode;
   platform?: OrderPlatform | null;
   tableName?: string;
-  items: Array<{
-    id: string;
-    kotId: string;
-    orderItemId: string;
-    menuItemName: string;
-    quantity: number;
-    modifiers: string[];
-    notes: string | null;
-    categoryId?: string | null;
-    variantName?: string | null;
-  }>;
+  waiterName?: string | null;
+  cancelReason?: string | null;
+  items: KotListLine[];
+  /** Voided after firing (absent on older POS versions) */
+  cancelledItems?: Array<KotListLine & { cancelReason: string | null }>;
+}
+
+export interface KotListLine {
+  id: string;
+  kotId: string;
+  orderItemId: string;
+  menuItemName: string;
+  quantity: number;
+  readyQuantity?: number;
+  modifiers: string[];
+  notes: string | null;
+  categoryId?: string | null;
+  variantName?: string | null;
+}
+
+/** Payload from `kot:item-progress`: portions done per order item */
+export interface KotItemProgressPayload {
+  kotId: string;
+  items: Record<string, number>;
 }
 
 // ─── Timer Thresholds (in seconds) ───

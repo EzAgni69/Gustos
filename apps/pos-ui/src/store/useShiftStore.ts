@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { FEATURES } from "@gusto/core-logic";
 import { apiClient } from "../api/client";
 
 export interface Shift {
@@ -45,7 +46,9 @@ export const useShiftStore = create<ShiftState>((set, get) => ({
   isLoading: false,
   error: null,
 
+  // Shifts not released yet: nothing is loaded, so no screen shows a shift or a warning
   fetchActiveShift: async () => {
+    if (!FEATURES.posShift) return;
     set({ isLoading: true, error: null });
     try {
       const res = await apiClient<{ success: boolean; data: Shift | null }>("/shifts/active");
@@ -119,6 +122,7 @@ export const useShiftStore = create<ShiftState>((set, get) => ({
   },
 
   fetchShiftWarning: async () => {
+    if (!FEATURES.posShift) return;
     try {
       const res = await apiClient<{ success: boolean; data: { warning: string | null; hasActiveShift: boolean } }>("/shifts/warning");
       if (res.success) {

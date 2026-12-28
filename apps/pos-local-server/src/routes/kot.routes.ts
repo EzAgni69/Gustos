@@ -8,6 +8,7 @@ import { Router } from "express";
 import {
   generateKOT,
   listKOTs,
+  listCancelledKOTs,
   updateKOTStatus,
   reprintKOT,
   cancelKOT,
@@ -16,7 +17,7 @@ import {
   listKOTsForOrder,
   assertKOTBelongsToOrder,
 } from "../services/kot.service.js";
-import { getReadyStationsMap, resetStationStatus } from "../services/expo.service.js";
+import { clearProgress, getKOTStatus, getReadyStationsMap, resetStationStatus } from "../services/expo.service.js";
 import { atomic } from "../db/tx.js";
 import { queryText } from "../utils/input.js";
 import { notKitchen } from "../middleware/auth.js";
@@ -70,6 +71,14 @@ router.get("/kots", (req, res) => {
 });
 
 /**
+ * GET /api/kots/cancelled
+ * Recently cancelled tickets, so a KDS that was offline can still show them.
+ */
+router.get("/kots/cancelled", (_req, res) => {
+  res.json({ success: true, data: listCancelledKOTs() });
+});
+
+/**
  * PATCH /api/kots/:id/status
  * Update KOT status (used by KDS).
  */
@@ -79,9 +88,14 @@ router.patch("/kots/:id/status", (req, res) => {
       status: "PENDING" | "IN_PROGRESS" | "READY" | "SERVED";
     };
     const result = atomic(() => {
+      const before = getKOTStatus(req.params.id!);
       const updated = updateKOTStatus(req.params.id!, status);
       // Whole ticket sent back to the kitchen → per-station marks no longer apply
-      if (status === "PENDING" || status === "IN_PROGRESS") resetStationStatus(req.params.id!);
+      if (status === "PENDING" || status === "IN_PROGRESS") {
+        resetStationStatus(req.params.id!);
+        // Starting a ticket keeps its ticks; a finished one coming back starts over
+        if (before === "READY" || before === "SERVED") clearProgress(req.params.id!);
+      }
       return updated;
     });
     res.json({

@@ -149,9 +149,8 @@ export const useUIStore = create<UIStoreState>((set) => ({
       const res = await fetch(`${API_BASE_URL}/system/network`);
       if (res.ok) {
         const data = await res.json();
-        if (data.ipAddresses && data.ipAddresses.length > 0) {
-          set({ serverIp: data.ipAddresses[0] });
-        }
+        // Null when the POS has lost its network: an old address would only mislead
+        set({ serverIp: data.ipAddresses?.[0] ?? null });
       }
     } catch (err) {
       console.error("Failed to fetch server IP", err);

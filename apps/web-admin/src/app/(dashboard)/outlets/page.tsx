@@ -1,5 +1,6 @@
 "use client";
 
+import { FEATURES } from "@gusto/core-logic";
 import { useToast } from "@/lib/toast";
 import { useEffect, useState } from "react";
 import { useForm } from "react-hook-form";
@@ -314,7 +315,7 @@ export default function OutletsPage() {
         if (menuCopied) {
           toast({
             title: `${created.name} created with the menu`,
-            description: `Copied ${menuCopied.categories} categories, ${menuCopied.items} items, ${menuCopied.addOnGroups} add-on groups and ${menuCopied.recipes ?? 0} recipes. Prices and availability can now be changed for this branch alone.`,
+            description: `Copied ${menuCopied.categories} categories, ${menuCopied.items} items${FEATURES.inventory ? `, ${menuCopied.recipes ?? 0} recipes` : ""} and ${menuCopied.addOnGroups} add-on groups. Prices and availability can now be changed for this branch alone.`,
             variant: "success",
           });
         }
@@ -825,7 +826,7 @@ export default function OutletsPage() {
                     <option value="">Empty menu</option>
                   </select>
                   <p className="text-xs text-gray-500">
-                    Copies categories, items, sizes, add-ons and recipes. The new branch gets its own copy, so later changes at one branch don&apos;t affect the other.
+                    Copies categories, items, sizes{FEATURES.inventory && ", recipes"} and add-ons. The new branch gets its own copy, so later changes at one branch don&apos;t affect the other.
                   </p>
                 </div>
               )}

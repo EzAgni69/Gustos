@@ -26,6 +26,7 @@ import {
   ShieldCheck,
   type LucideIcon,
 } from "lucide-react";
+import { FEATURES } from "@gusto/core-logic";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -39,8 +40,11 @@ import { ServerStatusBanner } from "@/components/shared/ServerStatusBanner";
 
 const MANAGER_ROLES = ["SUPER_ADMIN", "OWNER", "MANAGER"];
 
-/** `everyone`: also of use to cashiers, waiters and chefs; the server refuses them the rest. */
-const sidebarNavItems: { title: string; href: string; icon: LucideIcon; everyone?: boolean }[] = [
+/**
+ * `everyone`: also of use to cashiers, waiters and chefs; the server refuses them the rest.
+ * `released: false`: comes in a later phase (see FEATURES in @gusto/core-logic).
+ */
+const allNavItems: { title: string; href: string; icon: LucideIcon; everyone?: boolean; released?: boolean }[] = [
   {
     title: "Overview",
     href: "/",
@@ -83,17 +87,20 @@ const sidebarNavItems: { title: string; href: string; icon: LucideIcon; everyone
     title: "Inventory",
     href: "/inventory",
     icon: Package,
+    released: FEATURES.inventory,
   },
   {
     title: "Customers",
     href: "/customers",
     icon: Users2,
     everyone: true,
+    released: FEATURES.customers,
   },
   {
     title: "CRM",
     href: "/crm",
     icon: MessageSquare,
+    released: FEATURES.crm,
   },
   {
     title: "Staff",
@@ -104,6 +111,7 @@ const sidebarNavItems: { title: string; href: string; icon: LucideIcon; everyone
     title: "HR",
     href: "/hr",
     icon: CalendarDays,
+    released: FEATURES.hr,
   },
   {
     title: "Reports",
@@ -116,6 +124,8 @@ const sidebarNavItems: { title: string; href: string; icon: LucideIcon; everyone
     icon: Settings,
   },
 ];
+const sidebarNavItems = allNavItems.filter((i) => i.released !== false);
+const isPageOf = (href: string, pathname: string) => pathname === href || pathname.startsWith(`${href}/`);
 
 export default function DashboardLayout({ children }: { children: ReactNode }) {
   const pathname = usePathname();
@@ -143,9 +153,8 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
   }, [pathname]);
 
   // Opened by a bookmark or as the first page after signing in
-  const forManagersOnly =
-    navItems !== sidebarNavItems &&
-    !navItems.some((i) => pathname === i.href || pathname.startsWith(`${i.href}/`));
+  const notReleased = allNavItems.some((i) => i.released === false && isPageOf(i.href, pathname));
+  const forManagersOnly = navItems !== sidebarNavItems && !navItems.some((i) => isPageOf(i.href, pathname));
 
   // Get current page title for breadcrumb
   const currentPage = sidebarNavItems.find(
@@ -296,10 +305,10 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
           <div className="flex-1 p-4 sm:p-6 lg:p-8 overflow-auto">
             {/* The key lets a page that crashed not take the next one with it */}
             <PageErrorBoundary key={pathname}>
-              {forManagersOnly ? (
+              {notReleased || forManagersOnly ? (
                 <div className="mx-auto max-w-md py-16 text-center">
-                  <h1 className="text-lg font-semibold text-gray-900">This page is for managers</h1>
-                  <p className="mt-1 text-sm text-gray-500">With your account you can open:</p>
+                  <h1 className="text-lg font-semibold text-gray-900">{notReleased ? "This page is not available" : "This page is for managers"}</h1>
+                  <p className="mt-1 text-sm text-gray-500">{notReleased ? "You can open:" : "With your account you can open:"}</p>
                   <div className="mt-4 flex flex-wrap justify-center gap-2">
                     {navItems.map((i) => (
                       <Link key={i.href} href={i.href} className="rounded-md border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-blue-700 hover:bg-blue-50">

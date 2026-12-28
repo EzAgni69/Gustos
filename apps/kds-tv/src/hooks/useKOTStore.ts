@@ -9,17 +9,29 @@
  * Also provides Hold & Fire status computation for multi-course pacing.
  */
 
-import { useReducer, useCallback, useMemo } from "react";
+import { useReducer, useCallback, useEffect, useMemo, useRef } from "react";
 import type {
   KDSKot,
+  KDSKotItem,
   KotNewPayload,
   KotListItem,
+  KotListLine,
   CompletedKot,
-  HoldStatus,
   KotModificationPayload,
   OrderMode,
 } from "../types";
-import { getCourseNumber, getItemStationId } from "../types";
+import { getItemStationId } from "../types";
+import { withPendingTicks } from "./useTickSync";
+import { computeHoldStatusMap } from "../utils/courses";
+import {
+  confirmCancelled,
+  isFullyCancelled,
+  itemKey,
+  loadOpenTickets,
+  saveOpenTickets,
+  withoutCancelled,
+  withoutConfirmed,
+} from "../utils/cancelled";
 
 const MAX_COMPLETED_KOTS = 50;
 
@@ -33,10 +45,12 @@ interface KOTState {
 // ─── Actions ───
 
 type KOTAction =
-  | { type: "HYDRATE"; kots: KDSKot[] }
+  | { type: "HYDRATE"; kots: KDSKot[]; cancelled: KDSKot[] | null; known: string[] }
   | { type: "ADD_KOT"; kot: KDSKot }
   | { type: "REMOVE_KOT"; kotId: string }
-  | { type: "CANCEL_KOT"; kotId: string }
+  | { type: "CANCEL_KOT"; kotId: string; reason?: string }
+  | { type: "SET_TICKS"; kotId: string; items: Record<string, number> }
+  | { type: "DISMISS_CANCELLED"; kotId: string; keys: string[] }
   | { type: "RUSH_KOT"; kotId: string }
   | { type: "SET_ORDER_MODE"; orderId: string; oldMode: OrderMode; newMode: OrderMode }
   | { type: "MODIFY_KOT"; kotId: string; modifications: KotModificationPayload["modifications"] }
@@ -48,12 +62,23 @@ type KOTAction =
 
 // ─── Reducer ───
 
-function kotReducer(state: KOTState, action: KOTAction): KOTState {
+export function kotReducer(state: KOTState, action: KOTAction): KOTState {
   switch (action.type) {
     case "HYDRATE": {
+      // Cancelled tickets this screen was showing stay up until confirmed.
+      // null: the POS could not say, so keep the ones already on screen.
+      const known = new Set([...state.kots.map((k) => k.kotId), ...action.known]);
+      const cancelled = action.cancelled
+        ? action.cancelled.filter((k) => known.has(k.kotId))
+        : state.kots.filter(isFullyCancelled);
+      const doneBefore = new Map(state.kots.map((k) => [k.kotId, k.readyStations]));
+      const incoming = [
+        ...action.kots,
+        ...cancelled.map((k) => ({ ...k, readyStations: doneBefore.get(k.kotId) ?? k.readyStations })),
+      ];
       // Deduplicate by kotId — hydration can receive overlapping data
       const seen = new Set<string>();
-      const uniqueKots = action.kots.filter((k) => {
+      const uniqueKots = incoming.filter((k) => {
         if (seen.has(k.kotId)) return false;
         seen.add(k.kotId);
         return true;
@@ -72,8 +97,22 @@ function kotReducer(state: KOTState, action: KOTAction): KOTState {
       return { ...state, kots: sortByCreatedAt([...state.kots, action.kot]) };
     }
 
+    case "CANCEL_KOT": {
+      const kot = state.kots.find((k) => k.kotId === action.kotId);
+      if (!kot) return state;
+      // Already cooked: nothing left to stop
+      if (kot.status === "READY" || kot.status === "SERVED") {
+        return { ...state, kots: state.kots.filter((k) => k !== kot) };
+      }
+      const cancelled: KDSKot = {
+        ...kot,
+        cancelReason: action.reason,
+        items: kot.items.map((i) => (i.cancelled ? i : { ...i, cancelled: true, cancelReason: action.reason })),
+      };
+      return { ...state, kots: sortByCreatedAt(state.kots.map((k) => (k === kot ? cancelled : k))) };
+    }
+
     case "REMOVE_KOT":
-    case "CANCEL_KOT":
       return { ...state, kots: state.kots.filter((k) => k.kotId !== action.kotId) };
 
     case "SET_ORDER_MODE": {
@@ -102,53 +141,54 @@ function kotReducer(state: KOTState, action: KOTAction): KOTState {
         ),
       };
 
-    case "MODIFY_KOT": {
+    case "MODIFY_KOT":
+      return {
+        ...state,
+        kots: sortByCreatedAt(
+          state.kots.map((k) => {
+            const mods = action.modifications.filter((m) => (m.kotId ?? action.kotId) === k.kotId);
+            if (mods.length === 0) return k;
+            return {
+              ...k,
+              items: k.items.map((item) =>
+                mods
+                  .filter((m) =>
+                    m.orderItemId && item.orderItemId ? m.orderItemId === item.orderItemId : m.itemName === item.name
+                  )
+                  .reduce(applyModification, item)
+              ),
+            };
+          })
+        ),
+      };
+
+    case "SET_TICKS":
+      return {
+        ...state,
+        kots: state.kots.map((k) =>
+          k.kotId !== action.kotId
+            ? k
+            : {
+                ...k,
+                items: k.items.map((i) => {
+                  const n = i.orderItemId ? action.items[i.orderItemId] : undefined;
+                  return n === undefined ? i : { ...i, readyQuantity: n };
+                }),
+              }
+        ),
+      };
+
+    case "DISMISS_CANCELLED":
       return {
         ...state,
         kots: state.kots
-          .map((k) => {
-            if (k.kotId !== action.kotId) return k;
-
-            // Apply item modifications
-            const updatedItems = k.items
-              .map((item) => {
-                const mod = action.modifications.find((m) => m.itemName === item.name);
-                if (!mod) return item;
-
-                if (mod.changeType === "QUANTITY_CHANGE") {
-                  // Check if full cancellation
-                  if (mod.newValue?.startsWith("CANCELLED")) {
-                    return null;
-                  }
-                  const parsed = parseInt(mod.newValue || "", 10);
-                  const newQty = !isNaN(parsed) && parsed > 0 ? parsed : item.quantity;
-                  const modNote = `[QUANTITY_CHANGE] ${mod.oldValue ?? item.quantity} → ${mod.newValue ?? newQty}`;
-                  return {
-                    ...item,
-                    quantity: newQty,
-                    notes: mod.newValue ? modNote : item.notes,
-                  };
-                }
-
-                if (mod.changeType === "NOTE_CHANGE") {
-                  return {
-                    ...item,
-                    notes: mod.newValue || item.notes,
-                  };
-                }
-
-                return item;
-              })
-              .filter((i): i is NonNullable<typeof i> => i !== null);
-
-            return {
-              ...k,
-              items: updatedItems,
-            };
-          })
+          .map((k) =>
+            k.kotId === action.kotId
+              ? { ...k, items: k.items.filter((i) => !i.cancelled || !action.keys.includes(itemKey(k.kotId, i))) }
+              : k
+          )
           .filter((k) => k.items.length > 0),
       };
-    }
 
     case "UPDATE_STATUS":
       return {
@@ -163,7 +203,7 @@ function kotReducer(state: KOTState, action: KOTAction): KOTState {
       if (!kot) return state;
 
       const completedKot: CompletedKot = {
-        ...kot,
+        ...withoutCancelled(kot),
         completedAt: new Date().toISOString(),
       };
 
@@ -201,13 +241,17 @@ function kotReducer(state: KOTState, action: KOTAction): KOTState {
       const entry: CompletedKot = {
         ...kot,
         // History shows only what this station made
-        items: pinned ? kot.items : kot.items.filter((i) => getItemStationId(i) === action.stationId),
+        items: withoutCancelled(kot).items.filter((i) => pinned || getItemStationId(i) === action.stationId),
         readyStations,
         stationId: action.stationId,
         completedAt: new Date().toISOString(),
       };
       return {
-        kots: state.kots.map((k) => (k.kotId === action.kotId ? { ...k, readyStations } : k)),
+        kots: state.kots.map((k) =>
+          k.kotId === action.kotId
+            ? { ...k, readyStations, items: tickItems(k, action.stationId, (i) => i.quantity) }
+            : k
+        ),
         completedKots: [
           entry,
           ...state.completedKots.filter(
@@ -232,6 +276,7 @@ function kotReducer(state: KOTState, action: KOTAction): KOTState {
         const base = live ?? { ...restored, status: "IN_PROGRESS" as const };
         const updated: KDSKot = {
           ...base,
+          items: tickItems(base, stationId, () => 0),
           status: base.status === "READY" || base.status === "SERVED" ? "IN_PROGRESS" : base.status,
           readyStations: (base.readyStations ?? []).filter((s) => s !== stationId),
         };
@@ -244,7 +289,7 @@ function kotReducer(state: KOTState, action: KOTAction): KOTState {
       // Restore to active with IN_PROGRESS status
       const { completedAt: _, ...restoredKot } = completedKot;
       // Whole ticket back on the line — server clears per-station marks too
-      const kot: KDSKot = { ...restoredKot, status: "IN_PROGRESS", readyStations: [] };
+      const kot: KDSKot = { ...restoredKot, status: "IN_PROGRESS", readyStations: [], items: tickItems(restoredKot, null, () => 0) };
 
       return {
         kots: sortByCreatedAt([...state.kots, kot]),
@@ -259,10 +304,38 @@ function kotReducer(state: KOTState, action: KOTAction): KOTState {
   }
 }
 
-/** Rush KOTs first, then oldest first. */
+/** Sets the portions done on a station's lines (null: the whole ticket) */
+function tickItems(kot: KDSKot, stationId: string | null, done: (item: KDSKotItem) => number): KDSKotItem[] {
+  const all = !stationId || kot.station?.toLowerCase() === stationId;
+  return kot.items.map((i) => (all || getItemStationId(i) === stationId ? { ...i, readyQuantity: done(i) } : i));
+}
+
+type Modification = KotModificationPayload["modifications"][number];
+
+/** Shows a change on the line at once; the POS list that follows is the truth. */
+function applyModification(item: KDSKotItem, mod: Modification): KDSKotItem {
+  if (mod.changeType === "QUANTITY_CHANGE") {
+    if (mod.newValue?.startsWith("CANCELLED")) {
+      const reason = /^CANCELLED \((.*)\)$/.exec(mod.newValue)?.[1];
+      return { ...item, cancelled: true, cancelReason: reason ?? null };
+    }
+    const parsed = parseInt(mod.newValue || "", 10);
+    const quantity = !isNaN(parsed) && parsed > 0 ? parsed : item.quantity;
+    return {
+      ...item,
+      quantity,
+      notes: mod.newValue ? `[QUANTITY_CHANGE] ${mod.oldValue ?? item.quantity} → ${mod.newValue}` : item.notes,
+    };
+  }
+  if (mod.changeType === "NOTE_CHANGE") return { ...item, notes: mod.newValue || item.notes };
+  return item;
+}
+
+/** Cancelled tickets first (stop cooking), then rush, then oldest first. */
 function sortByCreatedAt(kots: KDSKot[]): KDSKot[] {
   return [...kots].sort(
     (a, b) =>
+      Number(isFullyCancelled(b)) - Number(isFullyCancelled(a)) ||
       Number(!!b.isRush) - Number(!!a.isRush) ||
       new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
   );
@@ -288,6 +361,19 @@ export function payloadToKDSKot(payload: KotNewPayload): KDSKot {
   };
 }
 
+function lineToKDSItem(i: KotListLine): KDSKotItem {
+  return {
+    orderItemId: i.orderItemId,
+    name: i.menuItemName,
+    quantity: i.quantity,
+    readyQuantity: i.readyQuantity ?? 0,
+    modifiers: i.modifiers ?? [],
+    notes: i.notes,
+    categoryId: i.categoryId,
+    variantName: i.variantName,
+  };
+}
+
 /** Convert a REST list item into a KDSKot */
 export function listItemToKDSKot(item: KotListItem): KDSKot {
   return {
@@ -296,16 +382,18 @@ export function listItemToKDSKot(item: KotListItem): KDSKot {
     orderId: item.orderId,
     orderNumber: item.orderNumber ?? "",
     tableName: item.tableName,
-    waiterName: undefined,
+    waiterName: item.waiterName,
+    cancelReason: item.cancelReason,
     station: item.station,
-    items: item.items.map((i) => ({
-      name: i.menuItemName,
-      quantity: i.quantity,
-      modifiers: i.modifiers ?? [],
-      notes: i.notes,
-      categoryId: i.categoryId,
-      variantName: i.variantName,
-    })),
+    items: [
+      ...item.items.map(lineToKDSItem),
+      ...(item.cancelledItems ?? []).map((i) => ({
+        ...lineToKDSItem(i),
+        notes: null,
+        cancelled: true,
+        cancelReason: i.cancelReason,
+      })),
+    ],
     status: item.status,
     createdAt: item.createdAt,
     isRush: !!item.isRush,
@@ -313,75 +401,6 @@ export function listItemToKDSKot(item: KotListItem): KDSKot {
     orderMode: item.orderMode,
     platform: item.platform ?? null,
   };
-}
-
-// ─── Hold & Fire Logic ───
-
-/**
- * Compute hold status for a single KOT based on multi-course pacing.
- * Returns "HOLD" if earlier courses for the same order are still active,
- * "FIRE" if earlier courses just became ready (transient),
- * or null if hold/fire is not applicable.
- */
-function computeHoldStatusMap(kots: KDSKot[]): Map<string, HoldStatus> {
-  const holdMap = new Map<string, HoldStatus>();
-
-  // Group KOTs by orderId
-  const orderGroups = new Map<string, KDSKot[]>();
-  for (const kot of kots) {
-    const group = orderGroups.get(kot.orderId) ?? [];
-    group.push(kot);
-    orderGroups.set(kot.orderId, group);
-  }
-
-  for (const [, group] of orderGroups) {
-    // Skip single-KOT orders — no pacing needed
-    if (group.length <= 1) continue;
-
-    // Check if any KOT has a recognized course station
-    const hasCourseStations = group.some(
-      (k) => getCourseNumber(k.station) > 0
-    );
-    if (!hasCourseStations) continue;
-
-    // Find the minimum course number that still has active (non-READY/SERVED) KOTs
-    const activeCourses = new Set<number>();
-    const readyCourses = new Set<number>();
-
-    for (const kot of group) {
-      const course = getCourseNumber(kot.station);
-      if (course === 0) continue; // Unknown station — don't gate
-
-      if (kot.status === "READY" || kot.status === "SERVED") {
-        readyCourses.add(course);
-      } else {
-        activeCourses.add(course);
-      }
-    }
-
-    if (activeCourses.size === 0) continue;
-
-    const minActiveCourse = Math.min(...activeCourses);
-
-    for (const kot of group) {
-      const course = getCourseNumber(kot.station);
-      if (course === 0) continue;
-
-      if (course > minActiveCourse) {
-        // This is a later course and earlier courses are still active → HOLD
-        holdMap.set(kot.kotId, "HOLD");
-      } else if (
-        course === minActiveCourse &&
-        readyCourses.size > 0 &&
-        Math.min(...readyCourses) < course
-      ) {
-        // Earlier courses are now ready, this course should fire → FIRE
-        holdMap.set(kot.kotId, "FIRE");
-      }
-    }
-  }
-
-  return holdMap;
 }
 
 // ─── Hook ───
@@ -392,8 +411,36 @@ export function useKOTStore() {
     completedKots: [],
   });
 
-  const hydrate = useCallback((kots: KDSKot[]) => {
-    dispatch({ type: "HYDRATE", kots });
+  // Tickets on this screen before a reload; needed until the first list arrives
+  const openBeforeRef = useRef<string[] | null>(null);
+  if (openBeforeRef.current === null) openBeforeRef.current = loadOpenTickets();
+  const hydratedRef = useRef(false);
+
+  const hydrate = useCallback((kots: KDSKot[], cancelled: KDSKot[] | null) => {
+    dispatch({
+      type: "HYDRATE",
+      kots: kots.map(withoutConfirmed).map(withPendingTicks),
+      cancelled: cancelled?.map(withoutConfirmed).filter((k) => k.items.length > 0) ?? null,
+      known: hydratedRef.current ? [] : openBeforeRef.current ?? [],
+    });
+    // Until the POS answered about cancelled tickets, keep the old list to ask with
+    if (cancelled) hydratedRef.current = true;
+  }, []);
+
+  useEffect(() => {
+    if (!hydratedRef.current) return;
+    saveOpenTickets(state.kots.filter((k) => k.status !== "READY" && k.status !== "SERVED").map((k) => k.kotId));
+  }, [state.kots]);
+
+  const setTicks = useCallback((kotId: string, items: Record<string, number>) => {
+    dispatch({ type: "SET_TICKS", kotId, items });
+  }, []);
+
+  /** The cook saw the cancellation: take those lines off this screen for good. */
+  const dismissCancelled = useCallback((kotId: string, items: KDSKotItem[]) => {
+    const keys = items.filter((i) => i.cancelled).map((i) => itemKey(kotId, i));
+    confirmCancelled(keys);
+    dispatch({ type: "DISMISS_CANCELLED", kotId, keys });
   }, []);
 
   const addKOT = useCallback((kot: KDSKot) => {
@@ -404,8 +451,8 @@ export function useKOTStore() {
     dispatch({ type: "REMOVE_KOT", kotId });
   }, []);
 
-  const cancelKOT = useCallback((kotId: string) => {
-    dispatch({ type: "CANCEL_KOT", kotId });
+  const cancelKOT = useCallback((kotId: string, reason?: string) => {
+    dispatch({ type: "CANCEL_KOT", kotId, reason });
   }, []);
 
   const setOrderMode = useCallback((orderId: string, oldMode: OrderMode, newMode: OrderMode) => {
@@ -458,8 +505,8 @@ export function useKOTStore() {
 
   // Compute hold status map for all active KOTs
   const holdStatusMap = useMemo(
-    () => computeHoldStatusMap(state.kots),
-    [state.kots]
+    () => computeHoldStatusMap(state.kots, state.completedKots),
+    [state.kots, state.completedKots]
   );
 
   return {
@@ -472,6 +519,8 @@ export function useKOTStore() {
     addKOT,
     removeKOT,
     cancelKOT,
+    dismissCancelled,
+    setTicks,
     rushKOT,
     setOrderMode,
     modifyKOT,

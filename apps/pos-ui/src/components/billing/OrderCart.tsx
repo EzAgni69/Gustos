@@ -1,3 +1,4 @@
+import { FEATURES } from "@gusto/core-logic";
 import React from "react";
 import { useCartStore } from "../../store/useCartStore";
 import { useUIStore } from "../../store/useUIStore";
@@ -110,21 +111,21 @@ export const OrderCart: React.FC = () => {
         </div>
 
         {/* Customer / CRM Link Pill [F9] */}
-        <div className="flex items-center justify-between pt-1 border-t border-gray-900 text-xs">
+        {(FEATURES.posCustomer || customer) && <div className="flex items-center justify-between pt-1 border-t border-gray-900 text-xs">
           {customer ? (
             <div className="flex items-center justify-between w-full bg-primary/10 border border-primary px-2.5 py-1 rounded-md text-primary-hover">
               <div className="truncate flex items-center gap-1.5 font-medium">
                 <span>👤 {customer.name}</span>
-                <span className="text-[10px] bg-primary/30 px-1 rounded font-mono">
+                {FEATURES.posCustomer && <span className="text-[10px] bg-primary/30 px-1 rounded font-mono">
                   {customer.loyaltyPoints ?? 0} Pts
-                </span>
+                </span>}
               </div>
-              <button
+              {FEATURES.posCustomer && <button
                 onClick={() => openModal("CUSTOMER")}
                 className="text-[11px] text-text-muted hover:text-text-main ml-2 shrink-0"
               >
                 Edit
-              </button>
+              </button>}
             </div>
           ) : (
             <button
@@ -135,7 +136,7 @@ export const OrderCart: React.FC = () => {
               <span className="text-[10px] font-mono text-text-muted">[F9]</span>
             </button>
           )}
-        </div>
+        </div>}
       </div>
 
       {/* ─── Cart Items List ─── */}

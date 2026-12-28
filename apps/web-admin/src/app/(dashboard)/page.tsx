@@ -1,5 +1,6 @@
 "use client";
 
+import { FEATURES } from "@gusto/core-logic";
 import { useCallback, useEffect, useRef, useState, useMemo } from "react";
 import Link from "next/link";
 import {
@@ -284,13 +285,13 @@ export default function DashboardOverviewPage() {
     const [orgRes, outletsRes, invRes] = await Promise.all([
       apiFetch<Organization>("/organizations/me"),
       apiFetch<Outlet[]>("/outlets"),
-      fetchAll<LowStockItem>("/inventory"),
+      FEATURES.inventory ? fetchAll<LowStockItem>("/inventory") : null,
       loadSales(),
     ]);
 
     if (orgRes.success && orgRes.data) setOrg(orgRes.data);
     if (outletsRes.success && outletsRes.data) setOutlets(outletsRes.data);
-    if (invRes.success && invRes.data) {
+    if (invRes?.success && invRes.data) {
       // Each branch has its own stock: low anywhere counts as low
       setLowStockItems(
         invRes.data.filter((i) =>
@@ -406,7 +407,7 @@ export default function DashboardOverviewPage() {
     { label: "Orders", href: "/orders", icon: ClipboardList, color: "text-blue-600 bg-blue-50" },
     { label: "Tables", href: "/tables", icon: LayoutGrid, color: "text-emerald-600 bg-emerald-50" },
     { label: "Staff", href: "/staff", icon: Users2, color: "text-purple-600 bg-purple-50" },
-    { label: "Inventory", href: "/inventory", icon: Package, color: "text-amber-600 bg-amber-50" },
+    ...(FEATURES.inventory ? [{ label: "Inventory", href: "/inventory", icon: Package, color: "text-amber-600 bg-amber-50" }] : []),
     { label: "Reports", href: "/reports", icon: BarChart3, color: "text-indigo-600 bg-indigo-50" },
   ];
 

@@ -31,6 +31,7 @@ vi.mock("../../socket/events.js", () => {
     emitOrderItemsMoved: noop,
     emitOnlineOrderReceived: noop,
     emitKOTStationStatus: noop,
+    emitKOTItemProgress: noop,
     emitExpoOrderReady: noop,
     emitExpoOrderRecalled: noop,
   };
@@ -47,8 +48,8 @@ vi.mock("../realtime-uplink.service.js", () => ({
 }));
 
 const orders = await import("../order.service.js");
-const { generateKOT, listKOTs, updateKOTStatus, KITCHEN_LIST_WINDOW_HOURS } = await import("../kot.service.js");
-const { getExpoBoard } = await import("../expo.service.js");
+const { generateKOT, cancelKOT, listKOTs, listCancelledKOTs, updateKOTStatus, KITCHEN_LIST_WINDOW_HOURS } = await import("../kot.service.js");
+const { getExpoBoard, setItemProgress, markStationReady, recallStation, clearProgress } = await import("../expo.service.js");
 
 type TestDb = ReturnType<typeof createTestDb>;
 let db: TestDb;
@@ -134,12 +135,105 @@ describe("kitchen ticket list", () => {
     expect(listKOTs("PENDING").find((k) => k.id === kot.kotId)).toBeUndefined();
   });
 
+  it("lists a voided item apart, with its reason, while the rest is still cooking", () => {
+    const { order } = fireTicket({ tableId: "t1" });
+    orders.addItemsToOrder(order.id, [
+      { menuItemId: "pizza", menuItemName: "Margherita", quantity: 1, unitPrice: 200, gstRate: "5" },
+      { menuItemId: "pizza", menuItemName: "Marinara", quantity: 1, unitPrice: 200, gstRate: "5" },
+    ]);
+    const second = generateKOT(order.id);
+    const gone = second.items.find((i) => i.menuItemName === "Margherita")!;
+    orders.voidItem(order.id, gone.id, "Guest changed mind", "Priya");
+
+    const listed = listKOTs("PENDING").find((k) => k.id === second.kotId)!;
+    expect(listed.items.map((i) => i.menuItemName)).toEqual(["Marinara"]);
+    expect(listed.cancelledItems).toHaveLength(1);
+    expect(listed.cancelledItems[0]).toMatchObject({ orderItemId: gone.id, cancelReason: "Guest changed mind" });
+    expect(listCancelledKOTs()).toEqual([]);
+  });
+
+  it("lists a cancelled ticket with what was on it, and not among the active ones", () => {
+    const { kot } = fireTicket({ tableId: "t1" });
+    cancelKOT(kot.kotId, "Guest left", "Priya");
+
+    expect(listKOTs()).toEqual([]);
+    const [cancelled] = listCancelledKOTs();
+    expect(cancelled).toMatchObject({ id: kot.kotId, cancelReason: "Guest left", tableName: "T1", items: [] });
+    expect(cancelled!.cancelledItems[0]).toMatchObject({ menuItemName: "Margherita", quantity: 2 });
+
+    ageTicket(kot.kotId, KITCHEN_LIST_WINDOW_HOURS + 1);
+    expect(listCancelledKOTs()).toEqual([]);
+  });
+
+  it("carries the waiter's name", () => {
+    const { order } = fireTicket();
+    db.update(schema.orders).set({ waiterName: "Asha" }).where(eq(schema.orders.id, order.id)).run();
+    expect(listKOTs("PENDING")[0]!.waiterName).toBe("Asha");
+  });
+
   it("handles more tickets than SQLite allows in one query (chunked lookups)", () => {
     for (let i = 0; i < 520; i++) fireTicket({ quantity: 1 });
     const listed = listKOTs("PENDING");
     expect(listed).toHaveLength(520);
     expect(listed.every((k) => k.items.length === 1)).toBe(true);
   }, 60_000); // 520 orders through the real order flow
+});
+
+describe("ticked-off portions", () => {
+  function twoStations() {
+    const order = orders.createOrder({ orderMode: "DINE_IN", tableId: "t1" })!;
+    orders.addItemsToOrder(order.id, [
+      { menuItemId: "pizza", menuItemName: "Margherita", quantity: 4, unitPrice: 200, gstRate: "5" },
+      { menuItemId: "pizza", menuItemName: "Penne Pasta", quantity: 2, unitPrice: 200, gstRate: "5" },
+    ]);
+    const kot = generateKOT(order.id);
+    const id = (name: string) => kot.items.find((i) => i.menuItemName === name)!.id;
+    return { order, kotId: kot.kotId, pizza: id("Margherita"), pasta: id("Penne Pasta") };
+  }
+  const done = (kotId: string) =>
+    Object.fromEntries(listKOTs().find((k) => k.id === kotId)!.items.map((i) => [i.menuItemName, i.readyQuantity]));
+
+  it("are listed, and never exceed what is ordered", () => {
+    const { order, kotId, pizza } = twoStations();
+    setItemProgress(kotId, { [pizza]: 3 });
+    expect(done(kotId)).toEqual({ Margherita: 3, "Penne Pasta": 0 });
+    setItemProgress(kotId, { [pizza]: 99 });
+    expect(done(kotId).Margherita).toBe(4);
+    orders.updateItemQuantity(order.id, pizza, 2);
+    expect(done(kotId).Margherita).toBe(2);
+  });
+
+  it("follow a station finishing and taking back its part", () => {
+    const { kotId, pasta } = twoStations();
+    setItemProgress(kotId, { [pasta]: 1 });
+    markStationReady(kotId, "pizza-oven");
+    expect(done(kotId)).toEqual({ Margherita: 4, "Penne Pasta": 1 });
+    recallStation(kotId, "pizza-oven");
+    expect(done(kotId)).toEqual({ Margherita: 0, "Penne Pasta": 1 });
+
+    updateKOTStatus(kotId, "READY");
+    recallStation(kotId, "pasta-starters");
+    expect(done(kotId)).toEqual({ Margherita: 4, "Penne Pasta": 0 });
+    clearProgress(kotId);
+    expect(done(kotId)).toEqual({ Margherita: 0, "Penne Pasta": 0 });
+  });
+
+  it("are shared out when a line is split", () => {
+    const { order, kotId, pizza } = twoStations();
+    setItemProgress(kotId, { [pizza]: 3 });
+    orders.splitOrderItemQuantity(order.id, pizza, 2);
+    const lines = listKOTs().find((k) => k.id === kotId)!.items.filter((i) => i.menuItemName === "Margherita");
+    expect(lines.map((i) => [i.quantity, i.readyQuantity]).sort()).toEqual([[2, 1], [2, 2]]);
+  });
+
+  it("refuses nonsense and cancelled tickets", () => {
+    const { kotId, pizza } = twoStations();
+    for (const bad of [undefined, null, [], "x", {}, { other: 1 }, { [pizza]: -1 }, { [pizza]: 1.5 }, { [pizza]: "2" }]) {
+      expect(() => setItemProgress(kotId, bad), JSON.stringify(bad)).toThrow();
+    }
+    cancelKOT(kotId, "Guest left", "Priya");
+    expect(() => setItemProgress(kotId, { [pizza]: 1 })).toThrow(/cancelled/);
+  });
 });
 
 describe("Expo board", () => {

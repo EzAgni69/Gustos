@@ -17,6 +17,7 @@ import { atomicFn } from "../db/tx.js";
 import { listKOTs, updateKOTStatus } from "./kot.service.js";
 import { getOrderChannel } from "./order-channel.js";
 import {
+  emitKOTItemProgress,
   emitKOTStationStatus,
   emitExpoOrderReady,
   emitExpoOrderRecalled,
@@ -44,6 +45,9 @@ function readyRowsFor(kotIds: string[]) {
 function getKOTRoutingItems(kotId: string) {
   return db
     .select({
+      id: schema.kotItems.id,
+      orderItemId: schema.kotItems.orderItemId,
+      quantity: schema.kotItems.quantity,
       name: schema.kotItems.menuItemName,
       itemStatus: schema.orderItems.status,
       categoryId: schema.menuItems.categoryId,
@@ -61,6 +65,8 @@ function loadKOT(kotId: string) {
   if (!kot) throw new Error("KOT not found");
   return kot;
 }
+
+export const getKOTStatus = (kotId: string): string => loadKOT(kotId).status;
 
 function stationStateFor(kotId: string, kot: { station: string | null; status: string }) {
   const required = getRequiredStations({ station: kot.station, items: getKOTRoutingItems(kotId) });
@@ -91,6 +97,49 @@ export function getReadyStationsMap(kots: ListedKOT[]) {
   return result;
 }
 
+// ─── Ticked-off portions ───
+
+/** Saves the portions done per item and tells every kitchen screen. */
+function saveProgress(kotId: string, items: Array<{ id: string; orderItemId: string; ready: number }>) {
+  if (items.length === 0) return;
+  for (const item of items) {
+    db.update(schema.kotItems).set({ readyQuantity: item.ready }).where(eq(schema.kotItems.id, item.id)).run();
+  }
+  emitKOTItemProgress({ kotId, items: Object.fromEntries(items.map((i) => [i.orderItemId, i.ready])) });
+}
+
+/**
+ * A cook ticked portions off. `counts` holds the new number done per order
+ * item, not a change, so sending the same tick twice does no harm.
+ */
+export const setItemProgress = atomicFn(function setItemProgress(kotId: string, counts: unknown) {
+  const kot = loadKOT(kotId);
+  if (kot.status === "CANCELLED") throw new Error("KOT is cancelled");
+  if (!counts || typeof counts !== "object" || Array.isArray(counts)) throw new Error("items must list portions per order item");
+  const wanted = new Map(Object.entries(counts as Record<string, unknown>));
+  for (const n of wanted.values()) {
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 0) throw new Error("Portions must be whole numbers");
+  }
+
+  const changed = getKOTRoutingItems(kotId)
+    .filter((i) => wanted.has(i.orderItemId))
+    .map((i) => ({ ...i, ready: Math.min(wanted.get(i.orderItemId) as number, i.quantity) }));
+  if (changed.length === 0) throw new Error("None of these items are on the KOT");
+  saveProgress(kotId, changed);
+  return { kotId, items: Object.fromEntries(changed.map((i) => [i.orderItemId, i.ready])) };
+});
+
+/** The whole ticket is cooked again: nothing on it is done. */
+export function clearProgress(kotId: string): void {
+  saveProgress(kotId, getKOTRoutingItems(kotId).map((i) => ({ ...i, ready: 0 })));
+}
+
+/** Everything a station makes on this ticket. A pinned ticket is all its own. */
+function stationItems(kotId: string, kot: { station: string | null }, stationId: string) {
+  const items = getKOTRoutingItems(kotId);
+  return kot.station?.toLowerCase() === stationId ? items : items.filter((i) => getItemStationId(i) === stationId);
+}
+
 // ─── Station bumps ───
 
 /**
@@ -111,6 +160,9 @@ export const markStationReady = atomicFn(function markStationReady(kotId: string
     .values({ id: uuid(), kotId, orderId: kot.orderId, stationId, readyAt: new Date().toISOString() })
     .onConflictDoNothing()
     .run();
+
+  // What the station made is done, also for the "ALL" screen and its totals
+  saveProgress(kotId, stationItems(kotId, kot, stationId).map((i) => ({ ...i, ready: i.quantity })));
 
   const { readyStations } = stationStateFor(kotId, kot);
   const allDone = required.every((s) => readyStations.includes(s));
@@ -155,6 +207,15 @@ export const recallStation = atomicFn(function recallStation(kotId: string, stat
   db.delete(schema.kotStationStatus)
     .where(and(eq(schema.kotStationStatus.kotId, kotId), eq(schema.kotStationStatus.stationId, stationId)))
     .run();
+
+  const again = new Set(stationItems(kotId, kot, stationId).map((i) => i.id));
+  const wasDone = kot.status === "READY" || kot.status === "SERVED";
+  saveProgress(
+    kotId,
+    getKOTRoutingItems(kotId)
+      .filter((i) => again.has(i.id) || wasDone)
+      .map((i) => ({ ...i, ready: again.has(i.id) ? 0 : i.quantity }))
+  );
 
   if (kot.expoBumpedAt) {
     db.update(schema.kitchenOrderTickets).set({ expoBumpedAt: null }).where(eq(schema.kitchenOrderTickets.id, kotId)).run();

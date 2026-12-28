@@ -1,3 +1,4 @@
+import { FEATURES } from "@gusto/core-logic";
 import { useAuthStore } from "../store/useAuthStore";
 import { useEffect } from "react";
 import { useCartStore } from "../store/useCartStore";
@@ -148,7 +149,7 @@ export function useKeyboardShortcuts() {
       }
 
       // ─── F9 / Alt+L : Customer Info / CRM & Loyalty ───
-      if (e.key === "F9" || (e.altKey && e.key.toLowerCase() === "l")) {
+      if (FEATURES.posCustomer && (e.key === "F9" || (e.altKey && e.key.toLowerCase() === "l"))) {
         e.preventDefault();
         if (activeModal === "CUSTOMER") closeModal();
         else openModal("CUSTOMER");

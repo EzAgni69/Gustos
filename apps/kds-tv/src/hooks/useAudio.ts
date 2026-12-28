@@ -116,6 +116,32 @@ export function useAudio() {
     }
   }, [isMuted, getAudioCtx]);
 
+  // ─── Cancel: two falling tones, unlike the rising new-ticket chime ───
+  const playCancel = useCallback(() => {
+    if (isMuted) return;
+    try {
+      const ctx = getAudioCtx();
+      if (!ctx) return;
+      const now = ctx.currentTime;
+      [659.25, 392].forEach((freq, idx) => {
+        const t = now + idx * 0.28;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "triangle";
+        osc.frequency.setValueAtTime(freq, t);
+        gain.gain.setValueAtTime(0.0001, t);
+        gain.gain.linearRampToValueAtTime(0.5, t + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.5);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.55);
+      });
+    } catch {
+      // Audio unavailable — fail silently
+    }
+  }, [isMuted, getAudioCtx]);
+
   // ─── Rush: rapid triple high-pitched beep, played twice ───
   const playRush = useCallback(() => {
     if (isMuted) return;
@@ -189,6 +215,7 @@ export function useAudio() {
     isMuted,
     toggleMute,
     playDing,
+    playCancel,
     playRush,
     startAlarm,
     stopAlarm,

@@ -4,6 +4,7 @@
  * Top-bar tools: quick navigation and the live alerts bell.
  */
 
+import { FEATURES } from "@gusto/core-logic";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AlertTriangle, Bell, Search, ShieldAlert, UtensilsCrossed, type LucideIcon } from "lucide-react";
@@ -143,6 +144,7 @@ let alertSeq = 0;
 function toAlert(data: SyncUpdateData): Alert | null {
   const p = (data.payload ?? {}) as Record<string, unknown>;
   if (data.eventType === "LOW_STOCK_ALERT") {
+    if (!FEATURES.inventory) return null;
     return {
       id: ++alertSeq,
       kind: "stock",
@@ -246,7 +248,7 @@ export function AlertsBell() {
           </div>
           {alerts.length === 0 ? (
             <p className="px-3 py-6 text-center text-sm text-gray-500">
-              Nothing needs attention. Low stock and online order alerts appear here as they happen.
+              Nothing needs attention. {FEATURES.inventory ? "Low stock and online order alerts" : "Online orders and approval requests"} appear here as they happen.
             </p>
           ) : (
             <ul className="max-h-96 overflow-auto py-1">

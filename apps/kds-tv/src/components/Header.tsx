@@ -26,6 +26,9 @@ interface HeaderProps {
   onToggleHistory: () => void;
   completedCount: number;
   bumpQueueLength: number;
+  showTotals: boolean;
+  /** Absent on the Expo screen, which has no totals */
+  onToggleTotals?: () => void;
 }
 
 export function Header({
@@ -38,6 +41,8 @@ export function Header({
   onToggleHistory,
   completedCount,
   bumpQueueLength,
+  showTotals,
+  onToggleTotals,
 }: HeaderProps) {
   const [time, setTime] = useState(new Date());
 
@@ -118,6 +123,19 @@ export function Header({
 
       {/* ─── Right: History + Mute + Queue Badge + Clock + Status ─── */}
       <div className="kds-header-right">
+        {onToggleTotals && (
+          <button
+            className={`kds-history-toggle-btn ${showTotals ? "is-on" : ""}`}
+            onClick={onToggleTotals}
+            title={showTotals ? "Hide item totals" : "Show item totals"}
+            aria-label="Item totals"
+            aria-pressed={showTotals}
+            id="btn-totals-toggle"
+          >
+            Σ
+          </button>
+        )}
+
         {/* History Toggle */}
         <button
           className="kds-history-toggle-btn"

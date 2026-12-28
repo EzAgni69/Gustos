@@ -57,7 +57,7 @@ describe("dashboard", () => {
   it("does not flood the server when a hundred orders arrive at once", async () => {
     answer({ "/outlets": [A] });
     render(<DashboardPage />);
-    await waitFor(() => expect(calls.length).toBeGreaterThan(5));
+    await waitFor(() => expect(calls.length).toBeGreaterThan(4));
     calls = [];
     await act(async () => { for (let i = 0; i < 100; i++) onEvent(); });
     expect(calls.filter((c) => c.includes("/reports/sales")).length).toBe(1);

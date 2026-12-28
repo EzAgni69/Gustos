@@ -23,9 +23,11 @@ import type {
   OrderModeChangedPayload,
   KotListItem,
   KotStationStatusPayload,
+  KotItemProgressPayload,
 } from "../types";
 import { payloadToKDSKot, listItemToKDSKot } from "./useKOTStore";
 import { useBumpQueue } from "./useBumpQueue";
+import { useTickSync } from "./useTickSync";
 
 /** "sent": the POS has it. "queued": saved on this screen, sent when the POS is reachable. */
 export type BumpResult = "sent" | "queued";
@@ -81,13 +83,16 @@ const AUTH_TOKEN =
 interface UseSocketOptions {
   onNewKOT: (kot: KDSKot) => void;
   onStatusUpdate: (kotId: string, status: KDSKot["status"]) => void;
-  onHydrate: (kots: KDSKot[]) => void;
+  /** cancelled is null when the POS could not say */
+  onHydrate: (kots: KDSKot[], cancelled: KDSKot[] | null) => void;
   onCancelKOT?: (payload: KotCancelledPayload) => void;
   onModifyKOT?: (payload: KotModificationPayload) => void;
   onRushKOT?: (payload: KotRushPayload) => void;
   onOrderModeChanged?: (payload: OrderModeChangedPayload) => void;
   /** A station marked / recalled its part of a KOT */
   onStationStatus?: (payload: KotStationStatusPayload) => void;
+  /** Portions ticked off, here or on another screen */
+  onItemProgress?: (payload: KotItemProgressPayload) => void;
   /** Pass bumped or recalled a whole order (expo:order-ready / expo:order-recalled) */
   onExpoEvent?: (event: "order-ready" | "order-recalled", payload: Record<string, unknown>) => void;
 }
@@ -111,6 +116,7 @@ export function useSocket({
   onRushKOT,
   onOrderModeChanged,
   onStationStatus,
+  onItemProgress,
   onExpoEvent,
 }: UseSocketOptions) {
   const [serverUrl, setServerUrlState] = useState<string>(getInitialServerUrl);
@@ -121,6 +127,8 @@ export function useSocket({
   // ─── Bump Queue (offline resilience) ───
   const { queueLength: bumpQueueLength, enqueue: enqueueBump, flush: flushBumpQueue } = useBumpQueue();
 
+  const { sendTicks } = useTickSync(serverUrl, AUTH_TOKEN);
+
   // Stable refs for callbacks to avoid re-subscribing on every render
   const onNewKOTRef = useRef(onNewKOT);
   const onStatusUpdateRef = useRef(onStatusUpdate);
@@ -130,6 +138,7 @@ export function useSocket({
   const onRushKOTRef = useRef(onRushKOT);
   const onOrderModeChangedRef = useRef(onOrderModeChanged);
   const onStationStatusRef = useRef(onStationStatus);
+  const onItemProgressRef = useRef(onItemProgress);
   const onExpoEventRef = useRef(onExpoEvent);
 
   useEffect(() => {
@@ -141,8 +150,9 @@ export function useSocket({
     onRushKOTRef.current = onRushKOT;
     onOrderModeChangedRef.current = onOrderModeChanged;
     onStationStatusRef.current = onStationStatus;
+    onItemProgressRef.current = onItemProgress;
     onExpoEventRef.current = onExpoEvent;
-  }, [onNewKOT, onStatusUpdate, onHydrate, onCancelKOT, onModifyKOT, onRushKOT, onOrderModeChanged, onStationStatus, onExpoEvent]);
+  }, [onNewKOT, onStatusUpdate, onHydrate, onCancelKOT, onModifyKOT, onRushKOT, onOrderModeChanged, onStationStatus, onItemProgress, onExpoEvent]);
 
   const setServerUrl = useCallback((url: string) => {
     const trimmed = url.trim().replace(/\/+$/, "");
@@ -162,6 +172,11 @@ export function useSocket({
       if (AUTH_TOKEN) {
         headers["Authorization"] = `Bearer ${AUTH_TOKEN}`;
       }
+
+      // Optional: an older POS doesn't have this list
+      const cancelledRequest = kdsFetch<KotListItem[]>(serverUrl, "/api/kots/cancelled")
+        .then((list) => list.map(listItemToKDSKot))
+        .catch(() => null);
 
       const [pendingRes, inProgressRes] = await Promise.all([
         fetch(`${serverUrl}/api/kots?status=PENDING&outletId=${OUTLET_ID}`, { headers }),
@@ -193,7 +208,8 @@ export function useSocket({
         return true;
       });
 
-      onHydrateRef.current(uniqueKots);
+      const cancelled = await cancelledRequest;
+      onHydrateRef.current(uniqueKots, cancelled);
     } catch (err) {
       console.error("[KDS] Failed to fetch active KOTs:", err);
     }
@@ -297,11 +313,17 @@ export function useSocket({
     socket.on("kot:modification", (payload: KotModificationPayload) => {
       console.log("[KDS] KOT modification received:", payload.kotNumber);
       onModifyKOTRef.current?.(payload);
+      // The event has no modifiers and only a summary; get the ticket as it is now
+      fetchActiveKOTs();
     });
 
     // ─── Station readiness (multi-station KOTs) ───
     socket.on("kot:station-status", (payload: KotStationStatusPayload) => {
       onStationStatusRef.current?.(payload);
+    });
+
+    socket.on("kot:item-progress", (payload: KotItemProgressPayload) => {
+      onItemProgressRef.current?.(payload);
     });
 
     // ─── Expo / pass ───
@@ -425,6 +447,7 @@ export function useSocket({
   return {
     connectionStatus,
     markReady,
+    sendTicks,
     markInProgress,
     recallKOT,
     markStationReady,

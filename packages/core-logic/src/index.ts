@@ -98,6 +98,7 @@ export function resolveGSTSupplyType(
 export * from "./standard-addons.js";
 export * from "./combos.js";
 export * from "./floor-plan.js";
+export * from "./features.js";
 
 // ─── Menu Add-ons ───
 

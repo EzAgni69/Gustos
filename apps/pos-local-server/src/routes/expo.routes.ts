@@ -1,6 +1,7 @@
 /**
  * Gusto POS Local Server — Station readiness & Expo (pass) routes
  *
+ *   PUT  /api/kots/:id/progress                     portions ticked off  { items: { orderItemId: n } }
  *   POST /api/kots/:id/stations/:stationId/ready    station bumps its part of a KOT
  *   POST /api/kots/:id/stations/:stationId/recall   undo a station bump
  *   GET  /api/expo/orders                           whole table orders + station checklist
@@ -12,6 +13,7 @@
 import { Router, type Response } from "express";
 import {
   markStationReady,
+  setItemProgress,
   recallStation,
   getExpoBoard,
   getRecentExpoBumps,
@@ -26,6 +28,15 @@ function fail(res: Response, err: unknown, fallback: string) {
   const code = /not found|not on the pass|Nothing to recall/i.test(message) ? 404 : 400;
   res.status(code).json({ success: false, message });
 }
+
+router.put("/kots/:id/progress", (req, res) => {
+  try {
+    const data = setItemProgress(req.params.id!, (req.body as { items?: unknown } | undefined)?.items);
+    res.json({ success: true, data });
+  } catch (err) {
+    fail(res, err, "Failed to save progress");
+  }
+});
 
 router.post("/kots/:id/stations/:stationId/ready", (req, res) => {
   try {

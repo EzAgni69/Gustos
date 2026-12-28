@@ -2,7 +2,7 @@ import React from "react";
 import { useCartStore, type OrderMode } from "../../store/useCartStore";
 import { useMenuStore } from "../../store/useMenuStore";
 import { useUIStore } from "../../store/useUIStore";
-import { detectCombo } from "@gusto/core-logic";
+import { detectCombo, FEATURES } from "@gusto/core-logic";
 import { useShiftStore } from "../../store/useShiftStore";
 import { usePrinterStore } from "../../store/usePrinterStore";
 import { UpdatePill } from "./UpdatePill";
@@ -17,11 +17,17 @@ export const TopNav: React.FC = () => {
   const { activeShift, shiftWarning, fetchActiveShift, fetchShiftWarning } = useShiftStore();
   const { status: printerStatus } = usePrinterStore();
 
+  // Again now and then: the Wi-Fi may come up after the POS, and a router may hand out a new address
   React.useEffect(() => {
-    fetchServerIp();
+    void fetchServerIp();
+    const timer = setInterval(() => void fetchServerIp(), 30_000);
+    return () => clearInterval(timer);
+  }, [fetchServerIp]);
+
+  React.useEffect(() => {
     fetchActiveShift();
     fetchShiftWarning();
-  }, [fetchServerIp, fetchActiveShift, fetchShiftWarning]);
+  }, [fetchActiveShift, fetchShiftWarning]);
 
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "Enter" && searchQuery.trim()) {
@@ -47,28 +53,25 @@ export const TopNav: React.FC = () => {
     <header className="relative bg-surface border-b border-border px-4 py-2 flex flex-col md:flex-row items-center justify-between gap-3 text-text-main select-none">
       {/* Left: Brand & Terminal Badge + Mode Switcher */}
       <div className="flex items-center gap-2 min-[1800px]:gap-4 w-full md:w-auto md:shrink-0 overflow-x-auto">
-        <div className="flex items-center gap-2 min-[1800px]:pr-3 min-[1800px]:border-r border-border-hover shrink-0" title={`This POS: ${serverIp ?? "localhost"}:${posPort}`}>
+        <div className="flex items-center gap-2 min-[1800px]:pr-3 min-[1800px]:border-r border-border-hover shrink-0" title={serverIp ? `Address of this POS for Captain phones and kitchen screens: ${serverIp}:${posPort}` : "This POS is not on a network. Connect the Wi-Fi or cable."}>
           <img
             src="/logo.png"
             alt="Gusto's"
-            className="w-8 h-8 object-contain rounded-md shrink-0"
+            className="hidden xl:block w-8 h-8 object-contain rounded-md shrink-0"
           />
-          <div className="hidden min-[1800px]:block">
-            <div className="font-bold text-sm leading-tight flex items-center gap-1.5">
+          <div>
+            <div className="hidden min-[1800px]:flex font-bold text-sm leading-tight items-center gap-1.5">
               <span>Gusto's</span>
               <span className="text-[10px] bg-primary-hover/20 text-primary-hover font-mono px-1.5 py-0.5 rounded border border-primary">
                 POS v1.0
               </span>
             </div>
             <div className="text-[11px] text-text-muted font-mono flex items-center gap-1">
-              <span>Terminal-01 • LAN</span>
-              {serverIp ? (
-                <span className="px-1 bg-surface-hover rounded text-primary-hover font-bold">
-                  {serverIp}:{posPort}
-                </span>
-              ) : (
-                <span>:{posPort}</span>
-              )}
+              <span className="hidden min-[1800px]:inline">Terminal-01 • LAN</span>
+              <span className="px-1 bg-surface-hover rounded text-primary-hover font-bold whitespace-nowrap select-text max-xl:text-[10px] max-xl:leading-tight">
+                {/* Two lines on a small screen, so the search box keeps its room */}
+                {serverIp ? <>{serverIp}<br className="xl:hidden" />:{posPort}</> : "No network"}
+              </span>
             </div>
           </div>
         </div>
@@ -209,7 +212,7 @@ export const TopNav: React.FC = () => {
         </button>
 
         {/* Shift Status Pill & Warning */}
-        <button
+        {FEATURES.posShift && <button
           onClick={() => openModal("SHIFT")}
           className={`flex items-center gap-1.5 px-2 min-[1800px]:px-3 py-1.5 rounded-lg text-xs font-bold transition-all border ${
             activeShift
@@ -221,7 +224,7 @@ export const TopNav: React.FC = () => {
           <span className="max-w-24 xl:max-w-32 min-[1800px]:max-w-none truncate">
             {activeShift ? <>👤 <span className="hidden min-[1800px]:inline">Shift: </span>{activeShift.cashierName}</> : "⚠️ NO SHIFT OPEN"}
           </span>
-        </button>
+        </button>}
 
         {/* Printer Queue Status Pill */}
         <button

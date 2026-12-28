@@ -1,4 +1,4 @@
-import { lineAmount } from "@gusto/core-logic";
+import { FEATURES, lineAmount } from "@gusto/core-logic";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiClient, isApprovalRequested } from "../../api/client";
 import { useUIStore } from "../../store/useUIStore";
@@ -650,7 +650,7 @@ const CorrectionForm: React.FC<FormProps> = ({ order: o, busy, setBusy, staff, d
 
       {current === "CASH" && mode !== "CASH" && (
         <div className="text-xs text-amber-800 bg-amber-50 border border-amber-300 rounded-lg px-3 py-2">
-          Expected cash in drawer for this shift will drop by {inr(total)}.
+          Expected cash in drawer{FEATURES.posShift && " for this shift"} will drop by {inr(total)}.
         </div>
       )}
       {error && <div className="text-xs text-primary font-semibold">⚠️ {error}</div>}
@@ -705,7 +705,7 @@ const VoidForm: React.FC<FormProps> = ({ order: o, busy, setBusy, staff, default
     <div className="border-2 border-primary/40 rounded-xl p-4 space-y-3 bg-primary/5">
       <div className="text-sm font-black text-primary">Void settled bill {inv.invoiceNumber}</div>
       <p className="text-xs text-text-muted">
-        The bill is reversed and removed from today's sales, shift totals and cloud reports. Refund{" "}
+        The bill is reversed and removed from today's sales{FEATURES.posShift && ", shift totals"} and cloud reports. Refund{" "}
         <b className="text-text-main">{inr(payable(o))}</b> to the customer via <b className="text-text-main">{tenderLabel(o)}</b>. This cannot be undone.
       </p>
 

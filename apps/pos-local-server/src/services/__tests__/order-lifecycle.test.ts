@@ -37,6 +37,7 @@ vi.mock("../../socket/events.js", () => {
     emitOrderItemsMoved: record("order:items-moved"),
     emitOnlineOrderReceived: record("online-order:received"),
     emitKOTStationStatus: record("kot:station-status"),
+    emitKOTItemProgress: record("kot:item-progress"),
     emitExpoOrderReady: record("expo:order-ready"),
     emitExpoOrderRecalled: record("expo:order-recalled"),
   };

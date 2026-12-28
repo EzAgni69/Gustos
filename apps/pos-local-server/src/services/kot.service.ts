@@ -203,6 +203,7 @@ export const generateKOT = atomicFn(function generateKOT(
             .get()
         : null;
       return {
+        orderItemId: item.id,
         name: item.menuItemName,
         variantName: item.variantName ?? null,
         categoryId: menuItem?.categoryId ?? null,
@@ -266,6 +267,27 @@ export function listKOTs(status?: string, windowHours: number = KITCHEN_LIST_WIN
     .orderBy(asc(T.createdAt))
     .all();
 
+  return enrichTickets(rawKots).filter((kot) => kot.items.length > 0);
+}
+
+/**
+ * Tickets cancelled as a whole, with what was on them. A kitchen screen that
+ * was offline when it happened uses this to tell the cook to stop.
+ */
+export function listCancelledKOTs(windowHours: number = KITCHEN_LIST_WINDOW_HOURS) {
+  const since = new Date(Date.now() - windowHours * 3600_000).toISOString();
+  const T = schema.kitchenOrderTickets;
+  const rawKots = db
+    .select()
+    .from(T)
+    .where(and(eq(T.status, "CANCELLED"), gte(T.createdAt, since)))
+    .orderBy(asc(T.createdAt))
+    .all();
+  return enrichTickets(rawKots).filter((kot) => kot.cancelledItems.length > 0);
+}
+
+/** Adds items, order, table and waiter to ticket rows. */
+function enrichTickets(rawKots: Array<typeof schema.kitchenOrderTickets.$inferSelect>) {
   // Exclude standalone MODIFICATION audit slips so KDS only shows the original updated KOT card
   const kots = rawKots.filter((k) => k.kotType !== "MODIFICATION");
   if (kots.length === 0) return [];
@@ -310,34 +332,35 @@ export function listKOTs(status?: string, windowHours: number = KITCHEN_LIST_WIN
       const order = orderById.get(kot.orderId);
       const tableName = order?.tableId ? tableNameById.get(order.tableId) : undefined;
 
-      const validItems = (itemsByKot.get(kot.id) ?? [])
+      const ticketItems = (itemsByKot.get(kot.id) ?? [])
         .map((item) => {
           const orderItem = item.orderItemId ? orderItemById.get(item.orderItemId) ?? null : null;
-
-          // If the linked order item is voided, exclude from kitchen display
-          if (orderItem && orderItem.status === "VOIDED") {
-            return null;
-          }
 
           return {
             ...item,
             quantity: orderItem ? orderItem.quantity : item.quantity,
+            // The order can shrink after portions were ticked off
+            readyQuantity: Math.min(item.readyQuantity, orderItem ? orderItem.quantity : item.quantity),
             variantName: orderItem?.variantName ?? null,
             categoryId: (orderItem?.menuItemId ? categoryByMenuItem.get(orderItem.menuItemId) : null) ?? null,
             modifiers: jsonList(item.modifiers),
+            voided: orderItem?.status === "VOIDED",
+            cancelReason: orderItem?.voidReason ?? null,
           };
-        })
-        .filter((i): i is NonNullable<typeof i> => i !== null);
+        });
 
       return {
         ...kot,
         orderNumber: order?.orderNumber,
         ...getOrderChannel(order),
         tableName,
-        items: validItems,
+        waiterName: order?.waiterName ?? null,
+        // Food still to be made. Voided items are listed apart so the KDS can
+        // show them crossed out instead of letting them vanish.
+        items: ticketItems.filter((i) => !i.voided).map(({ voided: _v, cancelReason: _r, ...item }) => item),
+        cancelledItems: ticketItems.filter((i) => i.voided).map(({ voided: _v, ...item }) => item),
       };
-    })
-    .filter((kot) => kot.items.length > 0);
+    });
 }
 
 const KOT_STATUSES: readonly string[] = ["PENDING", "IN_PROGRESS", "READY", "SERVED"];
@@ -880,7 +903,7 @@ export const generateModificationKOT = atomicFn(function generateModificationKOT
     .run();
 
   // Build modification items with change details and update original KOT notes
-  const modItems: Array<{ itemName: string; changeType: string; oldValue?: string; newValue?: string; originalKotId?: string | null }> = [];
+  const modItems: Array<{ orderItemId: string; itemName: string; changeType: string; oldValue?: string; newValue?: string; originalKotId?: string | null }> = [];
   const targetKotIds = new Set<string>();
 
   for (const mod of modifications) {
@@ -928,6 +951,7 @@ export const generateModificationKOT = atomicFn(function generateModificationKOT
       .run();
 
     modItems.push({
+      orderItemId: mod.orderItemId,
       itemName: orderItem.menuItemName,
       changeType: mod.changeType,
       oldValue: mod.oldValue,
@@ -955,6 +979,8 @@ export const generateModificationKOT = atomicFn(function generateModificationKOT
     orderNumber: order.orderNumber,
     tableName,
     modifications: modItems.map(m => ({
+      orderItemId: m.orderItemId,
+      kotId: m.originalKotId ?? undefined,
       itemName: m.itemName,
       changeType: m.changeType as "MODIFIER_CHANGE" | "QUANTITY_CHANGE" | "NOTE_CHANGE",
       oldValue: m.oldValue,

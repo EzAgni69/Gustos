@@ -1,5 +1,6 @@
 "use client";
 
+import { FEATURES } from "@gusto/core-logic";
 import { useEffect, useState, useMemo, useRef } from "react";
 import {
   Card,
@@ -120,14 +121,14 @@ export default function ReportsPage() {
       apiFetch<SalesReport>(`/reports/sales?${outletQuery}startDate=${startDate}&endDate=${endDate}&groupBy=day`),
       // Salaries and profit are for the owner only
       !isOwner ? null : apiFetch<ProfitReport>(`/reports/profitability?${outletQuery}startDate=${startDate}&endDate=${endDate}`),
-      apiFetch<InventoryReport>(`/reports/inventory${outletId && outletId !== "all" ? `?outletId=${outletId}` : ""}`),
+      !FEATURES.inventory ? null : apiFetch<InventoryReport>(`/reports/inventory${outletId && outletId !== "all" ? `?outletId=${outletId}` : ""}`),
     ]);
 
     if (mine !== requestNo.current) return; // another branch or period was picked meanwhile
     // Never leave the previous branch's figures under the new branch's name
     setSalesReport(salesRes.success && salesRes.data ? salesRes.data : null);
     setProfitReport(profitRes?.success && profitRes.data ? profitRes.data : null);
-    setInventoryReport(inventoryRes.success && inventoryRes.data ? inventoryRes.data : null);
+    setInventoryReport(inventoryRes?.success && inventoryRes.data ? inventoryRes.data : null);
     const failed = [salesRes, inventoryRes, profitRes].find((r) => r && !r.success);
     setLoadError(failed ? failed.message || "Could not load the reports." : "");
   };
@@ -264,7 +265,7 @@ export default function ReportsPage() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-gray-900">Reports &amp; Analytics</h1>
-          <p className="text-gray-500">Sales, profitability, and operational metrics.</p>
+          <p className="text-gray-500">{FEATURES.hr ? "Sales, profitability, and operational metrics." : "Sales and operational metrics."}</p>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
           <DropdownMenu>
@@ -549,7 +550,7 @@ export default function ReportsPage() {
 
       {/* Profitability */}
       {profitReport && (
-        <div className="grid gap-4 lg:grid-cols-3">
+        <div className={`grid gap-4 ${FEATURES.hr ? "lg:grid-cols-3" : "lg:grid-cols-2"}`}>
           <Card className="shadow-xs border-gray-100">
             <CardHeader><CardTitle className="text-base">Revenue Summary</CardTitle></CardHeader>
             <CardContent className="space-y-3">
@@ -572,7 +573,8 @@ export default function ReportsPage() {
             </CardContent>
           </Card>
 
-          <Card className="shadow-xs border-gray-100">
+          {/* Without payroll there is no labour cost, and the margin would look far too good */}
+          {FEATURES.hr && <Card className="shadow-xs border-gray-100">
             <CardHeader><CardTitle className="text-base">Cost Analysis</CardTitle></CardHeader>
             <CardContent className="space-y-3">
               <div className="flex justify-between text-sm">
@@ -592,7 +594,7 @@ export default function ReportsPage() {
                 </span>
               </div>
             </CardContent>
-          </Card>
+          </Card>}
 
           <Card className="shadow-xs border-gray-100">
             <CardHeader><CardTitle className="text-base">Online Orders</CardTitle></CardHeader>

@@ -15,6 +15,7 @@ it("lets nobody in without a PIN, except the kitchen screens", async () => {
     expect((await pos.request(m, r, m === "POST" ? {} : undefined, null)).status, `${m} ${r}`).toBe(401);
   }
   expect((await pos.request("GET", "/kots", undefined, null)).status).toBe(200);
+  expect((await pos.request("GET", "/kots/cancelled", undefined, null)).status).toBe(200);
   expect((await pos.request("GET", "/expo/orders", undefined, null)).status).toBe(200);
   const forged = await fetch(`${pos.url}/api/orders`, { headers: { "x-user-id": STAFF.owner.id, authorization: "Bearer a.b" } });
   expect(forged.status).toBe(401);

@@ -11,8 +11,11 @@
 
 import type { BumpResult } from "../hooks/useSocket";
 import { useState, useCallback } from "react";
-import type { KDSKot, HoldStatus } from "../types";
+import type { KDSKot, KDSKotItem, HoldStatus } from "../types";
 import { getTimerStatus, formatElapsed } from "../types";
+import { isFullyCancelled, itemKey } from "../utils/cancelled";
+import type { Ticks } from "../hooks/useTickSync";
+import { dishName } from "../utils/itemTotals";
 import { OrderModeBadge } from "./OrderModeBadge";
 import { classify, classifyRequest, getTicketAlert, sortByUrgency, TIER_ICON } from "../utils/specialRequests";
 
@@ -21,7 +24,11 @@ interface KOTCardProps {
   elapsedSeconds: number;
   onMarkReady: (kotId: string) => Promise<BumpResult> | void;
   onMarkInProgress: (kotId: string) => void;
+  /** The cook confirmed these cancelled lines */
+  onDismissCancelled: (kotId: string, items: KDSKotItem[]) => void;
   holdStatus?: HoldStatus;
+  /** New number of portions done, per order item */
+  onTick: (kotId: string, items: Ticks) => void;
 }
 
 export function KOTCard({
@@ -29,51 +36,36 @@ export function KOTCard({
   elapsedSeconds,
   onMarkReady,
   onMarkInProgress,
+  onDismissCancelled,
   holdStatus,
+  onTick,
 }: KOTCardProps) {
   const [isMarking, setIsMarking] = useState(false);
   const [isFadingOut, setIsFadingOut] = useState(false);
   // READY tapped while the POS was unreachable: saved, sent on reconnect
   const [isQueued, setIsQueued] = useState(false);
-  const [readyCounts, setReadyCounts] = useState<Record<number, number>>({});
+
+  const isCancelled = isFullyCancelled(kot);
+  const liveItems = kot.items.filter((item) => !item.cancelled);
+  const readyOf = (item: KDSKotItem) => item.readyQuantity ?? 0;
 
   // Allergy / dietary alert across items still to be cooked
   const ticketAlert = getTicketAlert(
-    kot.status === "READY" ? [] : kot.items.filter((_, idx) => (readyCounts[idx] || 0) < kot.items[idx]!.quantity)
+    kot.status === "READY" ? [] : liveItems.filter((item) => readyOf(item) < item.quantity)
   );
 
-  const timerStatus = getTimerStatus(elapsedSeconds);
+  const timerStatus = isCancelled ? "green" : getTimerStatus(elapsedSeconds);
   const timeDisplay = formatElapsed(elapsedSeconds);
   const isReady = kot.status === "READY";
   const allItemsReady =
-    kot.items.length > 0 &&
-    (isReady || kot.items.every((item, idx) => (readyCounts[idx] || 0) === item.quantity));
+    liveItems.length > 0 && (isReady || liveItems.every((item) => readyOf(item) >= item.quantity));
 
-  const incrementItemReady = useCallback((idx: number, maxQty: number) => {
-    setReadyCounts((prev) => {
-      const current = prev[idx] || 0;
-      const next = { ...prev };
-      if (current >= maxQty) {
-        next[idx] = 0;
-      } else {
-        next[idx] = current + 1;
-      }
-      return next;
-    });
-  }, []);
-
-  const toggleAllItemReady = useCallback((idx: number, maxQty: number) => {
-    setReadyCounts((prev) => {
-      const current = prev[idx] || 0;
-      const next = { ...prev };
-      if (current >= maxQty) {
-        next[idx] = 0;
-      } else {
-        next[idx] = maxQty;
-      }
-      return next;
-    });
-  }, []);
+  const setReady = (item: KDSKotItem, count: number) => {
+    if (item.orderItemId) onTick(kot.kotId, { [item.orderItemId]: count });
+  };
+  // Tapping a finished line starts it over
+  const tickOne = (item: KDSKotItem) => setReady(item, readyOf(item) >= item.quantity ? 0 : readyOf(item) + 1);
+  const tickAll = (item: KDSKotItem) => setReady(item, readyOf(item) >= item.quantity ? 0 : item.quantity);
 
   const handleMarkReady = useCallback(async () => {
     if (isMarking || isReady || isQueued) return;
@@ -82,10 +74,15 @@ export function KOTCard({
     if (result === "queued") {
       setIsMarking(false);
       setIsQueued(true);
+      // Cooked, only the POS doesn't know yet
+      onTick(
+        kot.kotId,
+        Object.fromEntries(kot.items.filter((i) => i.orderItemId && !i.cancelled).map((i) => [i.orderItemId!, i.quantity]))
+      );
       return;
     }
     setIsFadingOut(true);
-  }, [kot.kotId, isMarking, isReady, isQueued, onMarkReady]);
+  }, [kot.kotId, kot.items, isMarking, isReady, isQueued, onMarkReady, onTick]);
 
   const handleMarkInProgress = useCallback(async () => {
     if (kot.status !== "PENDING") return;
@@ -94,11 +91,19 @@ export function KOTCard({
 
   return (
     <div
-      className={`kot-card ${timerStatus} ${isFadingOut ? "fade-out" : ""} ${isQueued ? "is-queued" : ""} ${isReady ? "is-ready" : ""} ${holdStatus === "HOLD" ? "kot-held" : ""} ${kot.isRush ? "kot-rush" : ""}`}
+      className={`kot-card ${timerStatus} ${isFadingOut ? "fade-out" : ""} ${isQueued ? "is-queued" : ""} ${isReady ? "is-ready" : ""} ${holdStatus === "HOLD" ? "kot-held" : ""} ${kot.isRush && !isCancelled ? "kot-rush" : ""} ${isCancelled ? "kot-cancelled" : ""}`}
       id={`kot-${kot.kotId}`}
     >
+      {/* ─── Cancelled Banner ─── */}
+      {isCancelled && (
+        <div className="kot-cancel-banner" role="alert">
+          <span className="kot-cancel-banner-title">✕ Cancelled — stop cooking</span>
+          {kot.cancelReason && <span className="kot-cancel-banner-reason">{kot.cancelReason}</span>}
+        </div>
+      )}
+
       {/* ─── Rush Banner ─── */}
-      {kot.isRush && (
+      {kot.isRush && !isCancelled && (
         <div className="kot-rush-banner" role="alert">
           <span className="kot-rush-banner-icon">🚨</span>
           <span className="kot-rush-banner-text">RUSH — Prepare immediately</span>
@@ -160,8 +165,25 @@ export function KOTCard({
 
       {/* ─── Items List ─── */}
       <div className="kot-items">
-        {kot.items.map((item, idx) => {
-          const readyCount = readyCounts[idx] || 0;
+        {kot.items.map((item) => {
+          if (item.cancelled) {
+            return (
+              <div key={itemKey(kot.kotId, item)} className="kot-item kot-item-cancelled">
+                <div className="kot-item-main">
+                  <span className="kot-item-qty">{item.quantity}×</span>
+                  <span className="kot-item-name">{item.name}</span>
+                  <span className="kot-item-cancelled-tag">CANCELLED</span>
+                </div>
+                {item.cancelReason && !isCancelled && (
+                  <div className="kot-item-cancel-reason">{item.cancelReason}</div>
+                )}
+              </div>
+            );
+          }
+
+          const key = itemKey(kot.kotId, item);
+          // The quantity can drop after portions were ticked
+          const readyCount = Math.min(readyOf(item), item.quantity);
           const isItemReady = isReady || readyCount === item.quantity;
           const displayQty = isItemReady ? item.quantity : item.quantity - readyCount;
 
@@ -169,22 +191,20 @@ export function KOTCard({
           const variant =
             item.variantName ||
             (item.name.includes('12"') ? '12"' : item.name.includes('8"') ? '8"' : null);
-          const cleanName = item.variantName
-            ? item.name.replace(`(${item.variantName})`, "").trim()
-            : item.name;
+          const cleanName = dishName(item);
 
           return (
             <div
-              key={idx}
+              key={key}
               className={`kot-item ${isItemReady ? "kot-item-done" : ""}`}
               onClick={(e) => {
                 // The box marks the whole line; the rest of the row counts one portion.
                 // One handler for both: on TVs every element with its own click
                 // handler becomes an extra remote stop.
                 if ((e.target as HTMLElement).closest(".kot-item-checkbox-wrapper")) {
-                  toggleAllItemReady(idx, item.quantity);
+                  tickAll(item);
                 } else {
-                  incrementItemReady(idx, item.quantity);
+                  tickOne(item);
                 }
               }}
               role="button"
@@ -192,7 +212,7 @@ export function KOTCard({
               onKeyDown={(e) => {
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault();
-                  incrementItemReady(idx, item.quantity);
+                  tickOne(item);
                 }
               }}
             >
@@ -251,32 +271,46 @@ export function KOTCard({
       </div>
 
       {/* ─── Card Footer / Actions ─── */}
-      <div className="kot-card-footer">
-        {kot.status === "PENDING" && (
+      {isCancelled ? (
+        <div className="kot-card-footer">
           <button
-            className="kot-btn kot-btn-start"
-            onClick={handleMarkInProgress}
-            id={`btn-start-${kot.kotId}`}
+            className="kot-btn kot-btn-stopped"
+            onClick={() => onDismissCancelled(kot.kotId, kot.items)}
+            id={`btn-stopped-${kot.kotId}`}
           >
-            🔥 START
+            OK, STOPPED
           </button>
-        )}
-        <button
-          className={`kot-btn kot-btn-ready ${isMarking ? "marking" : ""} ${allItemsReady ? "all-ready" : ""} ${holdStatus === "HOLD" ? "kot-btn-held" : ""}`}
-          onClick={handleMarkReady}
-          disabled={isMarking || isReady || isQueued}
-          id={`btn-ready-${kot.kotId}`}
-        >
-          {isQueued ? "SAVED ✓ · SENDS WHEN ONLINE" : isMarking ? "Marking..." : allItemsReady ? "COMPLETE ALL ✓" : "READY ✓"}
-        </button>
-      </div>
+        </div>
+      ) : (
+        <div className="kot-card-footer">
+          {kot.status === "PENDING" && (
+            <button
+              className="kot-btn kot-btn-start"
+              onClick={handleMarkInProgress}
+              id={`btn-start-${kot.kotId}`}
+            >
+              🔥 START
+            </button>
+          )}
+          <button
+            className={`kot-btn kot-btn-ready ${isMarking ? "marking" : ""} ${allItemsReady ? "all-ready" : ""} ${holdStatus === "HOLD" ? "kot-btn-held" : ""}`}
+            onClick={handleMarkReady}
+            disabled={isMarking || isReady || isQueued}
+            id={`btn-ready-${kot.kotId}`}
+          >
+            {isQueued ? "SAVED ✓ · SENDS WHEN ONLINE" : isMarking ? "Marking..." : allItemsReady ? "COMPLETE ALL ✓" : "READY ✓"}
+          </button>
+        </div>
+      )}
 
       {/* ─── Status Badge ─── */}
-      <div className={`kot-status-badge ${kot.status.toLowerCase()}`}>
-        {kot.status === "PENDING" && "NEW"}
-        {kot.status === "IN_PROGRESS" && "COOKING"}
-        {kot.status === "READY" && "READY"}
-      </div>
+      {!isCancelled && (
+        <div className={`kot-status-badge ${kot.status.toLowerCase()}`}>
+          {kot.status === "PENDING" && "NEW"}
+          {kot.status === "IN_PROGRESS" && "COOKING"}
+          {kot.status === "READY" && "READY"}
+        </div>
+      )}
     </div>
   );
 }

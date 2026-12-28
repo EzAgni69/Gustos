@@ -1,5 +1,6 @@
 "use client";
 
+import { FEATURES } from "@gusto/core-logic";
 import { useEffect, useRef, useState } from "react";
 import {
   Card,
@@ -280,10 +281,12 @@ export default function SettingsPage() {
             <Webhook className="w-3.5 h-3.5" />
             Integrations
           </TabsTrigger>
-          <TabsTrigger value="notifications" className="gap-1.5">
-            <Bell className="w-3.5 h-3.5" />
-            Notifications
-          </TabsTrigger>
+          {FEATURES.notificationSettings && (
+            <TabsTrigger value="notifications" className="gap-1.5">
+              <Bell className="w-3.5 h-3.5" />
+              Notifications
+            </TabsTrigger>
+          )}
           <TabsTrigger value="billing" className="gap-1.5">
             <Receipt className="w-3.5 h-3.5" />
             Billing & Tax

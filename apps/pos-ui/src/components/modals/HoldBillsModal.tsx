@@ -1,4 +1,4 @@
-import { lineAmount } from "@gusto/core-logic";
+import { FEATURES, lineAmount } from "@gusto/core-logic";
 import React from "react";
 import { useCartStore } from "../../store/useCartStore";
 import { useUIStore } from "../../store/useUIStore";
@@ -73,7 +73,7 @@ export const HoldBillsModal: React.FC = () => {
                   </div>
 
                   <div className="text-xs text-text-muted">
-                    {bill.customer ? `👤 ${bill.customer.name} (${bill.customer.phone})` : "No Customer Linked"} • Waiter: {bill.assignedWaiter}
+                    {bill.customer ? `👤 ${bill.customer.name} (${bill.customer.phone}) • ` : FEATURES.posCustomer ? "No Customer Linked • " : ""}Waiter: {bill.assignedWaiter}
                   </div>
 
                   <div className="text-[11px] text-highlight-hover/80 font-mono">

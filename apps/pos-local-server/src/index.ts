@@ -30,6 +30,7 @@ import { checkoutRoutes } from "./routes/checkout.routes.js";
 import { expoRoutes } from "./routes/expo.routes.js";
 import { printRoutes } from "./routes/print.routes.js";
 import { shiftRoutes } from "./routes/shift.routes.js";
+import { lanAddresses } from "./utils/lan-address.js";
 import { syncRoutes } from "./routes/sync.routes.js";
 import { deletionRequestRoutes } from "./routes/deletion-request.routes.js";
 import systemUpdateRoutes, { setRestartForUpdate, INSTALL_UPDATE_EXIT_CODE } from "./routes/system-update.routes.js";
@@ -120,8 +121,9 @@ const PUBLIC_API_ROUTES: Array<{ method: string; pattern: RegExp }> = [
   { method: "GET", pattern: /^\/api\/auth\/users\/?$/ },
   { method: "GET", pattern: /^\/api\/system\/network\/?$/ },
   { method: "GET", pattern: /^\/api\/system\/version\/?$/ },
-  { method: "GET", pattern: /^\/api\/kots\/?$/ },
+  { method: "GET", pattern: /^\/api\/kots(\/cancelled)?\/?$/ },
   { method: "PATCH", pattern: /^\/api\/kots\/[^/]+\/status\/?$/ },
+  { method: "PUT", pattern: /^\/api\/kots\/[^/]+\/progress\/?$/ },
   { method: "POST", pattern: /^\/api\/kots\/[^/]+\/stations\/[^/]+\/(ready|recall)\/?$/ },
   { method: "GET", pattern: /^\/api\/expo\/(orders|recent)\/?$/ },
   { method: "POST", pattern: /^\/api\/expo\/orders\/[^/]+\/(bump|recall)\/?$/ },
@@ -136,22 +138,9 @@ app.use("/api", (req, res, next) => {
 
 // ─── Network Info ───
 app.get("/api/system/network", (_req, res) => {
-  const nets = os.networkInterfaces();
-  const results: string[] = [];
-
-  for (const name of Object.keys(nets)) {
-    const interfaces = nets[name];
-    if (!interfaces) continue;
-    for (const net of interfaces) {
-      if (net.family === "IPv4" && !net.internal) {
-        results.push(net.address);
-      }
-    }
-  }
-
   res.json({
     success: true,
-    ipAddresses: results,
+    ipAddresses: lanAddresses(os.networkInterfaces()),
   });
 });
 
