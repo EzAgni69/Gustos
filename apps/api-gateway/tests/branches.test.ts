@@ -21,6 +21,37 @@ describe.skipIf(!enabled)("opening, running and closing branches", () => {
     expect(new Set(res.map((r) => r.data.billPrefix)).size).toBe(15);
   });
 
+  it("renames and removes a section of the floor plan, for its own branch only", async () => {
+    const c = await company("ROOMS", [2]);
+    const [one, two] = c.branches as [Branch, Branch];
+    await sql`delete from dining_tables where outlet_id in ${sql([one.id, two.id])}`;
+    const table = (outletId: string, name: string, section: string | null, posX: number | null = 3) => put("dining_tables", { outletId, name, capacity: 4, section, posX, posY: posX });
+    for (const b of [one, two]) for (const [n, s] of [["T1", "Indoor"], ["T2", "Indoor"], ["T3", "Outdoor"], ["T4", null]] as const) await table(b.id, n, s);
+    const plan = async (b: Branch) => Object.fromEntries((await sql`select name, section, pos_x from dining_tables where outlet_id = ${b.id} order by name`).map((t) => [t.name, [t.section, t.pos_x]]));
+    const change = (from: string | null, to: string | null, who = one.manager, b = one) => call(gw, who, "PUT", "/tables/sections", { outletId: b.id, from, to });
+    const before = await plan(two);
+
+    expect((await change("Indoor", "  AC   Hall ")).status).toBe(200); // the tables keep their places
+    expect(await plan(one)).toEqual({ T1: ["AC Hall", 3], T2: ["AC Hall", 3], T3: ["Outdoor", 3], T4: [null, 3] });
+    await change(null, "ac hall"); // joins the one there is, and is placed anew
+    expect((await plan(one)).T4).toEqual(["AC Hall", null]);
+    await change("Outdoor", null); // removed: nobody is in the Main Area, so the room stays as it was
+    expect((await plan(one)).T3).toEqual([null, 3]);
+    await change("AC Hall", "Unsectioned");
+    expect(new Set(Object.values(await plan(one)).map(([s]) => s))).toEqual(new Set([null]));
+    expect((await change("Indoor", "X")).status).toBe(404);
+
+    expect((await change("Indoor", "X", one.manager, two)).status).toBeGreaterThanOrEqual(400);
+    expect((await change("Indoor", "X", a.owner, two)).status).toBeGreaterThanOrEqual(400);
+    expect(await plan(two)).toEqual(before);
+
+    // Two managers at once: one name wins, the room is never split
+    await Promise.all(["Red", "Blue", "Green"].map((name) => change("Indoor", name, c.owner, two)));
+    const now = await plan(two);
+    expect(now.T1[0]).toBe(now.T2[0]);
+    expect(["Red", "Blue", "Green"]).toContain(now.T1[0]);
+  });
+
   it("refuses a bill prefix another branch uses, however it is typed", async () => {
     expect((await call(gw, a.owner, "POST", "/outlets", newBranch({ billPrefix: ` ${a1.prefix.toLowerCase()} ` }))).status).toBe(409);
     expect((await call(gw, a.owner, "PUT", `/outlets/${a2.id}`, { billPrefix: a1.prefix })).status).toBe(409);

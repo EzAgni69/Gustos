@@ -6,6 +6,8 @@ import { useEffect, useRef, useState } from "react";
 import { useForm } from "react-hook-form";
 import {
   createDiningTableSchema,
+  MAIN_AREA,
+  tableSection,
   type CreateDiningTable,
   type DiningTable,
   type Outlet,
@@ -38,7 +40,13 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { LayoutGrid, Plus, Loader2, Move, Save, X } from "lucide-react";
+import { LayoutGrid, MoreVertical, Pencil, Plus, Loader2, Move, Save, Trash2, X } from "lucide-react";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { formResolver } from "@/lib/form";
 import { useFormRefused } from "@/lib/use-form-refused";
 import { apiFetch } from "@/lib/api-client";
@@ -99,6 +107,11 @@ export default function TablesPage() {
   const [layoutDraft, setLayoutDraft] = useState<Record<string, TableLayout>>({});
   const [layoutDirty, setLayoutDirty] = useState(false);
   const [layoutSaving, setLayoutSaving] = useState(false);
+
+  // Renaming a section, or removing it: its tables then go to another one
+  const [sectionAction, setSectionAction] = useState<{ kind: "rename" | "remove"; from: string | null } | null>(null);
+  const [sectionTarget, setSectionTarget] = useState("");
+  const sectionSaving = useRef(false);
 
   const form = useForm<any>({
     resolver: formResolver(createDiningTableSchema),
@@ -292,6 +305,31 @@ export default function TablesPage() {
     }
   };
 
+  const openSectionAction = (kind: "rename" | "remove", from: string | null) => {
+    setSectionAction({ kind, from });
+    setSectionTarget(kind === "rename" ? (from ?? "") : "");
+  };
+
+  const saveSection = async () => {
+    if (!sectionAction || sectionSaving.current) return;
+    const { kind, from } = sectionAction;
+    const to = tableSection(sectionTarget);
+    if (kind === "rename" && to === from) return setSectionAction(null);
+    sectionSaving.current = true;
+    const res = await apiFetch<DiningTable[]>("/tables/sections", {
+      method: "PUT",
+      body: JSON.stringify({ outletId: currentOutletId, from, to }),
+    });
+    sectionSaving.current = false;
+    if (!res.success) {
+      toast({ title: kind === "rename" ? "Section not renamed" : "Section not removed", description: res.message || "Please try again.", variant: "error" });
+      return;
+    }
+    setSectionAction(null);
+    toast({ title: kind === "rename" ? "Section renamed" : "Section removed", description: "The POS and Captain apps will show it shortly.", variant: "success" });
+    await loadTables(currentOutletId);
+  };
+
   const startLayoutEditing = () => {
     // Pin every table where it is drawn now, auto-placed ones included, so
     // moving one table never makes the others jump.
@@ -345,14 +383,20 @@ export default function TablesPage() {
   };
 
   // Group tables by section
-  const sections = new Map<string, DiningTable[]>();
+  const sections = new Map<string | null, DiningTable[]>();
   for (const table of tables) {
-    const sectionName = table.section || "Unsectioned";
+    const sectionName = table.section || null; // null: the Main Area
     if (!sections.has(sectionName)) {
       sections.set(sectionName, []);
     }
     sections.get(sectionName)!.push(table);
   }
+
+  const sectionNames = [...sections.keys()].filter((name) => name !== null);
+  const joinsSection =
+    sectionAction?.kind === "rename" && sectionTarget.trim()
+      ? [...sections.keys()].find((s) => s !== sectionAction.from && (s ?? "").toLowerCase() === (tableSection(sectionTarget) ?? "").toLowerCase())
+      : undefined;
 
   // Status counts
   const statusCounts: Record<TableStatus, number> = {
@@ -486,9 +530,14 @@ export default function TablesPage() {
                   </Label>
                   <Input
                     id="section"
-                    placeholder="e.g. Main Hall, Terrace"
+                    list="table-sections"
+                    placeholder="e.g. Indoor, Terrace"
                     {...form.register("section")}
                   />
+                  <datalist id="table-sections">
+                    {sectionNames.map((name) => <option key={name} value={name} />)}
+                  </datalist>
+                  <p className="text-xs text-gray-500">Left empty, the table is in the {MAIN_AREA}.</p>
                 </div>
               </div>
               <DialogFooter>
@@ -565,14 +614,36 @@ export default function TablesPage() {
         />
       ) : (
         Array.from(sections.entries()).map(([sectionName, sectionTables]) => (
-          <Card key={sectionName} className="shadow-xs border-gray-100">
+          <Card key={sectionName ?? ""} className="shadow-xs border-gray-100">
             <CardHeader className="bg-gray-50/50 border-b border-gray-100 py-4">
               <div className="flex items-center gap-2">
                 <LayoutGrid className="w-4 h-4 text-blue-600" />
-                <CardTitle className="text-base">{sectionName}</CardTitle>
+                <CardTitle className="text-base">{sectionName ?? MAIN_AREA}</CardTitle>
                 <span className="text-xs text-gray-400 font-medium">
                   {sectionTables.length} table{sectionTables.length !== 1 ? "s" : ""}
                 </span>
+                {!layoutEditing && (
+                  <DropdownMenu>
+                    <DropdownMenuTrigger>
+                      <Button variant="ghost" size="icon" className="ml-auto h-8 w-8" aria-label={`Change section ${sectionName ?? MAIN_AREA}`}>
+                        <MoreVertical className="w-4 h-4" />
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end" className="w-44">
+                      <DropdownMenuItem onClick={() => openSectionAction("rename", sectionName)}>
+                        <Pencil className="w-4 h-4 mr-2" />
+                        Rename section
+                      </DropdownMenuItem>
+                      {/* The Main Area is where tables without a section are: it goes when they get one */}
+                      {sectionName !== null && (
+                        <DropdownMenuItem className="text-red-600" onClick={() => openSectionAction("remove", sectionName)}>
+                          <Trash2 className="w-4 h-4 mr-2" />
+                          Remove section
+                        </DropdownMenuItem>
+                      )}
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                )}
               </div>
             </CardHeader>
             <CardContent className="p-4">
@@ -588,6 +659,68 @@ export default function TablesPage() {
           </Card>
         ))
       )}
+
+      <Dialog open={!!sectionAction} onOpenChange={(open) => !open && setSectionAction(null)}>
+        <DialogContent className="sm:max-w-[425px]">
+          <form onSubmit={(e) => { e.preventDefault(); void saveSection(); }}>
+            <DialogHeader>
+              <DialogTitle>
+                {sectionAction?.kind === "remove" ? "Remove" : "Rename"} “{sectionAction?.from ?? MAIN_AREA}”
+              </DialogTitle>
+              <DialogDescription>
+                {sectionAction?.kind === "remove"
+                  ? "Only the section goes. Its tables and their open orders stay."
+                  : "The tables keep their places. The POS and Captain apps show the new name too."}
+              </DialogDescription>
+            </DialogHeader>
+            <div className="space-y-2 py-4">
+              {sectionAction?.kind === "remove" ? (
+                <>
+                  <Label htmlFor="section-target">Move its tables to</Label>
+                  <select
+                    id="section-target"
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+                    value={sectionTarget}
+                    onChange={(e) => setSectionTarget(e.target.value)}
+                  >
+                    <option value="">{MAIN_AREA}</option>
+                    {sectionNames.filter((name) => name !== sectionAction.from).map((name) => (
+                      <option key={name} value={name}>{name}</option>
+                    ))}
+                  </select>
+                </>
+              ) : (
+                <>
+                  <Label htmlFor="section-target">New name</Label>
+                  <Input
+                    id="section-target"
+                    autoFocus
+                    maxLength={100}
+                    placeholder="e.g. Indoor, Terrace"
+                    value={sectionTarget}
+                    onChange={(e) => setSectionTarget(e.target.value)}
+                  />
+                  {joinsSection !== undefined && (
+                    <p className="text-xs font-medium text-amber-700">
+                      “{joinsSection ?? MAIN_AREA}” already exists. The tables will join it and be placed in free space there.
+                    </p>
+                  )}
+                </>
+              )}
+            </div>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setSectionAction(null)}>Cancel</Button>
+              <Button
+                type="submit"
+                className={sectionAction?.kind === "remove" ? "bg-red-600 hover:bg-red-700" : "bg-blue-600 hover:bg-blue-700"}
+                disabled={sectionAction?.kind === "rename" && !sectionTarget.trim()}
+              >
+                {sectionAction?.kind === "remove" ? "Remove section" : "Rename"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

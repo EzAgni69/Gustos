@@ -504,11 +504,31 @@ export const createMenuItemSchema = z.object({
   sortOrder: sortNumber.default(0),
 });
 
+/** What the POS and the Captain app call the tables that are in no section. */
+export const MAIN_AREA = "Main Area";
+
+/** The section to store for what someone typed; null for the Main Area, which is stored without a name. */
+export function tableSection(typed: string | null | undefined): string | null {
+  const name = typed?.trim().replace(/\s+/g, " ") ?? "";
+  // "DEFAULT" is how the apps mark the Main Area; "Unsectioned" is what the ERP used to call it
+  return ["", "main area", "default", "unsectioned"].includes(name.toLowerCase()) ? null : name;
+}
+
+const sectionText = z.string().max(100).transform(tableSection);
+
+/** Renames a section of the floor plan, or (`to` = null) puts its tables in the Main Area. */
+export const renameTableSectionSchema = z.object({
+  outletId: z.string().uuid("Invalid outlet ID"),
+  /** As stored; null for the Main Area */
+  from: z.string().max(100).nullable(),
+  to: sectionText.nullable(),
+});
+
 export const createDiningTableSchema = z.object({
   outletId: z.string().uuid("Invalid outlet ID"),
   name: nameText(50),
   capacity: z.number().int().positive("Capacity must be positive").max(1000),
-  section: z.string().max(100).optional(),
+  section: sectionText.nullable().optional(),
   sortOrder: sortNumber.default(0),
   width: gridSpan.optional(),
   height: gridSpan.optional(),
@@ -626,7 +646,7 @@ export const updateAddOnGroupSchema = createAddOnGroupSchema.omit({ outletId: tr
 export const updateDiningTableSchema = z.object({
   name: nameText(50).optional(),
   capacity: z.number().int().positive().max(1000).optional(),
-  section: z.string().max(100).optional().nullable(),
+  section: sectionText.nullable().optional(),
   sortOrder: sortNumber.optional(),
   width: gridSpan.optional(),
   height: gridSpan.optional(),

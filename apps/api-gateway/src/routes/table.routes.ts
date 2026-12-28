@@ -6,6 +6,7 @@
  * PUT    /api/v1/tables/:id        — Update table
  * DELETE /api/v1/tables/:id        — Delete table
  * PATCH  /api/v1/tables/:id/status — Update table status
+ * PUT    /api/v1/tables/sections   — Rename a section, or move all its tables to another one
  * PUT    /api/v1/tables/layout     — Save an outlet's floor plan (positions, sizes, shapes)
  */
 
@@ -17,6 +18,7 @@ import {
   updateTableStatusSchema,
   listTablesQuerySchema,
   saveTableLayoutSchema,
+  renameTableSectionSchema,
 } from "@gusto/api-contracts";
 import * as cloudSchema from "@gusto/db-schema/cloud";
 import { db } from "../db/index.js";
@@ -172,6 +174,59 @@ export async function tableRoutes(fastify: FastifyInstance) {
       await publishSyncUpdate(orgId, body.outletId, "TABLE_UPDATED");
 
       return reply.send(success(updated, "Floor plan saved"));
+    }
+  );
+
+  // ─── Rename or Remove a Section ───
+  // A section is only a name its tables carry. Changed for all of them at once,
+  // so the tills never pull a room that is half renamed.
+  fastify.put(
+    "/api/v1/tables/sections",
+    { preHandler: [requireMinRole("MANAGER")] },
+    async (request, reply) => {
+      const orgId = getOrganizationId(request);
+      const { outletId, from, to } = renameTableSectionSchema.parse(request.body);
+      const { diningTables, outlets } = cloudSchema;
+
+      const outlet = await db.query.outlets.findFirst({
+        where: and(eq(outlets.id, outletId), eq(outlets.organizationId, orgId), inBranch(request, outlets.id)),
+      });
+      if (!outlet) {
+        return reply.status(404).send(error("Outlet not found"));
+      }
+
+      const moved = await db.transaction(async (tx) => {
+        // Locked, so two managers renaming at once do not split a section
+        const tables = await tx
+          .select({ id: diningTables.id, section: diningTables.section })
+          .from(diningTables)
+          .where(eq(diningTables.outletId, outletId))
+          .orderBy(diningTables.id)
+          .for("update");
+        const isFrom = (section: string | null) => (section || null) === (from || null);
+        const ids = tables.filter((t) => isFrom(t.section)).map((t) => t.id);
+        if (ids.length === 0) return null;
+
+        // "terrace" joins an existing "Terrace" instead of making a second one
+        const others = tables.filter((t) => !isFrom(t.section)).map((t) => t.section || null);
+        const target = others.find((s) => (s?.toLowerCase() ?? null) === (to?.toLowerCase() ?? null));
+        const joins = target !== undefined;
+
+        // The room keeps its layout under the new name. Joining another room,
+        // the tables are placed in free space there.
+        return tx
+          .update(diningTables)
+          .set({ section: joins ? target : to, ...(joins ? { posX: null, posY: null } : {}) })
+          .where(inArray(diningTables.id, ids))
+          .returning();
+      });
+      if (!moved) {
+        return reply.status(404).send(error("This section no longer exists. Reload the page."));
+      }
+
+      await publishSyncUpdate(orgId, outletId, "TABLE_UPDATED");
+
+      return reply.send(success(moved, "Section updated"));
     }
   );
 

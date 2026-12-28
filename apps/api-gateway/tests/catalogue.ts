@@ -66,6 +66,7 @@ export const ROUTES: Route[] = [
   r("GET", "/tables", "CHEF", q("/tables")),
   r("POST", "/tables", "MANAGER", () => "/tables", (_, b) => ({ outletId: b.id, name: "T9", capacity: 4, section: "AC", sortOrder: 1, width: 2, height: 2, shape: "ROUND" })),
   r("PUT", "/tables/layout", "MANAGER", () => "/tables/layout", (_, b) => ({ outletId: b.id, tables: [{ id: b.table, posX: 1, posY: 1, width: 2, height: 2, shape: "SQUARE" }] })),
+  r("PUT", "/tables/sections", "MANAGER", () => "/tables/sections", (_, b) => ({ outletId: b.id, from: null, to: "Hall" })),
   r("PUT", "/tables/:id", "MANAGER", (_, b) => `/tables/${b.table}`, (_, b) => ({ name: b.mark + "-T1", capacity: 6, section: "Hall", sortOrder: 1, width: 2, height: 2, shape: "SQUARE" }), branchRec),
   r("PATCH", "/tables/:id/status", "WAITER", (_, b) => `/tables/${b.table}/status`, () => ({ status: "CLEANING" }), branchRec),
   r("DELETE", "/tables/:id", "MANAGER", (_, b) => `/tables/${b.table}`, undefined, branchRec),
