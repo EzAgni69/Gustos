@@ -164,6 +164,7 @@ export default function OutletsPage() {
       address: "",
       phone: "",
       gstNumber: "",
+      fssaiLicenseNo: "",
       billPrefix: "",
       isActive: true,
     },
@@ -237,6 +238,7 @@ export default function OutletsPage() {
       address: "",
       phone: "",
       gstNumber: "",
+      fssaiLicenseNo: "",
       billPrefix: "",
       isActive: true,
     });
@@ -252,6 +254,7 @@ export default function OutletsPage() {
       address: outlet.address,
       phone: outlet.phone || "",
       gstNumber: outlet.gstNumber || "",
+      fssaiLicenseNo: outlet.fssaiLicenseNo || "",
       billPrefix: outlet.billPrefix || "",
       isActive: outlet.isActive,
     });
@@ -269,6 +272,7 @@ export default function OutletsPage() {
           address: data.address,
           phone: data.phone || null,
           gstNumber: data.gstNumber || null,
+          fssaiLicenseNo: data.fssaiLicenseNo || null,
           ...(seesAllBranches ? { isActive: data.isActive } : {}),
           ...(seesAllBranches && data.billPrefix && data.billPrefix !== (editingOutlet.billPrefix ?? "")
             ? { billPrefix: data.billPrefix }
@@ -297,6 +301,7 @@ export default function OutletsPage() {
           address: data.address,
           phone: data.phone || undefined,
           gstNumber: data.gstNumber || undefined,
+          fssaiLicenseNo: data.fssaiLicenseNo || undefined,
           billPrefix: data.billPrefix || undefined,
           copyMenuFromOutletId: copyMenuFrom || undefined,
         }),
@@ -785,6 +790,20 @@ export default function OutletsPage() {
                     {...outletForm.register("gstNumber")}
                   />
                 </div>
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="fssaiLicenseNo">FSSAI licence number</Label>
+                <Input
+                  id="fssaiLicenseNo"
+                  inputMode="numeric"
+                  placeholder="14 digits"
+                  {...outletForm.register("fssaiLicenseNo")}
+                />
+                <p className="text-xs text-gray-500">Printed on this branch&apos;s bills, below the GST number.</p>
+                {outletForm.formState.errors.fssaiLicenseNo && (
+                  <p className="text-red-500 text-xs font-medium">{outletForm.formState.errors.fssaiLicenseNo.message}</p>
+                )}
               </div>
 
               {seesAllBranches && (

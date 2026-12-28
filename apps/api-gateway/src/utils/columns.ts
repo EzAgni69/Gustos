@@ -7,4 +7,4 @@
 
 export const STAFF_COLUMNS = { id: true, name: true, email: true, phone: true, role: true, outletId: true, isActive: true } as const;
 
-export const OUTLET_COLUMNS = { id: true, name: true, address: true, phone: true, gstNumber: true, isActive: true } as const;
+export const OUTLET_COLUMNS = { id: true, name: true, address: true, phone: true, gstNumber: true, fssaiLicenseNo: true, isActive: true } as const;

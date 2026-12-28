@@ -1,0 +1,1 @@
+ALTER TABLE "outlets" ADD COLUMN IF NOT EXISTS "fssai_license_no" varchar(20);

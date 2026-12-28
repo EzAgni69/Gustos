@@ -703,7 +703,7 @@ export async function orderRoutes(fastify: FastifyInstance) {
           address: outlet.address,
           phone: outlet.phone,
           gstNumber: outlet.gstNumber,
-          fssaiLicenseNo: null,
+          fssaiLicenseNo: outlet.fssaiLicenseNo,
         },
         organization: bill.org,
       })
@@ -726,7 +726,7 @@ export async function orderRoutes(fastify: FastifyInstance) {
       outletAddress: order.outlet.address || "",
       outletPhone: order.outlet.phone,
       outletGstNumber: order.outlet.gstNumber,
-      outletFssaiNo: null,
+      outletFssaiNo: order.outlet.fssaiLicenseNo,
       invoiceNumber: order.invoice?.invoiceNumber || order.orderNumber,
       invoiceDate: new Date(order.createdAt).toLocaleString("en-IN", {
         dateStyle: "medium",

@@ -116,6 +116,8 @@ export const outlets = pgTable(
     address: text("address"),
     phone: varchar("phone", { length: 20 }),
     gstNumber: varchar("gst_number", { length: 20 }),
+    // Food licence number, printed on this branch's bills
+    fssaiLicenseNo: varchar("fssai_license_no", { length: 20 }),
     isActive: boolean("is_active").default(true).notNull(),
     // When on, the branch cannot cancel/void fired orders or void paid bills
     // itself: it sends a request that the organization owner approves.

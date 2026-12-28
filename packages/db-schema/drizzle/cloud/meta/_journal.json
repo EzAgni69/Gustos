@@ -71,6 +71,13 @@
       "when": 1797585686310,
       "tag": "0009_table_floor_plan",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1798457566117,
+      "tag": "0010_outlet_fssai",
+      "breakpoints": true
     }
   ]
 }

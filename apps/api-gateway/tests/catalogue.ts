@@ -36,9 +36,9 @@ export const ROUTES: Route[] = [
   r("DELETE", "/franchises/:id", "OWNER", (_, b) => `/franchises/${b.franchise}`, undefined, orgRec),
 
   r("GET", "/outlets", "CHEF", () => "/outlets?limit=500"),
-  r("POST", "/outlets", "MANAGER", () => "/outlets", (c, b) => ({ franchiseId: b.franchise, name: "Branch", address: "Road", phone: "1", gstNumber: "1", fssaiLicenseNo: "1", greetingMessage: "Hi", logoImagePath: "x", billPrefix: uuid().slice(0, 7).toUpperCase(), copyMenuFromOutletId: b.id }), { headOffice: true }),
+  r("POST", "/outlets", "MANAGER", () => "/outlets", (c, b) => ({ franchiseId: b.franchise, name: "Branch", address: "Road", phone: "1", gstNumber: "1", fssaiLicenseNo: "11223344556677", greetingMessage: "Hi", logoImagePath: "x", billPrefix: uuid().slice(0, 7).toUpperCase(), copyMenuFromOutletId: b.id }), { headOffice: true }),
   r("GET", "/outlets/:id", "CHEF", (_, b) => `/outlets/${b.id}`, undefined, branchRec),
-  r("PUT", "/outlets/:id", "MANAGER", (_, b) => `/outlets/${b.id}`, (_, b) => ({ name: b.mark + "-outlet", address: "Road", phone: "1", gstNumber: "1", fssaiLicenseNo: "1", greetingMessage: "Hi", logoImagePath: "x" }), branchRec),
+  r("PUT", "/outlets/:id", "MANAGER", (_, b) => `/outlets/${b.id}`, (_, b) => ({ name: b.mark + "-outlet", address: "Road", phone: "1", gstNumber: "1", fssaiLicenseNo: "11223344556677", greetingMessage: "Hi", logoImagePath: "x" }), branchRec),
   r("DELETE", "/outlets/:id", "OWNER", (_, b) => `/outlets/${b.id}`, undefined, branchRec),
   r("POST", "/outlets/:id/pos-key", "OWNER", (_, b) => `/outlets/${b.id}/pos-key`, undefined, branchRec),
   r("DELETE", "/outlets/:id/pos-key", "OWNER", (_, b) => `/outlets/${b.id}/pos-key`, undefined, branchRec),

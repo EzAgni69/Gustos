@@ -387,6 +387,7 @@ export async function syncRoutes(fastify: FastifyInstance) {
       address: outlet.address,
       phone: outlet.phone,
       gstNumber: outlet.gstNumber,
+      fssaiLicenseNo: outlet.fssaiLicenseNo,
       isActive: outlet.isActive,
       requireDeletionApproval: outlet.requireDeletionApproval,
       billPrefix: outlet.billPrefix ?? null,

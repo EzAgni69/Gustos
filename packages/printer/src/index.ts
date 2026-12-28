@@ -535,21 +535,21 @@ export function buildBillReceipt(data: ReceiptData): ReceiptLine[] {
 
   lines.push({ type: "blank" });
 
-  // FSSAI license number
-  if (data.fssaiLicenseNo) {
-    lines.push({
-      type: "text",
-      content: `FSSAI Lic No. ${data.fssaiLicenseNo}`,
-      align: "center",
-      bold: true,
-    });
-  }
-
   // GST number
   if (data.gstNumber) {
     lines.push({
       type: "text",
       content: `GST # : ${data.gstNumber}`,
+      align: "center",
+      bold: true,
+    });
+  }
+
+  // FSSAI license number
+  if (data.fssaiLicenseNo) {
+    lines.push({
+      type: "text",
+      content: `FSSAI Lic No. ${data.fssaiLicenseNo}`,
       align: "center",
       bold: true,
     });

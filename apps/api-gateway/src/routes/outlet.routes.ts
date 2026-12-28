@@ -165,6 +165,7 @@ export async function outletRoutes(fastify: FastifyInstance) {
               address: body.address,
               phone: body.phone,
               gstNumber: body.gstNumber,
+              fssaiLicenseNo: body.fssaiLicenseNo || null,
               billPrefix,
             })
             .returning();

@@ -157,3 +157,14 @@ it("gets its live connection back after the cloud refused or closed it", async (
   await until(() => joined === 2, 15_000, "connecting after being closed");
   await live.close();
 }, 45_000);
+
+it("prints the FSSAI number from the ERP below the GST number", async () => {
+  await open();
+  Object.assign(cloud.data.outletConfig, { gstNumber: "24ABCDE1234F1Z5", fssaiLicenseNo: "11223344556677" });
+  await pull();
+  const o = await pos.order({});
+  await pos.ok("POST", `/print/bill/${o.id}`, {});
+  const printed = pos.read("select template_data t from print_queue where template_type='BILL' order by rowid desc limit 1")[0].t as string;
+  expect(printed).toContain("FSSAI Lic No. 11223344556677");
+  expect(printed.indexOf("FSSAI")).toBeGreaterThan(printed.indexOf("24ABCDE1234F1Z5"));
+});

@@ -200,6 +200,20 @@ describe.skipIf(!enabled)("opening, running and closing branches", () => {
     expect((await call(gw, null, "GET", `/sync/pull?outletId=${a3.id}`, undefined, { "x-pos-api-key": key })).status).toBe(401);
   });
 
+  it("sends the branch's FSSAI number to its till, and refuses a mistyped one", async () => {
+    const c = await company("FSSAI", [1]);
+    const [b] = c.branches as [Branch];
+    await sql`update outlets set pos_key_hash = null where id = ${b.id}`;
+    const save = (fssaiLicenseNo: string | null) => call(gw, c.owner, "PUT", `/outlets/${b.id}`, { fssaiLicenseNo });
+    const onTill = async () => (await call(gw, null, "GET", `/sync/pull?outletId=${b.id}`, undefined, { "x-pos-api-key": POS_KEY })).data.outletConfig.fssaiLicenseNo;
+    expect((await save(" 11223344556677 ")).status).toBe(200);
+    expect(await onTill()).toBe("11223344556677");
+    for (const wrong of ["1122334455667", "112233445566778", "1122334455667A"]) expect((await save(wrong)).status).toBe(400);
+    expect(await onTill()).toBe("11223344556677");
+    expect((await save(null)).status).toBe(200);
+    expect(await onTill()).toBeNull();
+  });
+
   describe("live updates", () => {
     const listen = async (token: string) => {
       const s: Socket = io(gw.base, { auth: { token }, transports: ["websocket"], reconnection: false });

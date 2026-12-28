@@ -42,7 +42,7 @@ describe("printer setup", () => {
     expect((await pos.ok("POST", `/print/reprint/${o.id}`, {})).printerConfigured).toBe(true);
     await until(() => printer.printed.some((p) => p.includes("DUPLICATE")), 3000, "the duplicate bill");
     const bill = printer.printed.find((p) => p.includes("DUPLICATE"))!;
-    expect(bill).toContain("\x1ba\x01\x1dv0\x00\x20\x00"); // the logo, centred, 256 dots wide
+    expect(bill).toContain("\x1ba\x01\x1dv0\x00\x30\x00"); // the logo, centred, 384 dots wide
     expect(bill.indexOf("\x1dv0")).toBeLessThan(bill.indexOf("DUPLICATE"));
 
     expect(envFile()).toContain("# My branch\r\nPOS_API_KEY=secret-key\r\nCAPTAIN_BILL_PRINTER_HOST=10.0.0.8\r\n");
@@ -111,8 +111,8 @@ describe("the logo", () => {
     // 4 x 2: a clear edge, one red dot, one see-through black dot, one white dot
     const data = new Uint8Array([0, 0, 0, 0, 200, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255]);
     const b = toBitmap({ width: 4, height: 2, data })!;
-    expect(b.bytesPerRow).toBe(32);
-    expect([b.data[0], b.data[15], b.data[31]]).toEqual([255, 0, 255]);
+    expect(b.bytesPerRow).toBe(48);
+    expect([b.data[0], b.data[23], b.data[47]]).toEqual([255, 0, 255]);
   });
 
   it("never stops a bill when the picture is missing or damaged", () => {

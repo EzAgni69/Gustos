@@ -457,13 +457,16 @@ const optionalBillPrefixSchema = z.preprocess(
   billPrefixSchema.optional()
 );
 
+/** Printed on every bill, so a typing mistake must not get through */
+const fssaiText = z.string().trim().regex(/^(\d{14})?$/, "The FSSAI number has 14 digits");
+
 export const createOutletSchema = z.object({
   franchiseId: z.string().uuid("Invalid franchise ID"),
   name: nameText(),
   address: z.string().trim().min(1, "Address is required").max(1000),
   phone: z.string().max(20).optional(),
   gstNumber: z.string().max(20).optional(),
-  fssaiLicenseNo: z.string().max(20).optional(),
+  fssaiLicenseNo: fssaiText.optional(),
   greetingMessage: z.string().max(255).optional(),
   logoImagePath: z.string().optional(),
   billPrefix: optionalBillPrefixSchema,
@@ -569,7 +572,7 @@ export const updateOutletSchema = z.object({
   address: z.string().trim().min(1).max(1000).optional(),
   phone: z.string().max(20).optional().nullable(),
   gstNumber: z.string().max(20).optional().nullable(),
-  fssaiLicenseNo: z.string().max(20).optional().nullable(),
+  fssaiLicenseNo: fssaiText.optional().nullable(),
   greetingMessage: z.string().max(255).optional().nullable(),
   logoImagePath: z.string().optional().nullable(),
   isActive: z.boolean().optional(),

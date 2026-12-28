@@ -4,9 +4,9 @@ import path from "node:path";
 import { PNG } from "pngjs";
 import type { PrinterBitmap } from "@gusto/printer";
 
-/** About 3 cm on paper; fits 58 mm and 80 mm rolls. */
-const WIDTH = 256;
-const MAX_HEIGHT = 320;
+/** About 5 cm on paper: the full width of a 58 mm roll, two thirds of an 80 mm one. */
+const WIDTH = 384;
+const MAX_HEIGHT = 400;
 /** Darker than this prints black. High enough for the red of the logo and its thin strokes. */
 const INK = 185;
 
