@@ -3,6 +3,7 @@ import React, { useState, useEffect, useRef } from "react";
 import { useCartStore } from "../../store/useCartStore";
 import { useUIStore } from "../../store/useUIStore";
 import { apiClient } from "../../api/client";
+import { NO_PRINTER_MESSAGE } from "../../store/usePrinterStore";
 
 interface OutletDetails {
   outletName: string;
@@ -92,11 +93,11 @@ export const BillPreviewModal: React.FC = () => {
     const targetOrderId = billPreviewData?.orderId || cartActiveOrderId;
     try {
       if (targetOrderId) {
-        await apiClient(`/print/bill/${targetOrderId}`, {
+        const res = await apiClient<{ data?: { printerConfigured?: boolean } }>(`/print/bill/${targetOrderId}`, {
           method: "POST",
           body: JSON.stringify({ source: "pos" }),
         });
-        showNotification("🖨️ Bill sent to thermal printer!");
+        showNotification(res.data?.printerConfigured === false ? NO_PRINTER_MESSAGE : "🖨️ Bill sent to thermal printer!");
       } else {
         window.print();
         showNotification("🖨️ Browser print dialog opened!");

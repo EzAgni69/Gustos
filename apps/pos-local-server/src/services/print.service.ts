@@ -16,6 +16,7 @@ import { renderToConsole, renderToEscPos, generateCashDrawerKick, type ReceiptLi
 import * as schema from "@gusto/db-schema/local";
 import { db } from "../db/index.js";
 import { afterCommit } from "../db/tx.js";
+import { windowsPrintJob } from "./windows-printer.js";
 
 /**
  * Which printer a job goes to:
@@ -32,7 +33,7 @@ export interface PrintResult {
   destination: string;
 }
 
-interface PrinterConfig {
+export interface PrinterConfig {
   transport: PrintTransport;
   host?: string;
   port: number;
@@ -50,8 +51,7 @@ const inHand = new Set<string>();
 const lines = new Map<string, { tail: Promise<unknown>; failedAt: number }>();
 
 /** Run a job when the printer is free. Jobs already waiting when it fails are not each made to time out too. */
-function whenPrinterFree<T>(source: PrintSource, work: () => Promise<T>): Promise<T> {
-  const c = getPrinterConfig(source);
+function whenPrinterFree<T>(c: PrinterConfig, work: () => Promise<T>): Promise<T> {
   const key = `${c.transport}|${c.host ?? ""}|${c.port}|${c.queue ?? ""}|${c.device ?? ""}`;
   const line = lines.get(key) ?? { tail: Promise.resolve(), failedAt: 0 };
   lines.set(key, line);
@@ -180,7 +180,8 @@ async function executePrintJob(
       .run();
 
     // Perform actual print transport
-    await whenPrinterFree(source, () => printBillTemplate(template, source));
+    const config = getPrinterConfig(source);
+    await whenPrinterFree(config, () => printTo(config, template));
 
     // Mark COMPLETED
     db.update(schema.printQueue)
@@ -294,6 +295,8 @@ export function getPrintQueueStatus() {
     .all();
 
   return {
+    /** False: no bill printer has been set up, so nothing reaches paper */
+    configured: getPrinterConfig("pos").transport !== "preview",
     pending: jobs.filter((j) => j.status === "PENDING").length,
     printing: jobs.filter((j) => j.status === "PRINTING").length,
     failed: jobs.filter((j) => j.status === "FAILED").length,
@@ -312,20 +315,19 @@ export async function retryAllFailedPrints(): Promise<void> {
 
 // ─── Transport Implementation ───
 
+/** The settings of one printer, never a mix of two: a LAN kitchen printer beside a USB bill printer stays LAN. */
 function readEnv(source: PrintSource, key: string): string | undefined {
-  if (source === "kitchen") {
+  const prefixes = {
     // Dedicated kitchen printer, else share the billing counter printer
-    return (
-      process.env[`KITCHEN_PRINTER_${key}`] ||
-      process.env[`POS_BILL_PRINTER_${key}`] ||
-      process.env[`BILL_PRINTER_${key}`]
-    );
-  }
-  const prefix = source === "captain" ? "CAPTAIN" : "POS";
-  return process.env[`${prefix}_BILL_PRINTER_${key}`] || process.env[`BILL_PRINTER_${key}`];
+    kitchen: ["KITCHEN_PRINTER", "POS_BILL_PRINTER", "BILL_PRINTER"],
+    captain: ["CAPTAIN_BILL_PRINTER", "BILL_PRINTER"],
+    pos: ["POS_BILL_PRINTER", "BILL_PRINTER"],
+  }[source];
+  const prefix = prefixes.find((p) => ["MODE", "HOST", "QUEUE", "DEVICE"].some((k) => process.env[`${p}_${k}`]));
+  return prefix ? process.env[`${prefix}_${key}`] || undefined : undefined;
 }
 
-function getPrinterConfig(source: PrintSource): PrinterConfig {
+export function getPrinterConfig(source: PrintSource): PrinterConfig {
   const requestedMode = readEnv(source, "MODE")?.toLowerCase();
   const host = readEnv(source, "HOST");
   const port = Number(readEnv(source, "PORT") || 9100);
@@ -350,15 +352,25 @@ function getPrinterConfig(source: PrintSource): PrinterConfig {
   return { transport, host, port, queue, device };
 }
 
+/** Print on a printer that is not saved yet, to try it out. Rejects when it cannot be reached. */
+export function printTest(config: PrinterConfig, template: ReceiptLine[]): Promise<PrintResult> {
+  return whenPrinterFree(config, () => printTo(config, template));
+}
+
+/** Give up on everything still waiting to print. */
+export function dropWaitingPrints(): number {
+  return db
+    .update(schema.printQueue)
+    .set({ status: "EXPIRED", errorMessage: "Dropped when the printer was set up" })
+    .where(inArray(schema.printQueue.status, ["PENDING", "FAILED"]))
+    .run().changes;
+}
+
 /**
  * Low-level print function (bypasses queue).
  * Use queuePrint() instead for normal usage.
  */
-export async function printBillTemplate(
-  template: ReceiptLine[],
-  source: PrintSource = "pos"
-): Promise<PrintResult> {
-  const config = getPrinterConfig(source);
+async function printTo(config: PrinterConfig, template: ReceiptLine[]): Promise<PrintResult> {
   const buffer = Buffer.from(renderToEscPos(template));
 
   if (config.transport === "network") {
@@ -387,11 +399,11 @@ export async function printBillTemplate(
  * Triggers the hardware cash drawer via printer kick command.
  */
 export function triggerCashDrawer(source: PrintSource = "pos"): Promise<PrintResult> {
-  return whenPrinterFree(source, () => kickDrawer(source));
+  const config = getPrinterConfig(source);
+  return whenPrinterFree(config, () => kickDrawer(config));
 }
 
-async function kickDrawer(source: PrintSource): Promise<PrintResult> {
-  const config = getPrinterConfig(source);
+async function kickDrawer(config: PrinterConfig): Promise<PrintResult> {
   const buffer = Buffer.from(generateCashDrawerKick());
 
   if (config.transport === "network") {
@@ -447,8 +459,8 @@ async function writeToSystemQueue(buffer: Buffer, queue?: string): Promise<void>
 
   try {
     if (process.platform === "win32") {
-      const args = queue ? ["/c", "print", `/D:${queue}`, tempPath] : ["/c", "print", tempPath];
-      await runCommand("cmd", args);
+      const job = windowsPrintJob(tempPath, queue);
+      await runCommand(job.command, job.args, job.env);
       return;
     }
 
@@ -469,9 +481,15 @@ async function writeToSystemQueue(buffer: Buffer, queue?: string): Promise<void>
   }
 }
 
-function runCommand(command: string, args: string[]): Promise<void> {
+function runCommand(command: string, args: string[], env: Record<string, string> = {}): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ["ignore", "ignore", "pipe"] });
+    // A command that hangs must not block the printer's other jobs
+    const child = spawn(command, args, {
+      stdio: ["ignore", "ignore", "pipe"],
+      env: { ...process.env, ...env },
+      windowsHide: true,
+      timeout: 30_000,
+    });
     let stderr = "";
 
     child.stderr.on("data", (chunk) => {

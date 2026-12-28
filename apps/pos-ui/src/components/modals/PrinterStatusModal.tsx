@@ -1,12 +1,16 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useState } from "react";
 import { useUIStore } from "../../store/useUIStore";
 import { usePrinterStore } from "../../store/usePrinterStore";
+import { PrinterSetup } from "./PrinterSetup";
 
 export const PrinterStatusModal: React.FC = () => {
   const { activeModal, closeModal } = useUIStore();
   const { status, isRetrying, fetchQueueStatus, retryFailedJobs, startPolling, stopPolling } = usePrinterStore();
 
+  const [settingUp, setSettingUp] = useState(false);
+
   useEffect(() => {
+    setSettingUp(false);
     if (activeModal === "PRINTER") {
       fetchQueueStatus();
       startPolling();
@@ -16,6 +20,18 @@ export const PrinterStatusModal: React.FC = () => {
   }, [activeModal, fetchQueueStatus, startPolling, stopPolling]);
 
   if (activeModal !== "PRINTER") return null;
+
+  if (settingUp) {
+    return (
+      <PrinterSetup
+        waiting={(status?.failed ?? 0) + (status?.pending ?? 0)}
+        onClose={() => {
+          setSettingUp(false);
+          void fetchQueueStatus();
+        }}
+      />
+    );
+  }
 
   const failedCount = status?.failed ?? 0;
   const pendingCount = status?.pending ?? 0;
@@ -31,10 +47,10 @@ export const PrinterStatusModal: React.FC = () => {
           <div>
             <h2 className="text-base font-black text-text-main flex items-center gap-2">
               <span>🖨️</span>
-              <span>Printer Queue Status</span>
+              <span>Printer</span>
             </h2>
             <p className="text-[11px] text-text-muted font-mono mt-0.5">
-              ESC/POS Thermal Print Spooler
+              Status and setup
             </p>
           </div>
           <button
@@ -50,6 +66,17 @@ export const PrinterStatusModal: React.FC = () => {
           {!status ? (
             <div className="text-text-muted text-center py-8 font-mono text-xs">
               ⏳ Fetching print queue telemetry...
+            </div>
+          ) : !status.configured ? (
+            <div className="text-center py-3">
+              <p className="text-sm font-bold text-text-main">No printer is set up yet</p>
+              <p className="text-xs text-text-muted mt-1 mb-4">Bills are saved, but nothing comes out on paper.</p>
+              <button
+                onClick={() => setSettingUp(true)}
+                className="w-full bg-primary hover:bg-primary-hover text-text-inverse font-bold py-3 rounded-xl text-sm"
+              >
+                Set up printer
+              </button>
             </div>
           ) : (
             <>
@@ -88,7 +115,7 @@ export const PrinterStatusModal: React.FC = () => {
                 <div className="bg-secondary/10 border border-emerald-500/25 rounded-xl p-3.5 flex flex-col items-center justify-center shadow-xs">
                   <span className="text-3xl font-black text-secondary font-mono">{completedCount}</span>
                   <span className="text-[11px] font-bold tracking-wider text-secondary-hover uppercase mt-1">Completed</span>
-                  <span className="text-[10px] text-secondary/80 font-mono">Printed & cut</span>
+                  <span className="text-[10px] text-secondary/80 font-mono">Sent to printer</span>
                 </div>
               </div>
 
@@ -99,16 +126,23 @@ export const PrinterStatusModal: React.FC = () => {
                   <div>
                     <div className="font-bold">Printer communication error</div>
                     <p className="text-[11px] text-rose-800 mt-0.5">
-                      {failedCount} print job(s) failed. Check thermal printer power, USB/LAN cable, and paper roll. Auto-retries every 30s.
+                      {failedCount} print job(s) failed. Check thermal printer power, USB/LAN cable, and paper roll. It tries again by itself.
                     </p>
                   </div>
                 </div>
               ) : (
                 <div className="p-3 bg-surface-hover/70 border border-border rounded-xl flex items-center justify-center gap-2 text-xs text-text-muted font-medium mb-4">
                   <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                  <span>Printers are online and jobs are processing normally.</span>
+                  <span>No failed prints.</span>
                 </div>
               )}
+
+              <button
+                onClick={() => setSettingUp(true)}
+                className="w-full mb-2 bg-surface hover:bg-surface-hover text-text-main font-bold py-2.5 rounded-xl text-xs border border-border-hover"
+              >
+                ⚙️ Change printer
+              </button>
 
               {/* Action Buttons */}
               <div className="flex gap-2">

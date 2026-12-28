@@ -1,5 +1,6 @@
 import { lineAmount } from "@gusto/core-logic";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { NO_PRINTER_MESSAGE } from "../../store/usePrinterStore";
 import { apiClient } from "../../api/client";
 import { useUIStore } from "../../store/useUIStore";
 import { useCartStore } from "../../store/useCartStore";
@@ -312,8 +313,8 @@ export const DayHistoryModal: React.FC = () => {
   const handleReprint = async (o: HistoryOrder) => {
     setBusy(true);
     try {
-      await apiClient(`/print/reprint/${o.id}`, { method: "POST", body: JSON.stringify({ source: "pos" }) });
-      showNotification(`🖨️ Duplicate bill queued for #${o.orderNumber}`);
+      const res = await apiClient<{ data?: { printerConfigured?: boolean } }>(`/print/reprint/${o.id}`, { method: "POST", body: JSON.stringify({ source: "pos" }) });
+      showNotification(res.data?.printerConfigured === false ? NO_PRINTER_MESSAGE : `🖨️ Duplicate bill queued for #${o.orderNumber}`);
     } catch (e) {
       showNotification(`⚠️ Reprint failed: ${e instanceof Error ? e.message : "unknown error"}`);
     } finally {

@@ -337,7 +337,7 @@ The following features are **fully engineered, database-backed, and functional**
 - [x] **Receipt Templates:** Formatted Bill Receipts, Kitchen Order Tickets (KOT), and Shift Summary Reports.
 - [x] **Transport Multi-Mode:**
   - Network Printers: Raw TCP connection to IP/Port (e.g. `192.168.1.200:9100`).
-  - Windows System Spooler: Direct dispatch via `print /D:queue`.
+  - Windows System Spooler: Raw dispatch to the installed printer by its Windows name (spaces allowed, no sharing needed): `BILL_PRINTER_MODE=system` and `BILL_PRINTER_QUEUE=<printer name>`.
   - Linux/macOS Spooler: RAW dispatch via `lp -o raw` / `lpr`.
   - Direct Device File: Write to `/dev/usb/lp0`.
   - Preview/Console: Fallback visual ASCII rendering when no printer is attached.

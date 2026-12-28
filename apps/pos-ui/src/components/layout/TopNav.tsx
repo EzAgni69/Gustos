@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect } from "react";
 import { useCartStore, type OrderMode } from "../../store/useCartStore";
 import { useMenuStore } from "../../store/useMenuStore";
 import { useUIStore } from "../../store/useUIStore";
@@ -15,7 +15,14 @@ export const TopNav: React.FC = () => {
   const { searchQuery, setSearchQuery, getItemByShortCode, resetSearch } = useMenuStore();
   const { activeView, setActiveView, openModal, notification, showNotification, isOnline, serverIp, fetchServerIp } = useUIStore();
   const { activeShift, shiftWarning, fetchActiveShift, fetchShiftWarning } = useShiftStore();
-  const { status: printerStatus } = usePrinterStore();
+  const { status: printerStatus, fetchQueueStatus } = usePrinterStore();
+
+  // A printer that stopped, or was never set up, must show without opening anything
+  useEffect(() => {
+    void fetchQueueStatus();
+    const timer = setInterval(() => void fetchQueueStatus(), 60_000);
+    return () => clearInterval(timer);
+  }, [fetchQueueStatus]);
 
   // Again now and then: the Wi-Fi may come up after the POS, and a router may hand out a new address
   React.useEffect(() => {
@@ -230,14 +237,18 @@ export const TopNav: React.FC = () => {
         <button
           onClick={() => openModal("PRINTER")}
           className={`flex items-center gap-1.5 px-2 min-[1800px]:px-3 py-1.5 rounded-lg text-xs font-bold transition-all border ${
-            printerStatus?.failed && printerStatus.failed > 0
+            printerStatus?.configured === false
+              ? "bg-amber-500/15 text-amber-700 border-amber-500/40"
+              : printerStatus?.failed && printerStatus.failed > 0
               ? "bg-rose-500/15 text-rose-700 border-rose-500/40 animate-pulse shadow-xs"
               : "bg-surface-hover text-text-muted border-border-hover hover:text-text-main"
           }`}
-          title="Printer Queue Status"
+          title="Printer: status and setup"
         >
           <span>🖨️</span>
-          {printerStatus?.failed && printerStatus.failed > 0 ? (
+          {printerStatus?.configured === false ? (
+            <span className="text-[10px] font-bold whitespace-nowrap">No printer</span>
+          ) : printerStatus?.failed && printerStatus.failed > 0 ? (
             <span className="bg-rose-600 text-text-inverse px-1.5 py-0.5 rounded-full text-[10px] font-mono">
               {printerStatus.failed} Failed
             </span>

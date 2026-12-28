@@ -10,6 +10,7 @@
 import dotenv from "dotenv";
 import path from "path";
 import { fileURLToPath } from "url";
+import { loadSavedPrinters } from "./services/printer-settings.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -17,3 +18,5 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 // dotenv never overrides a variable that is already set.
 dotenv.config({ path: path.resolve(here, "../../../.env") });
 dotenv.config();
+// The launcher read .env when the computer started; printers may have been set up since.
+loadSavedPrinters();

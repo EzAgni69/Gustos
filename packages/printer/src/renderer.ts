@@ -29,6 +29,7 @@ const BOLD_OFF = new Uint8Array([ESC, 0x45, 0x00]);
 
 /** Double-size text (width + height) */
 const SIZE_DOUBLE = new Uint8Array([GS, 0x21, 0x11]); // double width + double height
+const SIZE_TALL = new Uint8Array([GS, 0x21, 0x01]); // double height, normal width
 const SIZE_NORMAL = new Uint8Array([GS, 0x21, 0x00]);
 
 /** Paper cut (partial) */
@@ -49,6 +50,11 @@ const textEncoder = new TextEncoder();
 
 function encodeText(text: string): Uint8Array {
   return textEncoder.encode(text);
+}
+
+/** Thermal printers have no rupee sign in their standard character set. */
+function printable(text: string): string {
+  return text.replace(/₹\s?/g, "Rs.");
 }
 
 function newline(): Uint8Array {
@@ -82,6 +88,7 @@ function buildDivider(width: number): string {
 }
 
 function padColumn(text: string, width: number, align?: "left" | "right"): string {
+  text = printable(text);
   // Truncate if too long
   const truncated = text.length > width ? text.substring(0, width) : text;
   if (align === "right") {
@@ -127,9 +134,6 @@ export function renderToEscPos(
         // For now, skip image lines (logo will be added later).
         // The pos-local-server can handle image loading separately
         // via node-thermal-printer's native image support.
-        chunks.push(ALIGN_CENTER);
-        chunks.push(encodeText("[LOGO]"));
-        chunks.push(newline());
         break;
       }
 
@@ -148,7 +152,9 @@ export function renderToEscPos(
       case "text": {
         // Set styles
         if (line.bold) chunks.push(BOLD_ON);
-        if (line.size === "double") chunks.push(SIZE_DOUBLE);
+        // An amount must stay on one line: large totals print tall instead of tall and wide
+        const tooWide = !!line.content?.includes("₹") && printable(line.content).length * 2 > width;
+        if (line.size === "double") chunks.push(tooWide ? SIZE_TALL : SIZE_DOUBLE);
 
         if (line.columns && line.columns.length > 0) {
           // Column layout: align left always for the line itself,
@@ -160,7 +166,7 @@ export function renderToEscPos(
           chunks.push(encodeText(colStr));
         } else if (line.content !== undefined) {
           chunks.push(alignCmd(line.align));
-          chunks.push(encodeText(line.content));
+          chunks.push(encodeText(printable(line.content)));
         }
 
         chunks.push(newline());

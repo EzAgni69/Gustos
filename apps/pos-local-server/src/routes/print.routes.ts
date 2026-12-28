@@ -17,11 +17,17 @@ import {
   getUniformHalfRate,
   type InvoiceRecord,
 } from "@gusto/core-logic";
-import { printBillTemplate, queuePrint, getPrintQueueStatus, retryAllFailedPrints, triggerCashDrawer, type PrintSource } from "../services/print.service.js";
+import { getPrinterConfig, queuePrint, getPrintQueueStatus, retryAllFailedPrints, triggerCashDrawer, type PrintSource } from "../services/print.service.js";
 import { billTotals } from "../services/order.service.js";
 import { emitTableStatusChanged } from "../socket/events.js";
+import { printerSetupRoutes } from "./printer-setup.routes.js";
 
 const router = Router();
+router.use("/setup", printerSetupRoutes);
+
+/** False when this print only goes to the log because no printer was set up. */
+const hasPrinter = (source: PrintSource) => getPrinterConfig(source).transport !== "preview";
+
 const OUTLET_ID = process.env.OUTLET_ID || "local-outlet";
 
 function parsePrintSource(value: unknown): PrintSource {
@@ -199,7 +205,7 @@ router.post("/bill/:orderId", async (req, res) => {
 
     res.json({
       success: true,
-      data: { isPaid: bill.isPaid },
+      data: { isPaid: bill.isPaid, printerConfigured: hasPrinter(source) },
       message: `Bill queued for printing for ${bill.order.orderNumber}`,
     });
   } catch (err: unknown) {
@@ -255,7 +261,7 @@ router.post("/reprint/:orderId", async (req, res) => {
 
     res.json({
       success: true,
-      data: { printTemplate: bill.printTemplate },
+      data: { printTemplate: bill.printTemplate, printerConfigured: hasPrinter(source) },
       message: `Receipt queued for reprinting for ${bill.order.orderNumber}`,
     });
   } catch (err: unknown) {

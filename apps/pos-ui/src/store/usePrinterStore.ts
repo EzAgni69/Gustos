@@ -2,6 +2,8 @@ import { create } from "zustand";
 import { apiClient } from "../api/client";
 
 interface QueueStatus {
+  /** False: no printer has been set up, so nothing reaches paper */
+  configured: boolean;
   pending: number;
   printing: number;
   failed: number;
@@ -18,6 +20,9 @@ interface PrinterState {
   startPolling: () => void;
   stopPolling: () => void;
 }
+
+/** For the result of a print request: says so when there is no printer to print on. */
+export const NO_PRINTER_MESSAGE = "⚠️ Nothing printed: no printer is set up. Press the 🖨️ button at the top.";
 
 let pollingInterval: number | null = null;
 
