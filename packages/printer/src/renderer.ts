@@ -97,6 +97,18 @@ function padColumn(text: string, width: number, align?: "left" | "right"): strin
   return truncated.padEnd(width);
 }
 
+/** A picture in dots: one bit each, 1 = black, rows padded to whole bytes. */
+export interface PrinterBitmap {
+  bytesPerRow: number;
+  height: number;
+  data: Uint8Array;
+}
+
+/** Print a picture (GS v 0). */
+function raster(b: PrinterBitmap): Uint8Array {
+  return concat(new Uint8Array([GS, 0x76, 0x30, 0, b.bytesPerRow & 255, b.bytesPerRow >> 8, b.height & 255, b.height >> 8]), b.data);
+}
+
 // ─── Main Renderer ───
 
 /**
@@ -104,11 +116,13 @@ function padColumn(text: string, width: number, align?: "left" | "right"): strin
  *
  * @param lines - Array of ReceiptLine objects from template builders
  * @param width - Paper width in characters (default: 42 for 80mm)
+ * @param loadImage - Reads the picture of an image line; without it, or when it returns null, the line is left out
  * @returns Uint8Array of ESC/POS commands ready to send to printer
  */
 export function renderToEscPos(
   lines: ReceiptLine[],
-  width: number = DEFAULT_WIDTH
+  width: number = DEFAULT_WIDTH,
+  loadImage?: (path: string) => PrinterBitmap | null
 ): Uint8Array {
   const chunks: Uint8Array[] = [];
 
@@ -130,10 +144,11 @@ export function renderToEscPos(
       }
 
       case "image": {
-        // Image rendering requires raster bitmap conversion.
-        // For now, skip image lines (logo will be added later).
-        // The pos-local-server can handle image loading separately
-        // via node-thermal-printer's native image support.
+        const bitmap = line.imagePath ? loadImage?.(line.imagePath) : null;
+        if (bitmap) {
+          chunks.push(alignCmd(line.align));
+          chunks.push(raster(bitmap));
+        }
         break;
       }
 

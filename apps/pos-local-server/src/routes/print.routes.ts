@@ -7,7 +7,6 @@
  */
 
 import { Router } from "express";
-import path from "node:path";
 import { eq } from "drizzle-orm";
 import * as schema from "@gusto/db-schema/local";
 import { db } from "../db/index.js";
@@ -20,6 +19,7 @@ import {
 import { getPrinterConfig, queuePrint, getPrintQueueStatus, retryAllFailedPrints, triggerCashDrawer, type PrintSource } from "../services/print.service.js";
 import { billTotals } from "../services/order.service.js";
 import { emitTableStatusChanged } from "../socket/events.js";
+import { DEFAULT_LOGO, loadLogo } from "../services/receipt-logo.js";
 import { printerSetupRoutes } from "./printer-setup.routes.js";
 
 const router = Router();
@@ -43,7 +43,7 @@ function getOutletConfig() {
   const outlet = db.select().from(schema.outletConfig).where(eq(schema.outletConfig.outletId, OUTLET_ID)).get();
   if (outlet) {
     if (!outlet.logoImagePath) {
-      outlet.logoImagePath = path.resolve(process.cwd(), "assets/logo.png");
+      outlet.logoImagePath = DEFAULT_LOGO;
     }
     return outlet;
   }
@@ -57,7 +57,7 @@ function getOutletConfig() {
     gstNumber: null,
     fssaiLicenseNo: null,
     greetingMessage: "Thank you, visit again!",
-    logoImagePath: path.resolve(process.cwd(), "assets/logo.png"),
+    logoImagePath: DEFAULT_LOGO,
     defaultGstRate: "5",
     currencySymbol: "₹",
     updatedAt: new Date().toISOString(),
@@ -167,7 +167,7 @@ router.post("/bill/:orderId", async (req, res) => {
   }
 
   if (format === "escpos") {
-    const buffer = renderToEscPos(bill.printTemplate);
+    const buffer = renderToEscPos(bill.printTemplate, undefined, loadLogo);
     res.setHeader("Content-Type", "application/octet-stream");
     res.send(Buffer.from(buffer));
     return;
@@ -240,7 +240,7 @@ router.post("/reprint/:orderId", async (req, res) => {
   }
 
   if (format === "escpos") {
-    const buffer = renderToEscPos(bill.printTemplate);
+    const buffer = renderToEscPos(bill.printTemplate, undefined, loadLogo);
     res.setHeader("Content-Type", "application/octet-stream");
     res.send(Buffer.from(buffer));
     return;

@@ -16,6 +16,7 @@ import { renderToConsole, renderToEscPos, generateCashDrawerKick, type ReceiptLi
 import * as schema from "@gusto/db-schema/local";
 import { db } from "../db/index.js";
 import { afterCommit } from "../db/tx.js";
+import { loadLogo } from "./receipt-logo.js";
 import { windowsPrintJob } from "./windows-printer.js";
 
 /**
@@ -371,7 +372,7 @@ export function dropWaitingPrints(): number {
  * Use queuePrint() instead for normal usage.
  */
 async function printTo(config: PrinterConfig, template: ReceiptLine[]): Promise<PrintResult> {
-  const buffer = Buffer.from(renderToEscPos(template));
+  const buffer = Buffer.from(renderToEscPos(template, undefined, loadLogo));
 
   if (config.transport === "network") {
     if (!config.host) throw new Error("Network printer host is not configured");

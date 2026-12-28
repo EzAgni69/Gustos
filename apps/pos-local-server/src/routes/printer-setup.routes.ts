@@ -10,6 +10,7 @@ import type { ReceiptLine } from "@gusto/printer";
 import { requireRole, MANAGER_ROLES } from "../middleware/auth.js";
 import { dropWaitingPrints, getPrinterConfig, isKotPrintingEnabled, printTest, retryFailedPrints, type PrinterConfig, type PrintSource } from "../services/print.service.js";
 import { installedPrinters, networkPrinters } from "../services/printer-discovery.js";
+import { DEFAULT_LOGO } from "../services/receipt-logo.js";
 import { savePrinterSetup, type PrinterChoice, type PrinterSetup } from "../services/printer-settings.js";
 
 const router = Router();
@@ -100,6 +101,7 @@ router.post("/test", async (req, res) => {
   }
   const purpose = req.body?.purpose === "kitchen" ? "Kitchen tickets" : "Bills";
   const page: ReceiptLine[] = [
+    { type: "image", imagePath: DEFAULT_LOGO, align: "center" },
     { type: "text", content: "GUSTO POS", align: "center", bold: true, size: "double" },
     { type: "text", content: "Printer test", align: "center" },
     { type: "divider" },

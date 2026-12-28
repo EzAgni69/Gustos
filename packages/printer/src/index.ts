@@ -16,7 +16,7 @@
  *   Zone E: Footer (Payment & Compliance)
  */
 
-export { renderToEscPos, escPosToBuffer, generateCashDrawerKick } from "./renderer.js";
+export { renderToEscPos, escPosToBuffer, generateCashDrawerKick, type PrinterBitmap } from "./renderer.js";
 export { renderToConsole } from "./console-renderer.js";
 
 // ─── Receipt Template Types ───

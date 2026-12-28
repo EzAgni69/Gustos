@@ -139,8 +139,12 @@ export const PrinterSetup: React.FC<{ waiting: number; onClose: () => void }> = 
         <div className="p-5 overflow-y-auto">
           {!canSetUp ? (
             <>
-              <Title text="A manager needs to do this" hint="Sign out, sign in with a manager or owner PIN, and press the 🖨️ button again." />
-              <button className={secondary} onClick={onClose}>Close</button>
+              <Title text="A manager needs to do this" hint="Sign in with a manager or owner PIN to set up the printer. The current bill stays open." />
+              <div className="space-y-2.5">
+                {/* The printer window is still open after signing in */}
+                <button className={primary} onClick={() => useAuthStore.getState().logout()}>Sign in as manager</button>
+                <button className={secondary} onClick={onClose}>Close</button>
+              </div>
             </>
           ) : (
             <>
