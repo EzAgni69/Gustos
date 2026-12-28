@@ -92,6 +92,8 @@ interface Status {
   lastCheck: string | null;
   message: string;
   notes?: string;
+  /** The last check could not be completed */
+  failed?: boolean;
 }
 const status: Status = { current: readVersion(ROOT), staged: findStaged(ROOT), lastCheck: null, message: "" };
 function saveStatus(patch: Partial<Status>): void {
@@ -110,16 +112,20 @@ interface UpdateAnswer {
   release: { version: string; url: string; sha256: string; size: number; notes: string } | null;
 }
 
-let checking = false;
+let running: Promise<string | null> | null = null;
+
+/** One check at a time: whoever asks during one gets its result. */
+function checkAndStage(state: LauncherState): Promise<string | null> {
+  running ??= runCheck(state).finally(() => { running = null; });
+  return running;
+}
 
 /** Ask the cloud, and download + stage the version it names. Returns the staged version. */
-async function checkAndStage(state: LauncherState): Promise<string | null> {
-  if (!AUTO_UPDATE || checking) return findStaged(ROOT);
+async function runCheck(state: LauncherState): Promise<string | null> {
   if (!API || !OUTLET_ID) {
-    saveStatus({ message: "Updates need API_GATEWAY_URL and OUTLET_ID in .env" });
+    saveStatus({ message: "Updates need API_GATEWAY_URL and OUTLET_ID in .env", failed: true });
     return null;
   }
-  checking = true;
   try {
     const current = readVersion(ROOT);
     const url = `${API}/api/v1/pos/update?outletId=${encodeURIComponent(OUTLET_ID)}&current=${current ?? ""}`;
@@ -129,7 +135,7 @@ async function checkAndStage(state: LauncherState): Promise<string | null> {
     });
     if (!res.ok) throw new Error(`update check answered ${res.status}`);
     const answer = ((await res.json()) as { data: UpdateAnswer }).data;
-    saveStatus({ lastCheck: new Date().toISOString() });
+    saveStatus({ lastCheck: new Date().toISOString(), failed: false });
 
     const release = answer.release;
     if (!answer.install || !release || !isVersion(release.version)) {
@@ -165,10 +171,8 @@ async function checkAndStage(state: LauncherState): Promise<string | null> {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     log(`Update check failed: ${msg}`);
-    saveStatus({ message: `Could not check for updates: ${msg}` });
+    saveStatus({ message: `Could not check for updates: ${msg}`, failed: true });
     return findStaged(ROOT);
-  } finally {
-    checking = false;
   }
 }
 
@@ -226,6 +230,15 @@ function startServer(state: LauncherState): void {
     env: { ...process.env, GUSTO_POS_ROOT: ROOT, GUSTO_POS_VERSION: version ?? "", GUSTO_POS_LAUNCHER: "1" },
   });
   log(`POS ${version ?? ""} started (pid ${child.pid})`);
+
+  // "Check for updates" on the POS screen; works with automatic updates off too
+  const server = child;
+  server.on("message", (message) => {
+    if (message !== "check-update") return;
+    const reply = (text: string) => { if (server.connected) server.send(text, () => undefined); };
+    reply("update-check-started");
+    void checkAndStage(state).finally(() => reply("update-check-done"));
+  });
 
   // Watch the first minutes: a freshly installed version must come up
   const probe = setInterval(async () => {

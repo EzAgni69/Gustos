@@ -15,13 +15,14 @@ const MANAGER_ROLES = ["SUPER_ADMIN", "ADMIN", "POS_ADMIN", "OWNER", "MANAGER"];
 const POLL_MS = 5 * 60_000;
 
 /**
- * POS version, and — when the launcher has downloaded a new version — a
+ * POS version, which looks for a new one when pressed, and — when the launcher has downloaded a new version — a
  * button for a manager to install it now. Otherwise it installs itself the
  * next time the POS is started.
  */
 export const UpdatePill: React.FC = () => {
   const [info, setInfo] = React.useState<VersionInfo | null>(null);
   const [installing, setInstalling] = React.useState(false);
+  const [checking, setChecking] = React.useState(false);
   const role = useAuthStore((s) => s.user?.role);
   const showNotification = useUIStore((s) => s.showNotification);
   const isManager = !!role && MANAGER_ROLES.includes(role);
@@ -41,6 +42,21 @@ export const UpdatePill: React.FC = () => {
   }, []);
 
   if (!info) return null;
+
+  const check = async () => {
+    if (checking) return;
+    setChecking(true);
+    try {
+      const res = await apiClient<{ message: string }>("/system/check-update", { method: "POST" });
+      const latest = await apiClient<{ data: VersionInfo }>("/system/version", { requireAuth: false });
+      setInfo(latest.data);
+      showNotification(res.message);
+    } catch (err) {
+      showNotification(`⚠️ ${err instanceof Error ? err.message : "Could not check for updates"}`);
+    } finally {
+      setChecking(false);
+    }
+  };
 
   const install = async () => {
     if (!isManager || installing) return;
@@ -88,12 +104,20 @@ export const UpdatePill: React.FC = () => {
     );
   }
 
+  // Started without the launcher (development): there is nothing to update
+  if (!info.autoUpdate) return <span className="text-[10px] font-mono text-text-muted px-1.5">v{info.version}</span>;
+
   return (
-    <span
-      className="text-[10px] font-mono text-text-muted px-1.5"
-      title={info.autoUpdate ? "Updates install automatically when the POS starts" : "Automatic updates are off"}
+    <button
+      onClick={check}
+      disabled={checking}
+      className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-bold transition-all border bg-surface-hover text-text-muted border-border-hover hover:text-text-main disabled:cursor-wait"
+      title={`Version ${info.version}. Click to check for updates.`}
+      aria-label="Check for updates"
     >
-      v{info.version}
-    </span>
+      <span className={checking ? "animate-spin" : ""}>🔄</span>
+      <span>{checking ? "Checking…" : `v${info.version}`}</span>
+      {!checking && <span className="hidden min-[1600px]:inline">Check for updates</span>}
+    </button>
   );
 };
