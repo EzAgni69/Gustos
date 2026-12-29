@@ -10,7 +10,6 @@ import {
   Alert,
   KeyboardAvoidingView,
   Platform,
-  Image,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
@@ -27,18 +26,21 @@ import { Ionicons } from "@expo/vector-icons";
 
 // ─── Payment Config ───
 
-const PAYMENT_MODES: { key: PaymentMode; label: string; icon: any }[] = [
-  { key: "CASH", label: "Cash", icon: require("../../assets/images/icons/cash.png") },
-  { key: "CARD", label: "Card", icon: require("../../assets/images/icons/card.png") },
-  { key: "UPI", label: "UPI", icon: require("../../assets/images/icons/upi.png") },
-  { key: "SPLIT", label: "Split", icon: require("../../assets/images/icons/split.png") },
+// Generic icons only: no third-party payment logos in the app.
+type IconName = React.ComponentProps<typeof Ionicons>["name"];
+
+const PAYMENT_MODES: { key: PaymentMode; label: string; icon: IconName }[] = [
+  { key: "CASH", label: "Cash", icon: "cash-outline" },
+  { key: "CARD", label: "Card", icon: "card-outline" },
+  { key: "UPI", label: "UPI", icon: "qr-code-outline" },
+  { key: "SPLIT", label: "Split", icon: "git-branch-outline" },
 ];
 
-const UPI_SUB_METHODS: { key: string; label: string; icon: any }[] = [
-  { key: "GPAY", label: "GPay", icon: require("../../assets/images/icons/gpay.png") },
-  { key: "PHONEPE", label: "PhonePe", icon: require("../../assets/images/icons/phonepe.png") },
-  { key: "PAYTM", label: "Paytm", icon: require("../../assets/images/icons/paytm.png") },
-  { key: "OTHER", label: "Other", icon: require("../../assets/images/icons/other_upi.png") },
+const UPI_SUB_METHODS: { key: string; label: string }[] = [
+  { key: "GPAY", label: "GPay" },
+  { key: "PHONEPE", label: "PhonePe" },
+  { key: "PAYTM", label: "Paytm" },
+  { key: "OTHER", label: "Other" },
 ];
 
 const TIP_PRESETS = [0, 50, 100, 200];
@@ -301,7 +303,11 @@ export default function CheckoutScreen() {
                   setPaymentMode(mode.key);
                 }}
               >
-                <Image source={mode.icon} style={styles.paymentModeImg} resizeMode="contain" />
+                <Ionicons
+                  name={mode.icon}
+                  size={26}
+                  color={paymentMode === mode.key ? colors.accent : colors.textSecondary}
+                />
                 <Text
                   style={[
                     styles.paymentModeLabel,
@@ -320,11 +326,7 @@ export default function CheckoutScreen() {
           <View style={styles.section}>
             <View style={styles.upiCard}>
               <View style={styles.upiIconContainer}>
-                <Image
-                  source={require("../../assets/images/icons/upi.png")}
-                  style={styles.upiBigImg}
-                  resizeMode="contain"
-                />
+                <Ionicons name="qr-code-outline" size={28} color={colors.accent} />
               </View>
               <View style={{ flex: 1 }}>
                 <Text style={styles.upiAmountLabel}>Request UPI Payment</Text>
@@ -346,7 +348,6 @@ export default function CheckoutScreen() {
                   ]}
                   onPress={() => setUpiSubMethod(sub.key)}
                 >
-                  <Image source={sub.icon} style={styles.upiChipImg} resizeMode="contain" />
                   <Text
                     style={[
                       styles.upiChipText,
@@ -392,9 +393,9 @@ export default function CheckoutScreen() {
                   <View style={styles.splitModeSelector}>
                     {(
                       [
-                        { key: "CASH", label: "Cash", icon: require("../../assets/images/icons/cash.png") },
-                        { key: "CARD", label: "Card", icon: require("../../assets/images/icons/card.png") },
-                        { key: "UPI", label: "UPI", icon: require("../../assets/images/icons/upi.png") },
+                        { key: "CASH", label: "Cash", icon: "cash-outline" },
+                        { key: "CARD", label: "Card", icon: "card-outline" },
+                        { key: "UPI", label: "UPI", icon: "qr-code-outline" },
                       ] as const
                     ).map((m) => (
                       <Pressable
@@ -405,7 +406,11 @@ export default function CheckoutScreen() {
                         ]}
                         onPress={() => updateSplit(index, "mode", m.key)}
                       >
-                        <Image source={m.icon} style={styles.splitModeImg} resizeMode="contain" />
+                        <Ionicons
+                          name={m.icon}
+                          size={14}
+                          color={split.mode === m.key ? "#fff" : colors.textSecondary}
+                        />
                         <Text
                           style={[
                             styles.splitModeChipText,
@@ -648,10 +653,6 @@ const styles = StyleSheet.create({
     borderColor: colors.accent,
     backgroundColor: colors.accentBg,
   },
-  paymentModeImg: {
-    width: 28,
-    height: 28,
-  },
   paymentModeLabel: {
     fontSize: fontSize.sm,
     color: colors.textSecondary,
@@ -677,14 +678,9 @@ const styles = StyleSheet.create({
     width: 48,
     height: 48,
     borderRadius: radius.md,
-    backgroundColor: "#FFFFFF",
+    backgroundColor: colors.accentBg,
     alignItems: "center",
     justifyContent: "center",
-    overflow: "hidden",
-  },
-  upiBigImg: {
-    width: 38,
-    height: 38,
   },
   upiAmountLabel: { fontSize: fontSize.xs, color: colors.textSecondary },
   upiAmountValue: { fontSize: fontSize.xl, fontWeight: fontWeight.bold, color: colors.accent },
@@ -700,11 +696,6 @@ const styles = StyleSheet.create({
     backgroundColor: colors.bgInput,
     borderWidth: 1,
     borderColor: colors.borderLight,
-  },
-  upiChipImg: {
-    width: 18,
-    height: 18,
-    borderRadius: 4,
   },
   upiChipActive: {
     backgroundColor: colors.accentBg,
@@ -764,10 +755,6 @@ const styles = StyleSheet.create({
     paddingVertical: 5,
     borderRadius: radius.sm,
     backgroundColor: colors.bgInput,
-  },
-  splitModeImg: {
-    width: 14,
-    height: 14,
   },
   splitModeChipActive: {
     backgroundColor: colors.accent,

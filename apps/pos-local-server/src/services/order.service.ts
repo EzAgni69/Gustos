@@ -64,6 +64,8 @@ export interface AddItemInput {
   gstRate: GSTRate;
   modifiers?: string[];
   addOns?: { name: string; quantity: number; unitPrice: number; amount: number }[];
+  /** The price before the cashier changed it for this bill; kept in the order's history */
+  priceChangedFrom?: number;
   notes?: string;
   /**
    * Client-generated UUID for this line. Used as the order item id so a repeated
@@ -883,6 +885,11 @@ export const addItemsToOrder = atomicFn(function addItemsToOrder(
     { items: toInsert.map((i) => ({ name: i.menuItemName, qty: i.quantity })) },
     userId
   );
+  for (const i of toInsert) {
+    const from = i.priceChangedFrom;
+    if (typeof from !== "number" || !Number.isFinite(from) || from === i.unitPrice) continue;
+    logEvent(orderId, "ITEM_PRICE_CHANGED", { itemId: i.clientItemId, menuItemName: i.menuItemName, quantity: i.quantity, from, to: i.unitPrice }, userId);
+  }
 
   const updated = getOrderById(orderId);
   emitOrderUpdated({ type: "ITEMS_ADDED", order: updated });
@@ -1045,6 +1052,33 @@ export const updateItemDetails = atomicFn(function updateItemDetails(
 
   db.update(schema.orders).set({ updatedAt: new Date().toISOString() }).where(eq(schema.orders.id, orderId)).run();
   logEvent(orderId, "ITEM_DETAILS_UPDATED", { itemId, menuItemName: item.menuItemName, modifiers, notes }, userId);
+
+  const updated = getOrderById(orderId);
+  emitOrderUpdated({ type: "ITEM_UPDATED", order: updated });
+  return updated;
+});
+
+/**
+ * Give one line of an open bill another price, e.g. a cold drink at ₹90 instead
+ * of ₹70. The menu and every other order keep theirs.
+ */
+export const setItemPrice = atomicFn(function setItemPrice(orderId: string, itemId: string, unitPrice: unknown, userId?: string) {
+  const order = requireOpenOrder(orderId, "change prices");
+  if (getOnlineOrderId(order.notes)) {
+    throw new Error("The price of an online order is set by the delivery platform");
+  }
+  const item = requireOrderItem(orderId, itemId);
+  if (item.status === "VOIDED") throw new Error("Cannot change the price of a voided item");
+  if (typeof unitPrice !== "number" || !Number.isFinite(unitPrice) || unitPrice < 0 || unitPrice > MAX_UNIT_PRICE) {
+    throw new Error("The price must be a number of zero or more");
+  }
+  const price = Math.round(unitPrice * 100) / 100;
+  if (price === item.unitPrice) return getOrderById(orderId);
+
+  db.update(schema.orderItems).set({ unitPrice: price }).where(eq(schema.orderItems.id, itemId)).run();
+  recalculateOrderTotals(orderId);
+
+  logEvent(orderId, "ITEM_PRICE_CHANGED", { itemId, menuItemName: item.menuItemName, quantity: item.quantity, from: item.unitPrice, to: price }, userId);
 
   const updated = getOrderById(orderId);
   emitOrderUpdated({ type: "ITEM_UPDATED", order: updated });

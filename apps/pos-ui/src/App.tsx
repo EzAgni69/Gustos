@@ -14,6 +14,7 @@ import { PaymentModal } from "./components/modals/PaymentModal";
 import { TableMapView } from "./components/modals/TableMapView";
 import { HoldBillsModal } from "./components/modals/HoldBillsModal";
 import { ModifiersModal } from "./components/modals/ModifiersModal";
+import { ItemPriceModal } from "./components/modals/ItemPriceModal";
 import { CustomerModal } from "./components/modals/CustomerModal";
 import { DiscountModal } from "./components/modals/DiscountModal";
 import { OpenItemModal } from "./components/modals/OpenItemModal";
@@ -85,6 +86,7 @@ export function App() {
       <PaymentModal />
       <HoldBillsModal />
       <ModifiersModal />
+      <ItemPriceModal />
       <CustomerModal />
       <DiscountModal />
       <OpenItemModal />

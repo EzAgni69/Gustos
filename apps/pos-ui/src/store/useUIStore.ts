@@ -15,6 +15,7 @@ export type POSModal =
   | "NONE"
   | "PAYMENT"
   | "MODIFIERS"
+  | "ITEM_PRICE"
   | "CUSTOMER"
   | "HOLD_BILLS"
   | "DISCOUNT"

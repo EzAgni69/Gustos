@@ -24,6 +24,7 @@ import {
   changeOrderMode,
   reassignWaiter,
   applyItemDiscount,
+  setItemPrice,
   markAsComplimentary,
   splitOrderItemQuantity,
   acceptOnlineOrder,
@@ -407,6 +408,20 @@ router.patch("/:id/waiter", (req, res) => {
     res.json({ success: true, data: order, message: `Waiter reassigned to ${waiterName}` });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "Failed to reassign waiter";
+    res.status(400).json({ success: false, message });
+  }
+});
+
+/**
+ * PATCH /api/orders/:id/items/:itemId/price
+ * Another price for one line of this bill; body: { unitPrice }.
+ */
+router.patch("/:id/items/:itemId/price", requireRole(...CASHIER_ROLES), (req, res) => {
+  try {
+    const order = setItemPrice(String(req.params.id), String(req.params.itemId), req.body?.unitPrice, req.currentUser?.id);
+    res.json({ success: true, data: order, message: "Price changed" });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : "Failed to change the price";
     res.status(400).json({ success: false, message });
   }
 });

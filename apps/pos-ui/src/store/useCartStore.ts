@@ -13,6 +13,8 @@ export interface POSCartItem extends CartItem {
   notes?: string;
   isSaved?: boolean;
   kotId?: string | null;
+  /** Set on a line not yet saved whose price was changed here: what it cost before, for the order's history */
+  priceChangedFrom?: number;
 }
 
 export interface CustomerInfo {
@@ -78,6 +80,8 @@ export interface CartStoreState {
   removeItem: (cartItemId: string) => void;
   /** False when the server did not take the change (the reason is shown to the cashier). */
   setItemModifiers: (cartItemId: string, modifiers: string[], notes?: string) => Promise<boolean>;
+  /** Another price for this line of this bill. False when the server did not take it (the reason is shown). */
+  setItemPrice: (cartItemId: string, unitPrice: number) => Promise<boolean>;
   setDiscount: (discount: DiscountConfig | undefined) => void;
   clearCart: () => void;
   
@@ -291,6 +295,8 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
     const modString = [...modifiers].sort().join("|") + `|${notes}`;
     const existingIndex = items.findIndex((item) => {
       if (item.isSaved) return false; // Don't merge with already-fired (saved) items
+      // A line with its own price, size or add-ons is not what was tapped on the menu
+      if (item.unitPrice !== menuItem.price || item.addOns?.length) return false;
       const itemModStr = [...(item.modifiers || [])].sort().join("|") + `|${item.notes || ""}`;
       return item.menuItemId === menuItem.id && itemModStr === modString;
     });
@@ -353,6 +359,8 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
         const existingUnsaved = items.find(i => 
           !i.kotId && 
           i.menuItemId === item.menuItemId && 
+          i.unitPrice === item.unitPrice &&
+          JSON.stringify(i.addOns ?? []) === JSON.stringify(item.addOns ?? []) &&
           ([...(i.modifiers || [])].sort().join("|") + `|${i.notes || ""}`) === modString
         );
         if (existingUnsaved) {
@@ -486,6 +494,36 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
     return true;
   },
 
+  setItemPrice: async (cartItemId, unitPrice) => {
+    const { items, activeOrderId } = get();
+    const item = items.find((i) => i.cartItemId === cartItemId);
+    if (!item) return false;
+    if (item.unitPrice === unitPrice) return true;
+
+    if (item.isSaved && activeOrderId) {
+      try {
+        await apiClient(`/orders/${activeOrderId}/items/${cartItemId}/price`, {
+          method: "PATCH",
+          body: JSON.stringify({ unitPrice }),
+        });
+      } catch (e) {
+        reportFailure("Changing the price", e);
+        return false;
+      }
+      // The server has it: the bill must not go on showing the old price if the refresh fails
+      set({ items: get().items.map((i) => (i.cartItemId === cartItemId ? { ...i, unitPrice } : i)) });
+      if (get().activeOrderId === activeOrderId) await get().retrieveHeldBill(activeOrderId);
+      return true;
+    }
+
+    set({
+      items: get().items.map((i) =>
+        i.cartItemId === cartItemId ? { ...i, unitPrice, priceChangedFrom: i.priceChangedFrom ?? i.unitPrice } : i
+      ),
+    });
+    return true;
+  },
+
   setDiscount: (discount) => {
     const { activeOrderId, discount: previous, discountSaved } = get();
     set({ discount, discountSaved: false });
@@ -606,6 +644,7 @@ export const useCartStore = create<CartStoreState>((set, get) => ({
             variantName: i.variantName,
             quantity: i.quantity,
             unitPrice: i.unitPrice,
+            priceChangedFrom: i.priceChangedFrom,
             gstRate: i.gstRate,
             modifiers: i.modifiers,
             addOns: i.addOns,

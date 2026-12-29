@@ -1,4 +1,6 @@
 import { FEATURES } from "@gusto/core-logic";
+import { menuPriceOf, useCanChangePrice } from "../modals/ItemPriceModal";
+import { useMenuStore } from "../../store/useMenuStore";
 import React from "react";
 import { useCartStore } from "../../store/useCartStore";
 import { useUIStore } from "../../store/useUIStore";
@@ -6,6 +8,8 @@ import { CashIcon, SplitIcon } from "../common/PaymentIcons";
 import { KOTHistoryModal } from "../modals/KOTHistoryModal";
 
 export const OrderCart: React.FC = () => {
+  const canChangePrice = useCanChangePrice();
+  const menuItems = useMenuStore((st) => st.items);
   const {
     orderMode,
     tableId,
@@ -167,7 +171,23 @@ export const OrderCart: React.FC = () => {
                     )}
                   </div>
                   <div className="text-[11px] text-text-muted font-mono mt-0.5 flex flex-col">
-                    <span>₹{item.unitPrice} each</span>
+                    {canChangePrice ? (
+                      <button
+                        onClick={() => openModal("ITEM_PRICE", item.cartItemId)}
+                        className="self-start underline decoration-dotted underline-offset-2 hover:text-primary-hover"
+                        title="Change the price on this bill only"
+                      >
+                        ₹{item.unitPrice} each ✏️
+                      </button>
+                    ) : (
+                      <span>₹{item.unitPrice} each</span>
+                    )}
+                    {(() => {
+                      const menuPrice = menuPriceOf(item, menuItems);
+                      return menuPrice !== undefined && menuPrice !== item.unitPrice ? (
+                        <span className="text-[10px] text-amber-700">menu price ₹{menuPrice}</span>
+                      ) : null;
+                    })()}
                     {item.addOns && item.addOns.length > 0 && (
                       <div className="mt-0.5 flex flex-col gap-0.5">
                         {item.addOns.map((ao, idx) => (

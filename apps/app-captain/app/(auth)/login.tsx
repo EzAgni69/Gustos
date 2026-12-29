@@ -75,7 +75,7 @@ export default function LoginScreen() {
     <View style={styles.container}>
       <View style={styles.header}>
         <Image source={require("../../assets/images/logo.png")} style={styles.logo} resizeMode="contain" />
-        <Text style={styles.title}>Welcome to Gusto's</Text>
+        <Text style={styles.title}>Welcome to A9</Text>
         <Text style={styles.subtitle}>Enter your PIN to start shift</Text>
       </View>
 

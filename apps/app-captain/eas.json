@@ -24,9 +24,20 @@
       "android": {
         "buildType": "apk"
       }
+    },
+    "store": {
+      "node": "22.24.0",
+      "pnpm": "10.29.3",
+      "channel": "production",
+      "distribution": "store",
+      "autoIncrement": true,
+      "android": {
+        "buildType": "app-bundle"
+      }
     }
   },
   "submit": {
-    "production": {}
+    "production": {},
+    "store": {}
   }
 }

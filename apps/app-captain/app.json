@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "Gusto Captain",
+    "name": "A9 Captain App",
     "slug": "gusto-captain",
     "version": "0.0.1",
     "orientation": "portrait",
@@ -13,20 +13,30 @@
     "backgroundColor": "#09090b",
     "icon": "./assets/images/icon.png",
     "ios": {
-      "bundleIdentifier": "com.gusto.captain",
+      "bundleIdentifier": "com.a9.captain",
       "infoPlist": {
-        "NSLocalNetworkUsageDescription": "Gusto Captain connects to the local POS server over Wi-Fi.",
+        "NSLocalNetworkUsageDescription": "A9 Captain App connects to the local POS server over Wi-Fi.",
         "NSAppTransportSecurity": {
           "NSAllowsArbitraryLoads": true
-        }
-      }
+        },
+        "ITSAppUsesNonExemptEncryption": false
+      },
+      "supportsTablet": true,
+      "requireFullScreen": true
     },
     "android": {
-      "package": "com.gusto.captain",
+      "package": "com.a9.captain",
       "adaptiveIcon": {
         "foregroundImage": "./assets/images/adaptive-icon.png",
-        "backgroundColor": "#09090b"
-      }
+        "backgroundColor": "#ffffff",
+        "monochromeImage": "./assets/images/adaptive-icon-monochrome.png"
+      },
+      "blockedPermissions": [
+        "android.permission.SYSTEM_ALERT_WINDOW",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE",
+        "android.permission.RECORD_AUDIO"
+      ]
     },
     "web": {
       "favicon": "./assets/images/favicon.png"
@@ -34,7 +44,12 @@
     "plugins": [
       "expo-router",
       "expo-font",
-      "expo-secure-store",
+      [
+        "expo-secure-store",
+        {
+          "faceIDPermission": false
+        }
+      ],
       "@react-native-community/datetimepicker",
       [
         "expo-build-properties",
@@ -49,10 +64,18 @@
         {
           "image": "./assets/images/splash.png",
           "resizeMode": "contain",
-          "backgroundColor": "#09090b"
+          "backgroundColor": "#ffffff",
+          "imageWidth": 200
         }
       ],
-      "expo-audio",
+      [
+        "expo-audio",
+        {
+          "microphonePermission": false,
+          "recordAudioAndroid": false,
+          "enableBackgroundPlayback": false
+        }
+      ],
       "expo-status-bar",
       "expo-asset"
     ],

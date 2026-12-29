@@ -1,7 +1,12 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 
+/** Open to everyone, signed in or not. The app store listings link here. */
+const PUBLIC_PAGES = ['/privacy-policy'];
+
 export function middleware(request: NextRequest) {
+  if (PUBLIC_PAGES.includes(request.nextUrl.pathname)) return NextResponse.next();
+
   const token = request.cookies.get('gusto_token');
   const isAuthPage = request.nextUrl.pathname.startsWith('/login');
 

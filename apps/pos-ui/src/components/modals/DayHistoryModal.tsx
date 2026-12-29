@@ -151,6 +151,7 @@ const EVENT_META: Record<string, { icon: string; label: string }> = {
   ITEM_ADDED: { icon: "➕", label: "Item added" },
   ITEM_REMOVED: { icon: "➖", label: "Item removed" },
   ITEM_QUANTITY_UPDATED: { icon: "🔢", label: "Quantity changed" },
+  ITEM_PRICE_CHANGED: { icon: "✏️", label: "Price changed" },
   ITEM_VOIDED: { icon: "🚫", label: "Item voided" },
   ITEM_QUANTITY_SPLIT: { icon: "✂️", label: "Item split" },
   DISCOUNT_APPLIED: { icon: "🏷️", label: "Discount applied" },
@@ -194,6 +195,8 @@ function eventDetail(e: HistoryEvent): string | null {
       return [inr(Number(p.refundAmount)), p.reason, p.approvedBy && `approved by ${p.approvedBy}`].filter(Boolean).join(" · ");
     case "ITEM_QUANTITY_UPDATED":
       return `${p.oldQuantity ?? "?"} → ${p.quantity ?? "?"}`;
+    case "ITEM_PRICE_CHANGED":
+      return `${p.menuItemName ?? "Item"} · ${inr(Number(p.from))} → ${inr(Number(p.to))}`;
     case "ORDER_MODE_CHANGED":
       return [p.oldMode, p.newMode].filter(Boolean).map((m: string) => MODE_LABEL[m] ?? m).join(" → ") || null;
     case "ITEM_VOIDED":

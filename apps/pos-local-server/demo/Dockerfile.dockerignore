@@ -1,0 +1,20 @@
+**/node_modules
+**/.env
+**/.env.*
+**/dist
+**/build
+**/.next
+**/.turbo
+**/.expo
+**/data
+**/*.sqlite*
+**/*.db
+**/*.log
+**/*.tsbuildinfo
+**/.DS_Store
+.git
+.claude
+.agents
+dist-packages
+docs
+untitled folder
