@@ -4,7 +4,7 @@ import type { ReactNode } from "react";
 // Public page (see middleware.ts): the App Store and Google Play listings link here.
 // Keep it in step with what the Captain app really stores and sends.
 const COMPANY = "A9";
-const CONTACT_EMAIL = "";
+const CONTACT_EMAIL = "nishant@withnishant.com";
 const UPDATED = "29 December 2026";
 
 export const metadata: Metadata = {
